@@ -409,7 +409,7 @@ export const PROMPT_ORDER = 40
  * 自报版本时被误导，用户也拿不到真实版本（用户要求 13/G 要如实报告版本）。
  * 硬编码字符串与 meta 双写是根因，改为同一常量派生。
  */
-export const PLUGIN_VERSION = '3.4.2'
+export const PLUGIN_VERSION = '3.4.3'
 
 const PROMPT_SECTION = [
   '本会话已启用自动任务分解。新任务首步前生成【任务分解】；分配任务前必须先告知预估耗时（由平台自动发【规划预告】/【派发预告】与固定文案「任务正在分配中，请稍等一下......」「任务已经完成分配，正在执行中......」，勿重复、勿改任务原文）；需派发/续跑或汇合等待在途派发优先调 dsh_workplan_dispatch（默认 mode: "wait" 在途自动汇合并立即返回；长任务用 mode: "async" 后再用 mode: "wait" 汇合或 dsh_workplan_status 查进度，严禁对本插件派发调 wait_agent 空等；后台生成计划中先等待）。',

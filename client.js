@@ -179,6 +179,8 @@ window.__ModuleLoader__.load({
                 "transformation": "什么情况下会变化",
                 "checkpoint": "这一步做完先检查",
                 "subtasks": "具体工作",
+                "expandAllWork": "展开本步全部工作",
+                "collapseAllWork": "收起本步全部工作",
                 "role": "执行角色",
                 "objective": "要做出什么",
                 "method": "怎么做",
@@ -418,6 +420,8 @@ window.__ModuleLoader__.load({
                 "transformation": "What could change it",
                 "checkpoint": "Check before moving on",
                 "subtasks": "Work items",
+                "expandAllWork": "Expand all items",
+                "collapseAllWork": "Collapse all items",
                 "role": "Execution role",
                 "objective": "What to make",
                 "method": "How",
@@ -538,24 +542,30 @@ window.__ModuleLoader__.load({
   overscroll-behavior-y: contain;
   touch-action: pan-y;
   scrollbar-gutter: stable;
-  padding: 20px;
+  container-type: inline-size;
+  container-name: dsh-wp;
+  padding: clamp(14px, 2.4vw, 24px);
   padding-bottom: calc(24px + env(safe-area-inset-bottom));
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-base);
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
+.dsh-wp > *:not(.dsh-wp-backtop) { max-width: 1080px; margin-left: auto; margin-right: auto; }
 .dsh-wp h1, .dsh-wp h2, .dsh-wp h3, .dsh-wp p { margin: 0; }
 /* v1.4.0 — status grouping: in progress vs completed */
-.dsh-wp-groups { display: flex; flex-direction: column; gap: 20px; }
-.dsh-wp-group { border-radius: 16px; padding: 14px 14px 6px; border: 1px solid var(--dsw-alias-line-1, rgba(148,163,184,.22)); background: var(--dsw-alias-bg-elevated, rgba(148,163,184,.05)); position: relative; overflow: hidden; }
+.dsh-wp-groups { display: flex; flex-direction: column; gap: 18px; }
+.dsh-wp-group { border-radius: 16px; padding: 14px 14px 8px; border: 1px solid var(--dsw-alias-line-1, rgba(148,163,184,.22)); background: var(--dsw-alias-bg-elevated, rgba(148,163,184,.05)); position: relative; overflow: hidden; }
 .dsh-wp-group::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 4px; }
 .dsh-wp-group--live::before { background: linear-gradient(180deg, #fb923c, #f97316); }
 .dsh-wp-group--done::before { background: linear-gradient(180deg, #38bdf8, #0284c7); }
 .dsh-wp-group--ended::before { background: linear-gradient(180deg, #94a3b8, #64748b); }
 /* T6 — 组头多出一行完成度摘要，底部内边距 10px → 6px，两组仍在同一屏内读完。 */
-.dsh-wp-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 4px 6px; }
-.dsh-wp-group-head--btn { width: 100%; background: none; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 8px; }
+.dsh-wp-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 6px 8px; }
+.dsh-wp-group-head--btn { width: 100%; min-height: 44px; background: none; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; touch-action: manipulation; border-radius: 10px; -webkit-tap-highlight-color: transparent; }
 .dsh-wp-group-head--btn:hover .dsh-wp-group-chevron,
 .dsh-wp-group-head--btn:focus-visible .dsh-wp-group-chevron { border-color: var(--dsw-alias-label-secondary); }
 .dsh-wp-group-head--btn:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); outline-offset: 2px; }
@@ -598,7 +608,7 @@ window.__ModuleLoader__.load({
    窄面板（≈292px 内容宽）下只截断摘要自身（省略号 + title 全文），
    组名、计数徽章、完成度环都不被挤走；读屏由组头按钮的 aria-label 念完整句。 */
 .dsh-wp-group-sub { flex: 0 0 100%; margin-left: 0; min-width: 0; font-size: 12px; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary, #475569); font-variant-numeric: tabular-nums; }
-.dsh-wp-group-body { display: flex; flex-direction: column; gap: 10px; }
+.dsh-wp-group-body { display: flex; flex-direction: column; gap: 10px; padding-bottom: 6px; }
 .dsh-wp-group-body--folded { display: none; }
 /* 已完成的降级感由蓝色左栏 + 组头文案承担；不再整组 opacity:.8——
    它会把浅色次要文字压到 3.61:1、三级文字压到 2.64:1，直接破坏正文可读性。 */
@@ -625,13 +635,16 @@ window.__ModuleLoader__.load({
 .dsh-wp-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
   margin-bottom: 16px;
 }
-.dsh-wp-title { font-size: clamp(18px, 2.4vw, 24px); font-weight: 650; letter-spacing: -0.01em; }
-.dsh-wp-subtitle { margin-top: 4px; color: var(--dsw-alias-label-secondary); max-width: 70ch; }
+.dsh-wp-header > div { flex: 1 1 220px; min-width: 0; }
+.dsh-wp-title { font-size: clamp(18px, 2.2vw, 23px); font-weight: 700; line-height: 1.3; letter-spacing: -0.01em; }
+.dsh-wp-subtitle { margin-top: 4px; font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-secondary); max-width: 72ch; }
 .dsh-wp-guide {
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 14px;
@@ -642,23 +655,25 @@ window.__ModuleLoader__.load({
 .dsh-wp-guide-title { font-weight: 650; margin-bottom: 8px; }
 .dsh-wp-guide-body {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 10px;
   margin-top: 8px;
 }
 .dsh-wp-guide-row {
   min-width: 0;
-  padding: 8px 10px;
+  padding: 9px 11px;
   border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 10px;
   background: var(--dsw-alias-bg-layer-2);
 }
-.dsh-wp-guide-label { color: var(--dsw-alias-label-secondary); font-size: 11px; }
-.dsh-wp-guide-value { min-width: 0; margin-top: 2px; font-size: 13px; overflow-wrap: anywhere; }
+.dsh-wp-guide-label { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 600; }
+.dsh-wp-guide-value { min-width: 0; margin-top: 3px; font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .dsh-wp-guide-hint { margin-top: 8px; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }
-.dsh-wp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.dsh-wp-scope-note { margin: 8px 0 10px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.55; }
+.dsh-wp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.45; }
+.dsh-wp-header .dsh-wp-meta > span { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); padding: 2px 8px; border-radius: 6px; font-variant-numeric: tabular-nums; }
+.dsh-wp-scope-note { margin: 8px 0 12px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.55; }
 .dsh-wp-button {
+  flex: 0 0 auto;
   min-height: 44px;
   min-width: 44px;
   padding: 8px 14px;
@@ -667,8 +682,13 @@ window.__ModuleLoader__.load({
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
   font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 140ms ease;
 }
 .dsh-wp-button:hover { background: var(--dsw-alias-bg-layer-2); }
 .dsh-wp-button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
@@ -730,12 +750,12 @@ window.__ModuleLoader__.load({
 }
 .dsh-wp-stat {
   min-width: 0;
-  padding: 9px 12px 10px;
+  padding: 12px 14px;
   border-left: 1px solid var(--dsw-alias-border-l1);
 }
 .dsh-wp-stat:first-child { border-left: 0; }
-.dsh-wp-stat-value { font-size: 18px; line-height: 1.25; font-weight: 650; font-variant-numeric: tabular-nums; }
-.dsh-wp-stat-label { color: var(--dsw-alias-label-secondary); font-size: 11px; letter-spacing: 0.01em; overflow-wrap: anywhere; }
+.dsh-wp-stat-value { font-size: clamp(18px, 2.2vw, 22px); line-height: 1.25; font-weight: 700; font-variant-numeric: tabular-nums; }
+.dsh-wp-stat-label { margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; letter-spacing: 0.01em; overflow-wrap: anywhere; }
 .dsh-wp-stat--done .dsh-wp-stat-value { color: var(--dsh-wp-done-text); }
 .dsh-wp-stat--active .dsh-wp-stat-value { color: var(--dsh-wp-active-text); }
 .dsh-wp-stat--tasks .dsh-wp-stat-value { color: var(--dsw-alias-brand-primary); }
@@ -744,8 +764,8 @@ window.__ModuleLoader__.load({
    the live alias tokens and no chart dependency, so the page stays light. */
 .dsh-wp-overview {
   display: grid;
-  grid-template-columns: minmax(220px, 0.85fr) minmax(280px, 1.35fr);
-  gap: 12px;
+  grid-template-columns: minmax(210px, 0.82fr) minmax(0, 1.38fr);
+  gap: 14px;
   margin-bottom: 16px;
 }
 .dsh-wp-chart-card {
@@ -782,25 +802,30 @@ window.__ModuleLoader__.load({
 .dsh-wp-legend-item { display: inline-flex; align-items: center; gap: 5px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .dsh-wp-legend-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
 .dsh-wp-bar-row { min-width: 0; }
-.dsh-wp-bar-row + .dsh-wp-bar-row { margin-top: 11px; }
+.dsh-wp-bar-row + .dsh-wp-bar-row { margin-top: 8px; }
 .dsh-wp-bar-button {
   display: block;
   width: 100%;
   margin: 0;
-  padding: 8px 0;
-  border: 0;
+  min-height: 44px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
   border-radius: 10px;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
-.dsh-wp-bar-button:hover { background: var(--dsw-alias-bg-layer-1); }
+.dsh-wp-bar-button:hover { background: var(--dsw-alias-bg-layer-2); border-color: var(--dsw-alias-border-l1); }
+.dsh-wp-bar-button:active { background: var(--dsw-alias-bg-layer-2); }
 .dsh-wp-bar-button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dsh-wp-session { scroll-margin-top: 72px; }
 .dsh-wp-bar-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
-.dsh-wp-bar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.dsh-wp-bar-title { min-width: 0; font-weight: 600; font-size: 13.5px; line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .dsh-wp-bar-value { flex: 0 0 auto; color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .dsh-wp-bar-track {
   height: 8px;
@@ -861,7 +886,7 @@ window.__ModuleLoader__.load({
 .dsh-wp-planviz[data-state="active"] .dsh-wp-planviz-now-dot { background: var(--dsh-wp-active); }
 .dsh-wp-planviz[data-state="done"] .dsh-wp-planviz-now-dot { background: var(--dsh-wp-done); }
 .dsh-wp-planviz[data-state="blocked"] .dsh-wp-planviz-now-dot { background: var(--dsw-alias-state-error-primary); }
-.dsh-wp-planviz-now-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsh-wp-planviz-now-text { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
 .dsh-wp-planviz-bar { grid-area: bar; display: flex; align-items: stretch; gap: 2px; height: 8px; border-radius: 999px; background: var(--dsh-wp-track); overflow: hidden; }
 .dsh-wp-planviz-seg { flex: 1 1 0; min-width: 4px; height: 100%; border-radius: 999px; }
 .dsh-wp-planviz-seg[data-kind="done"] { background: var(--dsh-wp-done); }
@@ -905,12 +930,13 @@ window.__ModuleLoader__.load({
 .dsh-wp-planrow[data-current="true"] { background: rgba(249,115,22,.06); border-radius: 8px; }
 .dsh-wp-planrow-toggle {
   display: grid;
-  grid-template-columns: 9px 7px minmax(0, 1fr) 48px auto auto;
+  grid-template-columns: 9px 7px minmax(0, 1fr) 56px auto auto;
+  grid-template-areas: "chev dot name bar count state";
   align-items: center;
   gap: 8px;
   width: 100%;
   min-height: 44px;
-  padding: 4px 6px;
+  padding: 6px 8px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -919,10 +945,12 @@ window.__ModuleLoader__.load({
   text-align: left;
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 .dsh-wp-planrow-toggle:hover { background: rgba(148,163,184,.10); }
 .dsh-wp-planrow-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dsh-wp-planrow-chevron {
+  grid-area: chev;
   justify-self: center;
   width: 8px;
   height: 8px;
@@ -932,24 +960,25 @@ window.__ModuleLoader__.load({
   transition: transform 160ms ease;
 }
 .dsh-wp-planrow[data-open="true"] .dsh-wp-planrow-chevron { transform: rotate(45deg); }
-.dsh-wp-planrow-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
+.dsh-wp-planrow-dot { grid-area: dot; width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
 .dsh-wp-planrow[data-tone="done"] .dsh-wp-planrow-dot { background: var(--dsh-wp-done); }
 .dsh-wp-planrow[data-tone="active"] .dsh-wp-planrow-dot { background: var(--dsh-wp-active); }
 .dsh-wp-planrow[data-tone="blocked"] .dsh-wp-planrow-dot { background: var(--dsw-alias-state-error-primary); }
-.dsh-wp-planrow-name { min-width: 0; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary, #0f172a); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dsh-wp-planrow-bar { display: block; height: 4px; border-radius: 999px; background: var(--dsh-wp-track); overflow: hidden; }
+.dsh-wp-planrow-name { grid-area: name; min-width: 0; font-size: 13px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary, #0f172a); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsh-wp-planrow-bar { grid-area: bar; display: block; height: 5px; border-radius: 999px; background: var(--dsh-wp-track); overflow: hidden; }
 .dsh-wp-planrow-fill { display: block; height: 100%; border-radius: 999px; background: var(--dsh-wp-active); }
 .dsh-wp-planrow[data-tone="done"] .dsh-wp-planrow-fill { background: var(--dsh-wp-done); }
 .dsh-wp-planrow[data-tone="blocked"] .dsh-wp-planrow-fill { background: var(--dsw-alias-state-error-primary); }
-.dsh-wp-planrow-count { font-size: 12px; color: var(--dsw-alias-label-secondary, #475569); font-variant-numeric: tabular-nums; }
-.dsh-wp-planrow-state { font-size: 11px; color: var(--dsw-alias-label-secondary, #475569); white-space: nowrap; }
-.dsh-wp-planrow-panel { padding: 0 6px 10px 30px; min-width: 0; }
+.dsh-wp-planrow-count { grid-area: count; font-size: 12px; color: var(--dsw-alias-label-secondary, #475569); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dsh-wp-planrow-state { grid-area: state; font-size: 11px; color: var(--dsw-alias-label-secondary, #475569); white-space: nowrap; }
+.dsh-wp-planrow-panel { padding: 2px 8px 12px 26px; min-width: 0; }
 .dsh-wp-planrow-panel[hidden] { display: none; }
-.dsh-wp-planrow-detail { display: grid; gap: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary, #475569); overflow-wrap: anywhere; }
+.dsh-wp-planrow-detail { display: grid; gap: 6px; font-size: 12.5px; color: var(--dsw-alias-label-secondary, #475569); overflow-wrap: anywhere; }
 .dsh-wp-planrow-goal, .dsh-wp-planrow-checkpoint { line-height: 1.5; }
 .dsh-wp-planrow-goal strong, .dsh-wp-planrow-checkpoint strong { color: var(--dsw-alias-label-primary, #0f172a); font-weight: 600; }
-.dsh-wp-planrow-tasks { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 3px; }
-.dsh-wp-planrow-task { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; }
+.dsh-wp-planrow-tasks { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 6px; }
+.dsh-wp-planrow-task { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; padding: 4px 0; border-bottom: 1px dashed rgba(148,163,184,.18); }
+.dsh-wp-planrow-task:last-child { border-bottom: 0; padding-bottom: 0; }
 .dsh-wp-planrow-task-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
 .dsh-wp-planrow-task[data-status="done"] .dsh-wp-planrow-task-dot { background: var(--dsh-wp-done); }
 .dsh-wp-planrow-task[data-status="in_progress"] .dsh-wp-planrow-task-dot { background: var(--dsh-wp-active); }
@@ -958,7 +987,7 @@ window.__ModuleLoader__.load({
 .dsh-wp-planrow-task-dept { color: var(--dsw-alias-label-secondary, #475569); }
 .dsh-wp-planrow-task-state { margin-left: auto; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .dsh-wp-planrow-chevron { transition: none; } }
-.dsh-wp-sessions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 16px; align-items: start; }
+.dsh-wp-sessions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: start; }
 .dsh-wp-session {
   min-width: 0;
   border: 1px solid var(--dsw-alias-border-l1);
@@ -1045,28 +1074,93 @@ window.__ModuleLoader__.load({
 .dsh-wp-stage {
   margin-top: 12px;
   border: 1px solid var(--dsw-alias-border-l1);
+  border-left: 3px solid var(--dsw-alias-border-l2);
   border-radius: 12px;
   padding: 12px;
   background: var(--dsw-alias-bg-base);
   min-width: 0;
 }
+.dsh-wp-stage.dsh-wp-tone-done { border-left-color: var(--dsh-wp-done); }
+.dsh-wp-stage.dsh-wp-tone-active { border-left-color: var(--dsh-wp-active); }
+.dsh-wp-stage.dsh-wp-tone-blocked { border-left-color: var(--dsw-alias-state-error-primary); }
 .dsh-wp-stage-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
 .dsh-wp-stage-title { font-weight: 650; }
-.dsh-wp-stage-goal { color: var(--dsw-alias-label-secondary); margin-top: 2px; }
-.dsh-wp-checkpoint { margin-top: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.dsh-wp-stage-brief {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.dsh-wp-stage-goal { color: var(--dsw-alias-label-primary); margin-top: 0; overflow-wrap: anywhere; }
+.dsh-wp-checkpoint { margin-top: 0; color: var(--dsw-alias-label-secondary); font-size: 12.5px; overflow-wrap: anywhere; }
 .dsh-wp-subtask {
   margin-top: 10px;
   border: 1px solid var(--dsw-alias-border-l1);
+  border-left: 3px solid var(--dsw-alias-border-l2);
   border-radius: 10px;
-  padding: 10px;
   background: var(--dsw-alias-bg-layer-1);
   min-width: 0;
 }
+.dsh-wp-subtask.dsh-wp-tone-done { border-left-color: var(--dsh-wp-done); }
+.dsh-wp-subtask.dsh-wp-tone-active { border-left-color: var(--dsh-wp-active); }
+.dsh-wp-subtask.dsh-wp-tone-blocked { border-left-color: var(--dsw-alias-state-error-primary); }
+.dsh-wp-subtask-collapse .dsh-wp-collapse-toggle {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 7px 9px 9px 7px;
+  background: transparent;
+  -webkit-tap-highlight-color: transparent;
+}
+.dsh-wp-subtask-collapse .dsh-wp-collapse-toggle:hover { background: rgba(148,163,184,.10); }
+.dsh-wp-subtask-collapse .dsh-wp-collapse-toggle:active { background: rgba(148,163,184,.16); }
+.dsh-wp-subtask-collapse .dsh-wp-collapse-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.dsh-wp-subtask-collapse[data-open="true"] .dsh-wp-collapse-toggle { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dsh-wp-subtask-panel { margin-top: 0; padding: 10px 12px 12px; }
+.dsh-wp-subtask-panel > .dsh-wp-subtask-body:first-child { margin-top: 0; }
+.dsh-wp-subtask-pct { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--dsh-wp-active-text); }
+.dsh-wp-subtask-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+.dsh-wp-subtask-toolbar-label { font-size: 12px; font-weight: 650; color: var(--dsw-alias-label-secondary); }
+.dsh-wp-subtask-bulk-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.dsh-wp-subtask-bulk-btn:hover { background: rgba(148,163,184,.12); }
+.dsh-wp-subtask-bulk-btn:active { background: rgba(148,163,184,.20); }
+.dsh-wp-subtask-bulk-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dsh-wp-subtask-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
 .dsh-wp-subtask-title { font-weight: 600; min-width: 0; }
 .dsh-wp-subtask-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.dsh-wp-subtask-body { margin-top: 6px; }
-.dsh-wp-subtask-body > div { margin-top: 4px; }
+.dsh-wp-subtask-body { display: grid; gap: 8px; margin-top: 8px; font-size: 13.5px; line-height: 1.6; }
+.dsh-wp-subtask-body > div { margin-top: 0; }
+.dsh-wp-subtask-callout { margin-top: 8px; padding: 9px 11px; border-radius: 8px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.dsh-wp-subtask-callout--summary { background: rgba(14,165,233,.06); border: 1px solid rgba(14,165,233,.20); }
+.dsh-wp-subtask-callout--error { background: rgba(239,68,68,.08); border: 1px solid rgba(239,68,68,.24); }
 /* [2.2.0][T3/O-2a][O-3b][O-4c] 时长协商信息块：预估 / 协商上限 / 延期 / 开工预告 / 预警 / 通道。
    只做展示，全部由服务端状态行与计划定义提供；字段缺失时整块不渲染（降级不报错）。 */
 .dsh-wp-time { margin-top: 8px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--dsw-alias-line-1, rgba(148,163,184,.22)); background: rgba(148,163,184,.06); }
@@ -1114,15 +1208,28 @@ window.__ModuleLoader__.load({
 .dsh-wp-collapse-summary { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
 .dsh-wp-collapse-title { font-weight: 650; min-width: 0; }
 .dsh-wp-collapse-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.dsh-wp-collapse-badge { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; margin-left: auto; }
+.dsh-wp-collapse-badge { display: inline-flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; max-width: 100%; }
 .dsh-wp-collapse-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
 .dsh-wp-collapse-panel { margin-top: 10px; min-width: 0; }
 .dsh-wp-collapse-panel[hidden] { display: none; }
 /* Task card / step card wrapping: the disclosure row is the only content shown
    while collapsed, so the card keeps its tone border and padding. */
-.dsh-wp-session-collapse .dsh-wp-collapse-toggle { padding: 9px 12px; }
+.dsh-wp-session-collapse .dsh-wp-collapse-toggle {
+  display: grid;
+  grid-template-columns: 11px minmax(0, 1fr) auto;
+  grid-template-areas: "chev title badge" "viz viz viz";
+  align-items: center;
+  gap: 8px 10px;
+  padding: 12px 14px;
+  -webkit-tap-highlight-color: transparent;
+}
+.dsh-wp-session-collapse .dsh-wp-collapse-chevron { grid-area: chev; margin-left: 0; }
+.dsh-wp-session-collapse .dsh-wp-collapse-summary { display: contents; }
+.dsh-wp-session-collapse .dsh-wp-collapse-title { grid-area: title; font-size: 15px; line-height: 1.4; }
+.dsh-wp-session-collapse .dsh-wp-collapse-badge { grid-area: badge; margin-left: 0; }
+.dsh-wp-session-collapse .dsh-wp-collapse-meta { grid-area: viz; flex: initial; display: block; margin-top: 2px; }
 .dsh-wp-session-updated { margin: 0 0 10px; }
-.dsh-wp-stage-collapse .dsh-wp-collapse-toggle { padding: 7px 10px; }
+.dsh-wp-stage-collapse .dsh-wp-collapse-toggle { min-height: 46px; padding: 9px 12px; -webkit-tap-highlight-color: transparent; }
 .dsh-wp-stage-body > .dsh-wp-stage-goal { margin-top: 0; }
 .dsh-wp-details { margin-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 10px; }
 .dsh-wp-details > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-weight: 600; color: var(--dsw-alias-label-primary); }
@@ -1154,20 +1261,67 @@ window.__ModuleLoader__.load({
 .dsh-wp-tool-body { margin-top: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .dsh-wp-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .dsh-wp-sidebar-icon { display: inline-flex; align-items: center; justify-content: center; width: 100%; height: 100%; color: currentColor; }
-@media (max-width: 600px) {
-  .dsh-wp { padding: 12px; padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
-  .dsh-wp-sessions { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 680px) {
   .dsh-wp-overview { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  .dsh-wp { padding: 12px; padding-bottom: calc(20px + env(safe-area-inset-bottom)); scrollbar-gutter: auto; }
+  .dsh-wp-sessions { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .dsh-wp-overview { grid-template-columns: minmax(0, 1fr); }
+  .dsh-wp-statbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dsh-wp-stat { padding: 10px 12px; }
+  .dsh-wp-stat:nth-child(3),
+  .dsh-wp-stat:nth-child(4),
+  .dsh-wp-stat:nth-child(5) { border-top: 1px solid var(--dsw-alias-border-l1); }
+  .dsh-wp-stat:nth-child(3),
+  .dsh-wp-stat:nth-child(5) { border-left: 0; }
+  .dsh-wp-stat:nth-child(5) { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; }
+  .dsh-wp-stat:nth-child(5) .dsh-wp-stat-label { margin-top: 0; }
+  .dsh-wp-session { padding: 12px; border-radius: 14px; }
+  .dsh-wp-session-collapse .dsh-wp-collapse-toggle { padding: 10px 12px; gap: 8px; }
+  .dsh-wp-group { padding: 12px 10px 6px; border-radius: 14px; }
+  .dsh-wp-group-sub { white-space: normal; overflow: visible; text-overflow: clip; }
+  .dsh-wp-guide-body { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .dsh-wp-planrow-toggle {
+    grid-template-columns: 10px 8px minmax(0, 1fr) auto;
+    grid-template-areas: "chev dot name state" ". bar bar count";
+    gap: 5px 8px;
+    padding: 8px 6px;
+  }
+  .dsh-wp-planrow-name { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .dsh-wp-planrow-panel { padding: 2px 6px 12px 18px; }
+  .dsh-wp-details > summary { min-height: 44px; }
+  .dsh-wp-subtask-bulk-btn { min-height: 44px; padding: 8px 14px; }
+  .dsh-wp-subtask-collapse .dsh-wp-collapse-toggle { min-height: 48px; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; padding: 10px; }
+  .dsh-wp-subtask-collapse .dsh-wp-collapse-chevron { margin-top: 5px; }
+}
+@container dsh-wp (max-width: 640px) {
+  .dsh-wp-overview { grid-template-columns: minmax(0, 1fr); }
+}
+@container dsh-wp (max-width: 560px) {
+  .dsh-wp { padding: 12px; padding-bottom: calc(20px + env(safe-area-inset-bottom)); scrollbar-gutter: auto; }
   .dsh-wp-statbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dsh-wp-stat:nth-child(3),
   .dsh-wp-stat:nth-child(4),
   .dsh-wp-stat:nth-child(5) { border-top: 1px solid var(--dsw-alias-border-l1); }
   .dsh-wp-stat:nth-child(3),
   .dsh-wp-stat:nth-child(5) { border-left: 0; }
-  .dsh-wp-stat:nth-child(5) { grid-column: 1 / -1; }
-  .dsh-wp-session { padding: 12px; }
-  .dsh-wp-guide-body { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .dsh-wp-details > summary { min-height: 44px; }
+  .dsh-wp-stat:nth-child(5) { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; }
+  .dsh-wp-stat:nth-child(5) .dsh-wp-stat-label { margin-top: 0; }
+  .dsh-wp-session { padding: 12px; border-radius: 14px; }
+  .dsh-wp-group-sub { white-space: normal; overflow: visible; text-overflow: clip; }
+  .dsh-wp-guide-body { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .dsh-wp-planrow-toggle {
+    grid-template-columns: 10px 8px minmax(0, 1fr) auto;
+    grid-template-areas: "chev dot name state" ". bar bar count";
+    gap: 5px 8px;
+    padding: 8px 6px;
+  }
+  .dsh-wp-planrow-name { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .dsh-wp-planrow-panel { padding: 2px 6px 12px 18px; }
+  .dsh-wp-subtask-bulk-btn { min-height: 44px; padding: 8px 14px; }
+  .dsh-wp-subtask-collapse .dsh-wp-collapse-toggle { min-height: 48px; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; padding: 10px; }
+  .dsh-wp-subtask-collapse .dsh-wp-collapse-chevron { margin-top: 5px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dsh-wp-progress-fill { transition: none; }
@@ -1826,7 +1980,7 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'dsh-wp-time-row' }, facts.map((fact, factIndex) => h('span', { key: String(factIndex) }, fact)))
                 : null, notes.map((note, noteIndex) => h('p', { key: String(noteIndex), className: 'dsh-wp-time-note' }, note)));
         }
-        function SubtaskRow({ item, subtask, index, t }) {
+        function SubtaskRow({ item, subtask, index, t, open, onOpenChange }) {
             const status = item?.status ?? 'pending';
             /*
              * [1.11.0] 闭环徽标：完成 ≠ 已回报；被重规划的行灰化并指向后继。
@@ -1892,7 +2046,26 @@ window.__ModuleLoader__.load({
             const effort = typeof rawEffort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawEffort)
                 ? rawEffort
                 : null;
-            return h('div', { className: `dsh-wp-subtask dsh-wp-tone-${tone}` }, h('div', { className: 'dsh-wp-subtask-head' }, h('div', { className: 'dsh-wp-subtask-title' }, `${workLabel(t, index)}：${subtask.title}`), closureLabel ? h(Pill, { tone: closureTone }, closureLabel) : null, instructionOverdue ? h(Pill, { tone: 'blocked' }, t('closureNoAck')) : null, h(Pill, { tone }, progressText(item, t))), h('div', { className: 'dsh-wp-subtask-meta' }, h('span', null, `${t('who')}：${deptName(t, subtask.department)} · ${subtask.role}`), effort ? h(Pill, { tone: 'idle' }, `${t('reasoningEffort')}：${effort}`) : null), h('div', { className: 'dsh-wp-subtask-body' }, h('p', null, h('strong', null, `${t('what')}：`), subtask.objective), h('div', null, h('strong', null, `${t('how')}：`), h(Bullets, { items: subtask.method })), h('div', null, h('strong', null, `${t('doneWhen')}：`), h(Bullets, { items: subtask.acceptance })), subtask.outputs?.length ? h('div', null, h('strong', null, `${t('willDeliver')}：`), h(Bullets, { items: subtask.outputs })) : null, 
+            const summaryMeta = [
+                h('span', { key: 'who' }, `${t('who')}：${deptName(t, subtask.department)} · ${subtask.role}`),
+                effort ? h(Pill, { key: 'effort', tone: 'idle' }, `${t('reasoningEffort')}：${effort}`) : null,
+                status === 'in_progress' ? h('span', { key: 'pct', className: 'dsh-wp-subtask-pct' }, `${t('progressLabel')} ${pct}%`) : null,
+            ].filter(Boolean);
+            const summaryBadges = [
+                closureLabel ? h(Pill, { key: 'closure', tone: closureTone }, closureLabel) : null,
+                instructionOverdue ? h(Pill, { key: 'overdue', tone: 'blocked' }, t('closureNoAck')) : null,
+                h(Pill, { key: 'status', tone }, progressText(item, t)),
+            ].filter(Boolean);
+            return h('div', { className: `dsh-wp-subtask dsh-wp-tone-${tone}` }, h(Collapse, {
+                className: 'dsh-wp-subtask-collapse',
+                panelClassName: 'dsh-wp-subtask-panel',
+                defaultOpen: false,
+                open,
+                onOpenChange,
+                title: `${workLabel(t, index)}：${subtask.title}`,
+                meta: summaryMeta,
+                badge: summaryBadges,
+            }, h('div', { className: 'dsh-wp-subtask-body' }, h('p', null, h('strong', null, `${t('what')}：`), subtask.objective), h('div', null, h('strong', null, `${t('how')}：`), h(Bullets, { items: subtask.method })), h('div', null, h('strong', null, `${t('doneWhen')}：`), h(Bullets, { items: subtask.acceptance })), subtask.outputs?.length ? h('div', null, h('strong', null, `${t('willDeliver')}：`), h(Bullets, { items: subtask.outputs })) : null, 
             // [3.2.7][P2] 已完成/进行中的子任务不该再显示「先等前面的工作做完」。
             subtask.dependsOn?.length && status !== 'done' && status !== 'in_progress' ? h('p', { className: 'dsh-wp-muted' }, `${t('waitFor')}：先等前面的工作做完，才能开始这一步。`) : null), h(TimeNegotiation, { item, subtask, t }), status === 'in_progress' ? h(Progress, { value: pct, tone }) : null, status === 'in_progress' ? h('div', { className: 'dsh-wp-progress-meta' }, h('span', null, `${t('progressLabel')} ${pct}%`)) : null, 
             /*
@@ -1947,7 +2120,7 @@ window.__ModuleLoader__.load({
                 item.delegateCompletion.awaitingLeaderSummary && (status === 'in_progress' || status === 'pending')
                     ? t('delegateAwaitingSummary')
                     : fill(t('delegateCompletionSummary'), { done: item.delegateCompletion.done, total: item.delegateCompletion.total }))
-                : null, status !== 'blocked' && item?.summary ? h('p', { className: 'dsh-wp-muted' }, `${t('summary')}：${String(item.summary)}`) : null, 
+                : null, status !== 'blocked' && item?.summary ? h('p', { className: 'dsh-wp-muted dsh-wp-subtask-callout dsh-wp-subtask-callout--summary' }, `${t('summary')}：${String(item.summary)}`) : null, 
             /*
              * [1.10.0] R-02：「卡住原因」只属于没做完的行。
              *
@@ -1957,12 +2130,13 @@ window.__ModuleLoader__.load({
              * error（I12），这里再做一次呈现守卫：任何历史载荷、旧缓存都不会重现。
              */
             item?.error && status !== 'done'
-                ? h('p', { className: 'dsh-wp-error-text' }, `${t(status === 'blocked' ? 'blockedReason' : 'pendingReason')}：${plainError(item.error)}`)
+                ? h('p', { className: 'dsh-wp-error-text dsh-wp-subtask-callout dsh-wp-subtask-callout--error' }, `${t(status === 'blocked' ? 'blockedReason' : 'pendingReason')}：${plainError(item.error)}`)
                 : null, status === 'done' && item?.lastError
                 ? h('p', { className: 'dsh-wp-muted' }, `${t('lastErrorNote')}：${plainError(item.lastError)}`)
-                : null, h('details', { className: 'dsh-wp-details' }, h('summary', null, t('more')), h('div', { className: 'dsh-wp-grid', style: { marginTop: '8px' } }, h(Field, { label: t('person') }, subtask.role || '—'), h(Field, { label: t('inputs') }, h(Bullets, { items: subtask.inputs })), h(Field, { label: t('risk') }, subtask.risk || '—'), h(Field, { label: t('planId') }, subtask.id || '—'))));
+                : null, h('details', { className: 'dsh-wp-details' }, h('summary', null, t('more')), h('div', { className: 'dsh-wp-grid', style: { marginTop: '8px' } }, h(Field, { label: t('person') }, subtask.role || '—'), h(Field, { label: t('inputs') }, h(Bullets, { items: subtask.inputs })), h(Field, { label: t('risk') }, subtask.risk || '—'), h(Field, { label: t('planId') }, subtask.id || '—')))));
         }
         function StageCard({ stage, statuses, index, t }) {
+            const [openSubtasks, setOpenSubtasks] = useState({});
             const byId = useMemo(() => new Map((statuses || []).map((item) => [item.subtaskId, item])), [statuses]);
             const allItems = (stage.subtasks || []).map((subtask) => ({ subtask, item: byId.get(subtask.id) }));
             /*
@@ -1987,13 +2161,59 @@ window.__ModuleLoader__.load({
                     ? t('helpDone')
                     : inProgress ? t('phase.executing')
                         : done > 0 ? fill(t('nowRemaining'), { n: items.length - done }) : t('phase.pending');
+            const keyOf = (subtask, subIndex) => String(subtask?.id ?? `idx-${subIndex}`);
+            const allOpen = allItems.length > 1
+                && allItems.every(({ subtask }, subIndex) => Boolean(openSubtasks?.[keyOf(subtask, subIndex)]));
+            const toggleSubtask = (key, next) => {
+                setOpenSubtasks((prev) => ({ ...(prev || {}), [key]: next }));
+            };
+            const stopEvent = (event) => {
+                if (event && typeof event.stopPropagation === 'function')
+                    event.stopPropagation();
+            };
+            const toggleAllSubtasks = (event) => {
+                stopEvent(event);
+                const nextOpen = !allOpen;
+                setOpenSubtasks((prev) => {
+                    const next = { ...(prev || {}) };
+                    allItems.forEach(({ subtask }, subIndex) => {
+                        next[keyOf(subtask, subIndex)] = nextOpen;
+                    });
+                    return next;
+                });
+            };
+            const handleBulkKeyDown = (event) => {
+                const key = event?.key;
+                if (key === 'Enter' || key === ' ' || key === 'Spacebar')
+                    stopEvent(event);
+            };
             return h('section', { className: `dsh-wp-stage dsh-wp-tone-${tone}` }, h(Collapse, {
                 className: 'dsh-wp-stage-collapse',
                 panelClassName: 'dsh-wp-stage-body',
                 title: `${stageLabel(t, index)}：${stage.name}`,
                 meta: `${done}/${items.length} ${t('stats.done')}`,
                 badge: h(Pill, { tone }, stateText),
-            }, h('div', { className: 'dsh-wp-stage-goal' }, `${t('what')}：${stage.goal}`), h('div', { className: 'dsh-wp-checkpoint' }, `${t('checkpoint')}：${stage.checkpoint}`), allItems.map(({ subtask, item }, subIndex) => h(SubtaskRow, { key: subtask.id, subtask, item, index: subIndex, t }))));
+            }, h('div', { className: 'dsh-wp-stage-brief' }, h('div', { className: 'dsh-wp-stage-goal' }, `${t('what')}：${stage.goal}`), h('div', { className: 'dsh-wp-checkpoint' }, `${t('checkpoint')}：${stage.checkpoint}`)), allItems.length > 0
+                ? h('div', { className: 'dsh-wp-subtask-toolbar' }, h('span', { className: 'dsh-wp-subtask-toolbar-label' }, `${t('subtasks')}（${allItems.length}）`), allItems.length > 1
+                    ? h('button', {
+                        type: 'button',
+                        className: 'dsh-wp-subtask-bulk-btn',
+                        onClick: toggleAllSubtasks,
+                        onKeyDown: handleBulkKeyDown,
+                    }, allOpen ? t('collapseAllWork') : t('expandAllWork'))
+                    : null)
+                : null, allItems.map(({ subtask, item }, subIndex) => {
+                const key = keyOf(subtask, subIndex);
+                return h(SubtaskRow, {
+                    key,
+                    subtask,
+                    item,
+                    index: subIndex,
+                    t,
+                    open: Boolean(openSubtasks?.[key]),
+                    onOpenChange: (next) => toggleSubtask(key, next),
+                });
+            })));
         }
         function Analysis({ session, t }) {
             const task = session.taskUnderstanding || {};
