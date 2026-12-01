@@ -346,7 +346,7 @@ test('[3.4.2] 规划器复杂度自适应与 maybePlan 预登记跳过 Phase-0�
     sessions: { get: () => session },
     llm: {
       stream(req: any) {
-        assert.equal(req.reasoningEffort, 'high', '复杂架构排查任务在 balanced 模式下规划器必须保持 high 档！')
+        assert.equal(req.reasoningEffort, 'max', '复杂架构排查任务必须按用户初始档 max 执行（3.5.2 用户新要求）')
         return (async function* () {
           yield { type: 'text-delta', text: complexPlanJson }
           yield { type: 'finish', reason: { kind: 'stop' } }

@@ -650,7 +650,7 @@ test('G1 e2e：合格 startPhases＋direct low 登记 ⇒ phase-0 结算闸放�
   assert.equal(directDone?.ok, true, JSON.stringify(directDone))
   assert.equal(directDone.effortOverride, 'low')
   assert.equal(spawned.length, 2, 'phase-0＋low 接续恰好 2 次激活 ⇒ 接续不是重试，attempt 预算不耗')
-  assert.equal(effortOf(spawned[0]), 'low', '负责人 phase-0 以 low 启动')
+  assert.equal(effortOf(spawned[0]), 'high', '负责人 phase-0 按计划档启动（T1 计划档=high）')
   assert.match(promptOf(spawned[0]), /唯一职责/, 'phase-0 任务书唯一职责=评估+登记')
   assert.match(promptOf(spawned[0]), /action="direct"/, 'phase-0 任务书对 low 任务指路 direct')
   assert.equal(effortOf(spawned[1]), 'low', 'phase-1 以登记的 low 档接续（resolveTaskEffort 读档）')

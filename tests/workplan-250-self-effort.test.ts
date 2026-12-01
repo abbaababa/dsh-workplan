@@ -97,7 +97,7 @@ const consolidation = (overrides: any = {}) => ({
 })
 // [2.5.4][T4] 按 D1/D2 新契约适配，意图不变：复杂档（medium/high/xhigh/max）分工表须合计 ≥8 人。
 // 默认 consolidation() 保持 2 人（非复杂用例依赖上限 6）；复杂用例专用 8 人表，
-// Expert-A 的 low 建议档原样保留（phase-0 强制 low/自配权威的被测意图不变）。
+// Expert-A 的 low 建议档原样保留（phase-0 按分工表档启动/自配权威的被测意图不变，3.5.2 起）。
 const assignments8 = () => [
   { member: 'Expert-A', role: 'expert', task: '实现核心逻辑后自测', reasoningEffort: 'low', qualityRequirements: ['必须给出可复核的命令输出或文件证据'] },
   { member: 'Member-B', role: 'expert', task: '整理验收证据清单', qualityRequirements: ['必须给出可复核的命令输出或文件证据'] },
@@ -111,12 +111,14 @@ const effortOf = (s: any) => s.request.agentOptions.reasoningEffort
 
 test('自配档：dispatch 叶子 phase-0 一律 low 启动，任务书唯一职责=self_effort 自配（分工表档降为建议）', async () => {
   const { runtime, spawned, leaderAgent } = makeRuntime()
-  // [2.5.4][T4] 按 D1/D2 新契约适配，意图不变：声明 xhigh=复杂 ⇒ 分工表扩到 8 人，phase-0 强制 low 的被测行为不变。
+  // [2.5.4][T4] 按 D1/D2 新契约适配，意图不变：声明 xhigh=复杂 ⇒ 分工表扩到 8 人，phase-0 按分工表档启动的被测行为（3.5.2 起）。
   await runtime.delegateTool(leaderAgent, { action: 'review', consolidation: consolidation({ taskReasoningEffort: 'xhigh', assignments: assignments8() }), startPhases: MAIN_START_PHASES_FIXTURE })
   const r = await runtime.delegateTool(leaderAgent, { action: 'dispatch' })
   assert.equal(r.ok, true, JSON.stringify(r))
   for (const s of spawned) {
-    assert.equal(effortOf(s), 'low', 'phase-0 强制 low，不烧分工表建议档/整体档')
+    const memberLabel = assignments8().find((a: any) => promptOf(s).includes(String(a.member)))
+    assert.ok(memberLabel, 'spawn 提示词必须含成员名')
+    assert.equal(effortOf(s), memberLabel?.reasoningEffort ?? 'xhigh', 'phase-0 按分工表档启动（未配档成员继承整体档 xhigh）')
     assert.match(promptOf(s), /self_effort/, 'phase-0 任务书必须写明自配义务')
     assert.match(promptOf(s), /唯一职责/, 'phase-0 唯一职责=评估复杂度+自配')
     assert.match(promptOf(s), /不得派生任何第四层/, '叶子禁令保留')
@@ -212,7 +214,7 @@ test('自配档：重置保留 delegateSelfEfforts；重派直接以自配档接
   const expertSpawn = spawned.find((s: any) => promptOf(s).includes('Expert-A') && effortOf(s) === 'xhigh' && promptOf(s).includes('自配档接续'))
   assert.ok(expertSpawn, '已自配成员重派必须直接以自配档 phase-1 接续')
   const memberSpawns = spawned.filter((s: any) => promptOf(s).includes('Member-B'))
-  assert.equal(effortOf(memberSpawns[memberSpawns.length - 1]), 'low', '未自配成员仍 phase-0 low')
+  assert.equal(effortOf(memberSpawns[memberSpawns.length - 1]), 'xhigh', '未自配成员仍 phase-0，按分工表档（继承整体档 xhigh）启动')
 })
 
 test('自配档：durable 回放消费端恢复 selfEffort/delegateSelfEfforts（G1 教训：写入+消费双侧接线）', () => {
@@ -272,7 +274,7 @@ test('自配档：负责人 phase-0 low → review 自配 → 平台以自配档
   })
   assert.equal(reviewDone?.ok, true, JSON.stringify(reviewDone))
   assert.ok(spawned.length >= 2, 'phase-0 之后必须有 phase-1 接续激活')
-  assert.equal(effortOf(spawned[0]), 'low', '负责人 phase-0 以 low 启动')
+  assert.equal(effortOf(spawned[0]), 'high', '负责人 phase-0 按计划档启动（T1 计划档=high）')
   assert.match(promptOf(spawned[0]), /唯一职责/, 'phase-0 任务书唯一职责=评估+自配')
   assert.equal(effortOf(spawned[1]), 'xhigh', 'phase-1 以负责人自配档激活')
   assert.match(promptOf(spawned[1]), /phase-0→phase-1 接续/, '接续块注入')
@@ -313,7 +315,7 @@ test('自配档：旧计划回放零迁移——未配置视同 low 禁派；带
   // 建议档计算保留（Expert-A 显式 low 原样；未配档组员继承整体档）——兼容意图不变。
   const legacyComplex = planDelegations({ consolidation: consolidation({ taskReasoningEffort: 'xhigh', assignments: assignments8() }), model: QWEN })
   assert.equal(legacyComplex.ok, true, '旧梳理产物（无 selfEffort 概念）照常通过')
-  assert.deepEqual(legacyComplex.members.map((m) => m.effort), ['low', ...Array(7).fill('xhigh')], '建议档计算保留（兼容），实际启动档由平台 phase-0 强制 low')
+  assert.deepEqual(legacyComplex.members.map((m) => m.effort), ['low', ...Array(7).fill('xhigh')], '建议档计算保留（兼容），实际启动档由平台按分工表档下发（3.5.2 起）')
   const plan = { ...makePlan(), contradictions: { primary: { statement: '旧计划' } } }
   const events: any[] = []
   const session: any = { id: 'session-root', header: { createdAt: 1000 }, get seq() { return events.length }, append(t: string, d: any) { events.push({ type: t, data: d }); return d }, eventAt: (n: number) => events[n], events }

@@ -178,6 +178,9 @@ export type RuntimeBudgetDirective = {
     | 'plan-token-hard'
     | 'plan-weighted-soft'
     | 'plan-weighted-hard'
+    /* [3.5.1] 计划用量进入「收缩档」（≥80%）与「仅补证档」（≥100%，仅在放宽硬停时可达）。 */
+    | 'plan-shrink-80'
+    | 'plan-evidence-only-100'
   scope?: 'session' | 'plan'
   steps: number
   tokens: number
@@ -331,6 +334,12 @@ export function evaluateRuntimeBudget(input: {
   planTokenConfig?: TokenBudgetConfig
   planWeightedTokens?: number
   planWeightedConfig?: TokenBudgetConfig
+  /**
+   * [3.5.1] 计划级硬停比例：默认 1.0（= 触及硬上限即熔断，与 3.5.0 一致）。
+   * 设为 1.2 时，上限与 120% 之间留出「仅补证」窗口，用于补齐验收证据后体面收尾。
+   * 也可用环境变量 `DSH_WORKPLAN_PLAN_HARD_STOP_RATIO` 配置。
+   */
+  hardStopRatio?: number
 }): RuntimeBudgetDirective {
   const steps = Math.max(0, Math.floor(Number(input.steps) || 0))
   const tokens = Math.max(0, Math.floor(Number(input.tokens) || 0))
@@ -345,7 +354,14 @@ export function evaluateRuntimeBudget(input: {
     planWeightedConfig,
   } = input
 
-  if (planWeightedConfig?.hard !== null && planWeightedConfig?.hard !== undefined && planWeightedTokens >= planWeightedConfig.hard) {
+  const hardStopRatioRaw = input.hardStopRatio ?? Number(process.env.DSH_WORKPLAN_PLAN_HARD_STOP_RATIO)
+  const hardStopRatio = Number.isFinite(hardStopRatioRaw) && hardStopRatioRaw >= 1 && hardStopRatioRaw <= 2
+    ? hardStopRatioRaw
+    : 1
+  const planWeightedHardCap = planWeightedConfig?.hard !== null && planWeightedConfig?.hard !== undefined
+    ? Math.floor(planWeightedConfig.hard * hardStopRatio)
+    : null
+  if (planWeightedHardCap !== null && planWeightedTokens >= planWeightedHardCap) {
     return {
       action: 'abort',
       reason: 'plan-weighted-hard',
@@ -355,7 +371,7 @@ export function evaluateRuntimeBudget(input: {
       weightedTokens,
       planTokens,
       planWeightedTokens,
-      message: `全计划累计等效计费 token 已达 ${planWeightedTokens.toLocaleString('en-US')}（硬上限 ${planWeightedConfig.hard.toLocaleString('en-US')}），触发计划级总预算熔断并收编已落盘产物`,
+      message: `全计划累计等效计费 token 已达 ${planWeightedTokens.toLocaleString('en-US')}（硬上限 ${planWeightedConfig!.hard!.toLocaleString('en-US')}${hardStopRatio === 1 ? '' : `，硬停比例 ${hardStopRatio}× ⇒ 实际熔断点 ${planWeightedHardCap.toLocaleString('en-US')}`}），触发计划级总预算熔断并收编已落盘产物`,
     }
   }
   if (planTokenConfig?.hard !== null && planTokenConfig?.hard !== undefined && planTokens >= planTokenConfig.hard) {
@@ -408,6 +424,42 @@ export function evaluateRuntimeBudget(input: {
       planTokens,
       planWeightedTokens,
       message: `单子会话已执行 ${steps} 步（硬上限 ${stepConfig.hard} 步），触发运行期步数熔断并收编已落盘产物`,
+    }
+  }
+  /*
+   * [3.5.1] 计划用量三段阀值（80% 收缩 / 100% 仅补证 / 120% 硬停）：
+   * 3.5.0 只有「软上限提醒 → 硬上限熔断」两段，实测会恰好停在「子任务全 done、
+   * 交付闸却判 0/3」的窗口（session-274e5dab：相隔 32.48 秒），交出半成品。
+   * 这里在软提醒之前先给出更具体的两段指引；默认 hardStopRatio=1 时，
+   * ≥100% 仍会先被上面的硬熔断接走，行为与 3.5.0 完全一致。
+   */
+  if (planWeightedConfig?.hard !== null && planWeightedConfig?.hard !== undefined) {
+    const planUsedRatio = planWeightedTokens / planWeightedConfig.hard
+    if (planUsedRatio >= 1) {
+      return {
+        action: 'warn',
+        reason: 'plan-evidence-only-100',
+        scope: 'plan',
+        steps,
+        tokens,
+        weightedTokens,
+        planTokens,
+        planWeightedTokens,
+        message: `计划预算已用 ${Math.round(planUsedRatio * 100)}%（上限 ${planWeightedConfig.hard.toLocaleString('en-US')}）：进入「仅补证」档——只允许补齐验收证据、统一口径、写未完成说明；禁止开新子任务，禁止把未过闸的产物当成品交付。`,
+      }
+    }
+    if (planUsedRatio >= 0.8) {
+      return {
+        action: 'warn',
+        reason: 'plan-shrink-80',
+        scope: 'plan',
+        steps,
+        tokens,
+        weightedTokens,
+        planTokens,
+        planWeightedTokens,
+        message: `计划预算已用 ${Math.round(planUsedRatio * 100)}%（上限 ${planWeightedConfig.hard.toLocaleString('en-US')}）：进入收缩档——停止扩展分析（不开新对比、不加反证），只做主线收尾与底线校验（标的正确、口径唯一、证据可回溯、未完成要明说）。`,
+      }
     }
   }
   if (planWeightedConfig?.hard !== null && planWeightedConfig?.hard !== undefined && planWeightedTokens >= planWeightedConfig.soft) {

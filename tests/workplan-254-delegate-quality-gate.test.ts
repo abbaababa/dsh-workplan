@@ -477,7 +477,7 @@ test('G7 端到端：重置清 consolidation 保留 effortOverride ⇒ 重新 re
   assert.equal(dispatch.effortOverride, 'xhigh')
   assert.equal(subagents.spawned.length, 8)
   for (const spawned of subagents.spawned) {
-    assert.equal(spawned.request.agentOptions.reasoningEffort, 'low', '叶子 phase-0 一律 low 启动（自配档契约不变）')
+    assert.equal(spawned.request.agentOptions.reasoningEffort, 'xhigh', '叶子 phase-0 按分工表档启动（未配档成员继承整体档 xhigh）')
   }
 })
 

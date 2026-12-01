@@ -303,7 +303,7 @@ test('A1④a 重派读档：已配档+已思考但无预估 ⇒ leafPhaseZero �
   const expertSpawn = f.spawned.filter((s: any) => promptOf(s).includes('Expert-A')).pop()
   assert.ok(expertSpawn, '重派必须产生 Expert-A 激活')
   assert.match(promptOf(expertSpawn), /phase-0/, '未预估的旧叶子必须回 phase-0 补交')
-  assert.equal(effortOf(expertSpawn), 'low', 'phase-0 强制 low')
+  assert.equal(effortOf(expertSpawn), 'medium', 'phase-0 按分工表档启动（Expert-A 分工档 medium）')
   assert.match(promptOf(expertSpawn), /timeNotice/, 'phase-0 任务书必须写明预估义务')
 })
 

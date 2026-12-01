@@ -208,8 +208,8 @@ test('要求2 端到端：review 配置整体等级 → 状态行 effortOverride
   assert.equal(dispatch.effortOverride, 'medium')
   assert.equal(spawned.length, 8) // [2.5.4][T4] 按 D1/D2 新契约适配：复杂档 8 人分工表 ⇒ 派生 8 个叶子（原 2 人）
   for (const child of spawned) {
-    // [2.5.0][自配档] 继承降为旧计划兼容：叶子 phase-0 一律 low 启动，自配经 self_effort 接续。
-    assert.equal(child.request.agentOptions.reasoningEffort, 'low')
+    // [2.5.0][自配档] 3.5.2 起：叶子 phase-0 按分工表档启动（未配档成员继承整体档 medium），自配经 self_effort 接续。
+    assert.equal(child.request.agentOptions.reasoningEffort, 'medium')
     assert.match(child.request.prompt[0].text, /self_effort/, 'phase-0 任务书必须写明自配义务')
   }
   const status = await runtime.delegateTool(leaderAgent, { action: 'status' })
@@ -218,9 +218,9 @@ test('要求2 端到端：review 配置整体等级 → 状态行 effortOverride
 
 // [3.1.5] 版本声明统一 3.1.5（断言随定版升级；package.json、src/host.ts meta 与
 // tests/fixtures/tool-surface.json 四处由 publish-release.sh 同步）。
-test('要求5：版本声明统一 3.4.3（2.5.0 断言随定版升级）', () => {
+test('要求5：版本声明统一 3.5.2（2.5.0 断言随定版升级）', () => {
   const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'))
-  assert.equal(pkg.version, '3.4.3')
+  assert.equal(pkg.version, '3.5.2')
   const fixture = JSON.parse(readFileSync(join(process.cwd(), 'tests/fixtures/tool-surface.json'), 'utf8'))
   assert.equal(fixture.version, pkg.version, 'tool-surface 清单版本必须与包版本统一')
 })

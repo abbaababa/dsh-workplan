@@ -95,9 +95,9 @@ test('红线：自查句只留一份，但提交位置仍有短提醒', () => {
 test('红线：phase-1 不再收到 phase-0 过时流程，phase-0 仍收到完整流程', () => {
   const phase0 = buildLlmRulesBrief({ model: 'm', effort: 'max', tier: 'department' })
   const phase1 = buildLlmRulesBrief({ model: 'm', effort: 'max', tier: 'department', phase1: true })
-  assert.ok(phase0.includes('phase-0 low 启动'), 'phase-0 简报丢失开工流程')
+  assert.ok(phase0.includes('phase-0 按计划档启动'), 'phase-0 简报丢失开工流程')
   assert.ok(phase0.includes('必须先完成五步前三步'), 'phase-0 简报丢失前置流程')
-  assert.ok(!phase1.includes('phase-0 low 启动'), 'phase-1 简报仍带过时的 phase-0 启动指令')
+  assert.ok(!phase1.includes('phase-0 按计划档启动'), 'phase-1 简报仍带过时的 phase-0 启动指令')
   assert.ok(!phase1.includes('必须先完成五步前三步'), 'phase-1 简报仍带与接续块矛盾的前置指令')
   assert.ok(phase1.includes('部门负责人强制流程'), 'phase-1 简报丢失去重所需的流程标题')
 })

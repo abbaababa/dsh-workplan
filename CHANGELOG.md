@@ -1,3 +1,39 @@
+## 3.5.2 — 2026-12-01（修复：显式选择的推理档被静默降为 low）
+
+（2026-12-01 同日应用户实测追加修正·全域扩充版）**无论使用哪个大模型，规划器一律按用户初始选择的推理等级执行**（原修复仅覆盖两个预设模型的档位表）：`runPlanner` 新增用户初始档最高权威（用户档 → `DSH_WORKPLAN_PLANNER_REASONING_EFFORT` 旋钮 → 家族默认），并在任务提交时把用户档落盘存档。部门负责人与第三层专家子会话**保持按各自复杂度自判档位**（自配档/分工表档→计划档→默认档），不继承用户/主 Agent 档位——其「高被钳成 low」由 3.5.2 的 phase-0 修复与档位表修复根治。家族白名单与宿主能力钳制仍按用户规则 20 就近归一（qwen 无 max→xhigh 等），不跨家族静默改档。**v4pro／4.1 档位表最终为 low/high/xhigh/max**：补上缺失的 high 以根治「高被钳成 low」，保留 low——轻度任务照常可用低档，各级子任务一律按自己的复杂度用最合适的档位。
+
+用户实测反馈「选了 max 推理等级，执行时自动变成 low」。根治两处硬编码的 phase-0 强制 low：
+
+- **负责人子会话首次激活（`src/runtime.ts` 派发链）**：`phaseZeroActivation ? 'low' : resolveTaskEffort(...)` 改为一律 `resolveTaskEffort({ override, planned })` 单一判据（自配档→计划档→默认档）——用户显式选配的档位（max/high 等）从第一轮激活起全程生效，不再被 phase-0 静默降档。
+- **第三层专家首次激活（`src/runtime.ts` W4 专家派发）**：`leafPhaseZero ? 'low' : priorSelf` 改为优先采用分工表里负责人显式配置的档位（`assignment.effort`），仅分工表未配档时回落 low。
+- **文案同步**：`src/plan.ts` / `src/llm-rules.ts` 的 phase-0 说明由「low 启动」统一改为「按计划档 / 分工表档启动」，与实际派发口径一致。
+- **语义保持不变**：轻度任务计划档本来就是 low（省 token 语义不变）；家族白名单钳制、宿主能力钳制、自配档权威、low 禁止下派等门禁全部原样保留。
+
+另查明（非本插件问题，属 DSH 界面本身行为）：在 DSH 网页顶部把模型切换成没有 reasoning（推理档）元数据的模型（如 `yb/vanchin/deepseek-r1`）时，界面会把之前选的推理档重置为该模型的默认档或直接去掉该字段，会话随后按默认低档运行。对策：每次切换模型后，重新把推理档选回 Max 一次。
+
+## 3.5.1 — 2026-11-30（预算治理源码化：三段阀值 / 续跑短词守卫 / 质量档位）
+
+把 2026-11-30 会话 `session-274e5dab` 复盘出的四组规则，落成**可编译、可测试、可一键关闭**的源码改动。所有新行为默认开启但保留 `=0` 关闭开关，关闭后与 3.5.0 完全一致。
+
+- **续跑短词守卫（治本，`src/plan-policy.ts` + `src/runtime.ts`）**：`重试 / 继续 / 照旧 / retry …` 这类短词不再单独充当任务原文。能接上上一份任务锚点时自动合并为「原任务 + 续跑指令」；接不上（上下文已压缩）就**拦下本轮自动分解**并请用户补一句，杜绝「短词变任务、整轮跑错标的」。开关 `DSH_WORKPLAN_CONTINUATION_GUARD=0`。
+- **计划用量三段阀值（`src/step-budget.ts`）**：在原有「软上限提醒 → 硬上限熔断」之间补上 **80% 收缩档**（停止扩展分析）与 **100% 仅补证档**（只补验收证据、禁止交付未过闸产物）；新增 `hardStopRatio`（默认 1.0 保持旧行为，设 1.2 可留出仅补证窗口），并把熔断点写进提示文案。
+- **一次性 +10% 补证宽限（`src/plan-policy.ts`）**：闸门落在「全 done 但验收未过」的悬崖上时，最多给一次 `cap × 1.1` 的补证宽限，用完永久置位、不可循环申请，防止变相抬高上限。
+- **质量档位与四条底线（`src/plan-policy.ts`）**：新增 `evaluateQualityTier()`，把「底线档 L1 / 标准档 L2 / 完美档 L3」与四条不可穿透底线（标的正确、口径唯一、证据可回溯、失败要明说）编码为可判定的缺失项列表；底线缺失直接判 `L0`，不允许用任何档位包装。
+- **预算档位表（`src/plan-policy.ts`）**：S/M/L/XL 四档（1.2M / 1.6M / 2.1M / 2.7M 等效计费）与默认质量档绑定，并提供 `resolveBudgetTier()` / `estimateCalls()` 把上限换算成「还能跑几次」。
+- **锚点去重开关（`src/plan-policy.ts`）**：`shouldSuppressDuplicateAnchor()` 提供「相同锚点不重复注入」的判定，供注入侧接线；`DSH_WORKPLAN_ANCHOR_DEDUP=0` 可关闭。
+- **成本控制开关表（`src/plan-policy.ts`）**：`resolveCostControls()` 统一解析五个开关的开启状态，缺省开启、显式 `0/false/off/no` 关闭。
+- **版本与清单**：`package.json` / `package-lock.json` / `src/host.ts` 的 `PLUGIN_VERSION` / 三份 README 安装命令统一升到 **3.5.1**；新增 `src/plan-policy.ts` 与 `tests/plan-policy.test.ts`。
+
+## 3.5.0 — 2026-11-29（Causal Order / Triplet Prompting + MACoT 多智能体协作思维链引擎）
+
+本版全面采用 **Causal Order / Triplet Prompting（因果排序与三元组提示）+ MACoT（多智能体协作合成思维链）** 底层引擎（[src/causal-order-macot.ts](src/causal-order-macot.ts)），替代此前的 `DAG-Think-Twice` 实现，面向预算极度敏感的用户实现**「极高完成质量 + 全程极低 Token 消耗」**：
+
+- **预校验无环因果序自动归位（`canonicalizePlanCausalOrder`，0 额外模型调用）**：`runPlanner` 在调用 `validatePlan` 前先执行 Kahn 拓扑因果排序；即使大模型把子任务先后顺序写反，只要内部无真环即直接归位通过（并把被中介吸收的冗余捷径边自动剪除），**直接消灭整单退回重跑的数万 Token 浪费**；存在真环仍严格拦截。
+- **单轮 KV 缓存 Triplet 消歧微补丁（`tripletPrompting`，95%+ 输出压缩）**：用三元组 `(前因 X, 中介 Z, 后果 Y)` 精准区分「直接因果」与「间接冗余」，并探测同产物竞态、互指歧义、漏连文件路径与未加校验的多支线汇合；仅当因果熵分 ≥ 40 时才复用 Attempt 1 KV 缓存做 1 轮极轻量消歧——无问题只需回 5 Token `{"ok":true}`，有缺陷也只回几十 Token 迷你补丁 JSON（`addEdges`/`dropEdges`/`addGuards`），**绝不重写整份计划**（`ultra-lean` 默认关闭额外调用）。
+- **MACoT 结构化协作思维链胶囊（`extractMacotCapsule` + `synthesizeMacotUpstreamChain`）**：从已验收的部门/专家结果提取 `≤240 字` 的紧凑 MACoT 胶囊（结论 + 关键推理步骤链 + 实证事实 + 产物路径 + 防坑规则），下游专家与部门直接站在胶囊上增量推进；三元组识别出的间接冗余祖先压缩为 1 行指针（独有直连文件产物严格保留）；最终结果消息同步经 `synthesizeMacotDeliveryChain` 按因果序合成各部门交付摘要。
+- **MACoT 因果自适应推理档位校准（`calibrateMacotEfforts`）**：守护高扇出源头不配 `low` 档防误差扩散；同时让机械叶节点与**已有上游 MACoT 胶囊护航的非核心下游叶节点**向下校准 1 档，在保证结果精准的同时砍掉 `5×` 计费权重的高价思考链输出。
+- **因果序瓶颈优先调度 + 适度反思上限（`orderReadySubtasksByCausalOrder` + `renderMacotExecutionGuidance`）**：下游解锁面大的瓶颈先启动（纯并行叶节点保持原序）；仅在关键节点动态尾部提示「适度 1 次定点复核，禁止空转反思」，静态共享前缀与 Node-0 锚点 **1 字节不变**，彻底保住 90%+ 跨会话 KV 缓存命中率。
+
 ## 3.4.3 — 2026-11-29（手机与 MacBook 任务进度界面折叠交互及排版升级版）
 
 本版聚焦**任务进度界面多端阅读与交互体验**（适配手机竖屏触控、MacBook 宽屏及窄侧边栏抽屉），在保持零第三方依赖与状态数据单源契约不变的前提下做全面界面升级：

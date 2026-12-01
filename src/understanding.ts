@@ -55,6 +55,8 @@
  */
 
 import { createHash } from 'node:crypto'
+// [3.5.1] 续跑短词识别（纯函数，见 plan-policy.ts）：用于给「短词成锚」留痕。
+import { isContinuationOnly } from './plan-policy.js'
 
 import {
   DEPARTMENT_CAPABILITIES,
@@ -181,6 +183,12 @@ export interface TaskAnchor {
   sha256: string
   length: number
   sourceMessageIds: string[]
+  /**
+   * [3.5.1] 该锚点是否「只由续跑类短词构成」（如「重试」「继续」）。
+   * 真实任务锚点恒为 false / undefined；仅用于把「短词成锚」这件事留痕，
+   * 便于 runtime 与交付闸识别「这份计划其实没有任务原文可依据」。
+   */
+  continuationOnly?: boolean
 }
 
 export interface UnderstandingAudit {
@@ -1251,6 +1259,12 @@ export function buildTaskAnchor(taskText: unknown, sourceMessageIds: unknown = [
     sha256: createHash('sha256').update(storedText, 'utf8').digest('hex'),
     length: text.length,
     sourceMessageIds: ids,
+    /*
+     * [3.5.1] 只有续跑短词时把标记落下来：runtime 若拿不到上一份任务原文，
+     * 会先拦一轮让用户补全（见 runtime.ts 续跑短词守卫）；即便守卫被关掉，
+     * 这个标记也能让后续审计看出「该计划的锚点没有实质任务内容」。
+     */
+    ...(isContinuationOnly(text) ? { continuationOnly: true } : {}),
   }
 }
 

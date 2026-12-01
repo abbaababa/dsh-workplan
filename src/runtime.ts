@@ -155,6 +155,8 @@ import {
   parseTokenBudget,
   resolveProfileBudgets,
 } from './step-budget.js'
+// [3.5.1] 预算治理与质量档位策略（续跑短词守卫等纯函数，见 plan-policy.ts）。
+import { evaluateContinuationAnchor } from './plan-policy.js'
 // [3.0.0] 用户 2026-11-14 第 2、4 条：两条逐字冻结的会话固定文案。
 import { STATUS_ASSIGNED_TEXT, STATUS_ASSIGNING_TEXT, checkExpertReport, checkSubtaskQualityRequirements, detectSequentialChainTask, isQualityGatePlan } from './v3-contract.js'
 import type { PresentDenialVerdict, PresentDenyCode } from './plan.js'
@@ -183,6 +185,7 @@ import {
   planDelegations,
   buildPhaseZeroDelegateePrompt,
   resolveTaskEffort,
+  readUserSelectedEffort,
 } from './llm-rules.js'
 // [3.2.9] 角色上下文包（RCR/Latent Brief/ASTC）与供应商 KV 前缀缓存计量。
 import { buildExpertContextPacket } from './context-packets.js'
@@ -207,6 +210,7 @@ import {
   MIN_COMPLEX_DELEGATE_MEMBERS,
   adaptivePlannerEffortEnabled,
   autoInheritExpertPreRegisterEnabled,
+  causalMacotEnabled,
   directBypassEnabled,
   effectiveDepartmentExpertCap,
   effectivePlanExpertCap,
@@ -218,7 +222,21 @@ import {
   skipChildTimeNoticeEnabled,
   skipLeaderPhaseZeroEnabled,
   stepBudgetEnforceEnabled,
+  tripletPromptingEnabled,
 } from './caps.js'
+import {
+  analyzeCausalOrderTriplets,
+  applyTripletPatch,
+  autoWireTripletCausalGaps,
+  buildTripletDisambiguationPrompt,
+  calibrateMacotEfforts,
+  canonicalizePlanCausalOrder,
+  compactCausalMacotAudit,
+  extractMacotCapsule,
+  isTripletPromptApproved,
+  orderReadySubtasksByCausalOrder,
+  parseTripletPatch,
+} from './causal-order-macot.js'
 import { createProgressWatchdog, describeError } from './watchdog.js'
 import { AUTO_RESUME_DEFAULTS, autoResumeAttemptCap, decideAutoResume, liveResumeCounts } from './auto-resume.js'
 /*
@@ -640,8 +658,9 @@ export const PLANNER_HARD_MULTIPLIER = 3
  * 'max' 兜底在 resolveModelInfo 同时失败时会裸发，qw/qwen4-max 等模型不支持 max
  * ⇒ 一次规划即被 UNSUPPORTED_REASONING_EFFORT 终态拒绝；不发档位字段对任何模型
  * 都合法。本常量保留导出仅供旧测试/外部读数兼容，运行时不再作为兜底使用。
- * **绝不读取 modelSelection.reasoningEffort**。旧行为（plannerEffort || 主 Agent
- * 档位）会让主 Agent 的 low/high 直接决定拆解质量，与「子 Agent 自决档位」同源、同错。
+ * [3.5.2·2026-12-01 用户新要求] 现在**读取** modelSelection.reasoningEffort
+ * 作为规划档位最高权威（用户初始选择档），env 旋钮次之；旧行为（不读取、
+ * 让主 Agent 档位决定拆解质量）已被用户明确废止。
  */
 // [3.2.4][D5] 已废弃为运行时兜底：仅保留导出兼容旧引用；语义见上方注释。
 export const DEFAULT_PLANNER_REASONING_EFFORT = 'max'
@@ -1306,7 +1325,7 @@ export async function runPlanner(ctx: any, options: any) {
   /*
    * [2.3.9][T3/llm-rules] 用户强制要求 1/2（分配前先检测模型家族）：qwen 开头
    * 模型只允许 low / medium / xhigh，其余模型只允许 low / high / max。
-   * env 显式覆盖仍优先，覆盖值同样过静态收窄。静态约束先于宿主能力钳制执行
+   * 用户初始选择档优先，env 显式旋钮次之；两者值同样过静态收窄。静态约束先于宿主能力钳制执行
    * （两道闸：静态表权威，能力面在其上继续交集钳制，均留痕，与 U7 裁决一致）。
    * 模型名缺失⇒不施加静态约束并用原默认档，保持 [2.2.7]「无从判定⇒不阻断」旧行为。
    *
@@ -1336,10 +1355,14 @@ export async function runPlanner(ctx: any, options: any) {
   const plannerFamilyDefault = (plannerStaticAllowed && plannerStaticAllowed.includes(adaptivePlannerDefault)
     ? adaptivePlannerDefault
     : plannerModerateFallback) ?? ''
-  const requestedPlannerEffort = plannerEffort || plannerFamilyDefault
-  const plannerEffortOriginLabel = plannerEffort
-    ? 'env'
-    : (plannerFamilyDefault ? `default-${plannerFamilyDefault}` : 'default-omit')
+  // [3.5.2·2026-12-01 用户新要求] 规划器也按用户初始选择档执行（env 旋钮次之）。
+  const userPlannerEffort = readUserSelectedEffort(modelSelection?.reasoningEffort) ?? ''
+  const requestedPlannerEffort = userPlannerEffort || plannerEffort || plannerFamilyDefault
+  const plannerEffortOriginLabel = userPlannerEffort
+    ? 'user'
+    : (plannerEffort
+      ? 'env'
+      : (plannerFamilyDefault ? `default-${plannerFamilyDefault}` : 'default-omit'))
   const plannerStaticCorrection = requestedPlannerEffort !== '' && plannerStaticAllowed && !plannerStaticAllowed.includes(requestedPlannerEffort)
     ? correctEffortForModel(requestedPlannerEffort, modelSelection?.model)
     : null
@@ -1401,6 +1424,7 @@ export async function runPlanner(ctx: any, options: any) {
   const attemptReports: string[] = []
   let lastText = ''
   let forceSingleTurnRepair = false
+  let tripletPrompted = false
   for (let attempt = 1; attempt <= PLANNER_MAX_ATTEMPTS; attempt += 1) {
     if (signal.aborted) throw abortError()
     const controller = new AbortController()
@@ -1569,9 +1593,12 @@ export async function runPlanner(ctx: any, options: any) {
       const text = await collectStream(stream, onChunk, sink)
       lastText = text
       const raw = extractJson(text)
+      const canonical = causalMacotEnabled(costProfile)
+        ? canonicalizePlanCausalOrder(raw)
+        : { raw, reordered: false, prunedShortcuts: 0, notes: [] as string[] }
       // [2.3.9][T3] 事前约束：规划器显式写出集合外档位 → validatePlan 拒绝并点名，
       // 经重试回路回喂自纠（用户要求 1/2；模型名缺失⇒null⇒不施加）。
-      const validated = validatePlan(raw, { allowedEfforts: allowedEffortsForModel(modelSelection.model) })
+      const validated = validatePlan(canonical.raw, { allowedEfforts: allowedEffortsForModel(modelSelection.model) })
       if (validated.ok) {
         /*
          * [3.2.7][P0] 审计必须在回填 originalRequest **之前**跑。
@@ -1591,15 +1618,103 @@ export async function runPlanner(ctx: any, options: any) {
            * [省钱] originalRequest 仍由用户原文回填（省掉最多 8,000 字规划器
            * 输出），只是改到审计通过之后，避免自比。
            */
-          fillOriginalRequestFromTask(validated.plan, taskText)
-          const plan: any = validated.plan
-          plan.taskAnchor = guard.audit.anchor
-          plan.understandingAudit = compactUnderstandingAudit(guard.audit)
-          // [2.5.5] 归一化留痕随计划持久化，status/回放可见（治本不静默）。
-          if (Array.isArray((validated as any).notes) && (validated as any).notes.length > 0) {
-            plan.normalizations = (validated as any).notes
+          let finalPlan: any = validated.plan
+          fillOriginalRequestFromTask(finalPlan, taskText)
+          finalPlan.taskAnchor = guard.audit.anchor
+          finalPlan.understandingAudit = compactUnderstandingAudit(guard.audit)
+          const allNotes: string[] = [
+            ...canonical.notes,
+            ...(Array.isArray((validated as any).notes) ? (validated as any).notes : []),
+          ]
+          let tripletPatchApplied = false
+          if (causalMacotEnabled(costProfile)) {
+            let analysis = analyzeCausalOrderTriplets(finalPlan)
+            const shouldTripletPrompt = tripletPromptingEnabled(costProfile)
+              && options.tripletPrompting !== false
+              && (options.tripletPrompting === true || options.costProfile === 'balanced' || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1')
+              && !tripletPrompted
+              && analysis.needsTripletPrompt
+              && !signal.aborted
+            if (shouldTripletPrompt) {
+              tripletPrompted = true
+              try {
+                const tripletStream = ctx.llm.stream({
+                  provider: modelSelection.provider,
+                  model: modelSelection.model,
+                  ...(effectivePlannerEffort ? { reasoningEffort: effectivePlannerEffort } : {}),
+                  ...(plannerMaxTokens > 0 ? { maxTokens: plannerMaxTokens } : {}),
+                  messages: [
+                    { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
+                    { role: 'user', content: [{ type: 'text', text: baseUserPrompt }] },
+                    { role: 'assistant', content: [{ type: 'text', text: lastText }], source: assistantSource },
+                    { role: 'user', content: [{ type: 'text', text: buildTripletDisambiguationPrompt(analysis) }] },
+                  ],
+                  signal: controller.signal,
+                  sessionId,
+                })
+                const tripletText = await collectStream(tripletStream, onChunk)
+                if (!isTripletPromptApproved(tripletText)) {
+                  const patch = parseTripletPatch(tripletText)
+                  if (patch) {
+                    const patched = applyTripletPatch(finalPlan, patch)
+                    if (patched.applied) {
+                      const patchedValidated = validatePlan(patched.plan, { allowedEfforts: allowedEffortsForModel(modelSelection.model) })
+                      if (patchedValidated.ok) {
+                        const patchedGuard = validatePlanContext(patchedValidated.plan, {
+                          taskText,
+                          conversationContext,
+                          sourceMessageIds,
+                          strict: contextGuardStrict(),
+                        })
+                        if (patchedGuard.ok) {
+                          const patchedAnalysis = analyzeCausalOrderTriplets(patchedValidated.plan)
+                          if (patchedAnalysis.tripletEntropyScore <= analysis.tripletEntropyScore) {
+                            finalPlan = patchedValidated.plan
+                            fillOriginalRequestFromTask(finalPlan, taskText)
+                            finalPlan.taskAnchor = patchedGuard.audit.anchor
+                            finalPlan.understandingAudit = compactUnderstandingAudit(patchedGuard.audit)
+                            allNotes.push(...patched.notes)
+                            analysis = patchedAnalysis
+                            tripletPatchApplied = true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch {
+                if (signal.aborted) throw abortError()
+                /* fail-open: Triplet 微补丁消歧失败或拒收时保留已过三闸的原计划 */
+              }
+            }
+            const wired = autoWireTripletCausalGaps(finalPlan, analysis)
+            for (const edge of wired.wired) {
+              allNotes.push(`triplet-auto-wire:${edge.from}->${edge.to}(${edge.tokens.slice(0, 2).join(',')})`)
+            }
+            const analysisAfterWire = wired.wired.length > 0 ? analyzeCausalOrderTriplets(finalPlan) : analysis
+            const calibrations = calibrateMacotEfforts(finalPlan, {
+              analysis: analysisAfterWire,
+              allowedEfforts: allowedEffortsForModel(modelSelection.model),
+              costProfile,
+            })
+            for (const cal of calibrations) {
+              allNotes.push(`macot-effort:${cal.subtaskId}:${cal.from}->${cal.to}(${cal.direction})`)
+            }
+            const finalAnalysis = calibrations.length > 0 ? analyzeCausalOrderTriplets(finalPlan) : analysisAfterWire
+            finalPlan.causalMacotAudit = compactCausalMacotAudit(finalAnalysis, {
+              tripletPrompted,
+              tripletPatchApplied,
+              reorderedToCausalOrder: canonical.reordered,
+              wiredPaths: wired.wired.length,
+              effortCalibrations: calibrations.length,
+              extraPrunedShortcuts: canonical.prunedShortcuts,
+            })
           }
-          return plan
+          // [2.5.5] 归一化留痕随计划持久化，status/回放可见（治本不静默）。
+          if (allNotes.length > 0) {
+            finalPlan.normalizations = allNotes
+          }
+          return finalPlan
         }
         outcome = 'CONTEXT_GUARD'
         lastErrors = guard.errors.length > 0 ? guard.errors : guard.warnings
@@ -3458,8 +3573,12 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
         const effortRow = record.statuses.find((item: any) => item?.subtaskId === subtask.id)
         /*
          * [2.5.0][自配档] 先配置后开工（平台强制）：未登记自配整体档 ⇒ phase-0
-         * 以 low 启动（唯一职责=评估复杂度+经 review 提交自配）；已登记（含
-         * 重试/续跑/回放读回）⇒ phase-1 经 resolveTaskEffort 单一判据全程用自配档。
+         * 评估复杂度并经 review 提交自配；已登记（含重试/续跑/回放读回）⇒
+         * phase-1 经 resolveTaskEffort 单一判据全程用自配档。
+         * [3.5.2][修复 用户反馈 max→low] 首发（phase-0）的档位同样经
+         * resolveTaskEffort（自配档→计划档→默认档）单一判据读取，绝不无条件
+         * 强制 'low'：用户显式选择/规划配置的档位（含 max）从第一轮激活起全程
+         * 生效。轻度任务计划档本就是 low，省 token 语义不变。
          */
         const selfEffortConfigured = typeof effortRow?.effortOverride === 'string' && effortRow.effortOverride.length > 0
         const phaseZeroActivation = !phaseZeroCompleted && !selfEffortConfigured
@@ -3490,7 +3609,9 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
           : (Array.isArray(record?.plan?.replanHistory) && record.plan.replanHistory.length > 0
             ? String(record.plan.replanHistory[record.plan.replanHistory.length - 1]?.reason ?? '')
             : '')
-        const requestedChildEffort = phaseZeroActivation ? 'low' : resolveTaskEffort({
+        // [3.5.2] 子任务按自身复杂度档（自配档→计划档→默认档）执行，不继承用户/
+        // 主 Agent 档位；首发 phase-0 亦经此单一判据，绝不无条件强制 low。
+        const requestedChildEffort = resolveTaskEffort({
           override: effortRow?.effortOverride,
           planned: subtask.reasoningEffort,
         })
@@ -3629,6 +3750,9 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
                     artifacts: (Array.isArray(item.artifacts) ? item.artifacts : [])
                       .filter((artifact: any) => artifact?.exists === true && typeof artifact?.ref === 'string')
                       .map((artifact: any) => String(artifact.ref)),
+                    macotCapsule: item.status === 'done'
+                      ? extractMacotCapsule(item, findSubtask(record.plan, item.subtaskId)?.subtask)
+                      : null,
                   })),
                 cwd: options.cwd,
                 conversationContext,
@@ -3665,7 +3789,7 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
                 // [3.1.1] 第 4 参回注登记原文：direct/review 在负责人会话登记、执行在
                 // 新会话承接时，接续提示必须带登记证据原文，否则收尾必然被变薄退回。
                 phaseZeroContinuation: phaseZeroCompleted
-                  ? buildPhaseZeroContinuationHint(String(effortRow?.effortOverride ?? ''), phaseZeroOutput, effortRow?.effortOverride === 'low' && (effortRow?.consolidation?.assignments ?? []).length === 0, effortRow?.startPhases, phaseZeroEvidenceRef ?? '')
+                  ? buildPhaseZeroContinuationHint(String(childEffort || effortRow?.effortOverride || ''), phaseZeroOutput, effortRow?.effortOverride === 'low' && (effortRow?.consolidation?.assignments ?? []).length === 0, effortRow?.startPhases, phaseZeroEvidenceRef ?? '')
                   : preRegisteredContinuation,
                 skipTimeNotice: skipChildNotice,
                 directMode: isDirectSubtask,
@@ -3675,7 +3799,7 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
                   requested: childStaticCorrection ? requestedChildEffort : null,
                   correctionReason: childStaticCorrection?.reason ?? null,
                   tier: 'department',
-                  taskEffort: typeof effortRow?.effortOverride === 'string' ? effortRow.effortOverride : null,
+                  taskEffort: childEffort || null,
                   // [3.2.4][省钱 R6] phase-1 接续或预登记直入时简报不再重述开工流程。
                   phase1: phaseZeroCompleted || Boolean(preRegisteredStartPhases),
                 }),
@@ -5388,6 +5512,9 @@ export async function dispatchPlan(ctx: any, record: any, options: any) {
           record.errors = [...(record.errors ?? []), message].slice(-20)
         }
         break
+      }
+      if (causalMacotEnabled(record?.plan?.costProfile) && runnable.length > 1) {
+        runnable = orderReadySubtasksByCausalOrder(record.plan, runnable)
       }
       await runWithConcurrency(runnable, MAX_CONCURRENT, async (item: any) => {
         // readySubtasks() returns subtask objects (they carry `id`, not
@@ -10239,6 +10366,8 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
       ? rawStatusCount
       : undefined
     const statusBudgets = resolveProfileBudgets(statusProfile, process.env, statusSubtaskCount)
+    const causalMacotAudit = record?.plan?.causalMacotAudit
+      ?? (record?.plan && causalMacotEnabled(statusProfile) ? compactCausalMacotAudit(analyzeCausalOrderTriplets(record.plan)) : null)
     return {
       ok: true,
       version: pluginVersion,
@@ -10270,6 +10399,7 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
        * [3.2.9→3.4.2] 供应商 KV 前缀缓存计量 + 成本档位/计划总预算观测面。
        */
       cache: cacheSummary,
+      ...(causalMacotAudit ? { causalMacot: causalMacotAudit } : {}),
       budget: {
         costProfile: statusProfile,
         planTokens: computeRawTokens(cacheSummary),
@@ -10414,6 +10544,7 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
      * 已由平台持有，verify 不再要求调用方重复抄写；缺这两组时用登记证据补齐。
      */
     let registeredStartPhases: any = null
+    let verifyPlan: any = record?.plan ?? null
     if (record?.plan && row) {
       if (row.status === 'done') {
         return { ok: false, code: 'ALREADY_DONE', passed: false, subtaskId: row.subtaskId, error: '该子任务已标记完成，无需再次核验' }
@@ -10434,6 +10565,7 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
       if (leaf.member?.status === 'done') {
         return { ok: false, code: 'ALREADY_DONE', passed: false, subtaskId: leaf.row.subtaskId, member: leaf.member?.member, error: '该成员已结算，无需再次核验' }
       }
+      verifyPlan = leaf.record.plan
       planId = leaf.record.plan.planId
       subtaskId = leaf.row.subtaskId
       expectedAcceptance = Array.isArray(leaf.member?.qualityRequirements) ? leaf.member.qualityRequirements : []
@@ -10476,6 +10608,20 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
           : `验证核验未通过：${check.errors.slice(0, 5).join('；')}`,
       }
     }
+    const verifyCausalNote = (() => {
+      if (!verifyPlan || !causalMacotEnabled(verifyPlan?.costProfile)) return ''
+      const analysis = analyzeCausalOrderTriplets(verifyPlan)
+      if (analysis.nodeCount < 2) return ''
+      const vNode = analysis.nodes[subtaskId]
+      if (!vNode) return ''
+      if (vNode.inDegree >= 2) {
+        return '（Causal-Order/MACoT 汇合核对：确认报告已以硬证据定点裁决上游各支线矛盾与口径。）'
+      }
+      if (vNode.outDegree >= 2) {
+        return '（Causal-Order/MACoT 源头核对：确认核心定义与接口已一次冻结供下游 MACoT 链直接复用。）'
+      }
+      return ''
+    })()
     return {
       ok: true,
       passed: true,
@@ -10486,7 +10632,8 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
       message: (registeredStartPhases
         ? '插件核验通过：第四步证据齐全、验证全部通过。结果块可省略 phases.planning / phases.preparation（平台会自动并入 phase-0 登记原文），只写 execution / verification 与顶层字段，并按第五步以 JSON mode 交回本部门负责人。'
         : '插件核验通过：第四步证据齐全、验证全部通过。本任务没有 phase-0 登记证据，结果块必须写全 phases.planning / phases.preparation / phases.execution / phases.verification 四组，再按第五步以 JSON mode 交回本部门负责人。')
-        + (submittedChecks ? '' : '（checks 未提交：已按计划验收条目生成结构核验记录，逐条证据以结果块 acceptance 为准。）'),
+        + (submittedChecks ? '' : '（checks 未提交：已按计划验收条目生成结构核验记录，逐条证据以结果块 acceptance 为准。）')
+        + verifyCausalNote,
     }
   }
 
@@ -11651,7 +11798,7 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
    */
   /**
    * [2.5.0][自配档] 叶子自配推理等级（用户要求 2 新口径）：第三层专家/组员专用。
-   * 先配置后开工——phase-0 以 low 启动，叶子评估自己任务复杂度后经此提交自配档；
+   * 先配置后开工——phase-0 按分工表档启动（表内未配档回落 low），叶子评估自己任务复杂度后经此提交自配档；
    * 平台登记（五档白名单 + 家族钳制留痕 + delegates[].selfEffort + delegateSelfEfforts
    * 持久化回放）后立即中断 phase-0 回合，并以自配档接续 phase-1。宿主契约：
    * reasoningEffort 在子会话创建时解析（resolveChildAgentOptions），同会话换档不可行
@@ -12311,7 +12458,7 @@ ${startEvidenceRef
       }
     }
     if (!activation) {
-      // [3.1.8] 硬失败也要中断 phase-0：否则叶子会以 low 档继续跑，等于静默降档。
+      // [3.1.8] 硬失败也要中断 phase-0：否则叶子会以 phase-0 档继续跑，等于静默降档。
       interruptChildContinuable((ctx as any).subagents, childSession.id, leaderAgent, leaderId)
       const message = `自配档已登记但接续失败（已重试 1 次）：${String(lastError?.message ?? lastError)}——禁止静默降档；该成员记为 failed，负责人可重派（自配档保留，重派直接以自配档接续）`
       const text = await continuationFailed(message)
@@ -13179,9 +13326,10 @@ ${startEvidenceRef
       const retryBrief = prior
         ? buildDelegateRetryBrief(prior, probeDelegateLandedArtifacts(cwd, assignment.member), consolidationApproach)
         : ''
-      // [2.5.0][自配档] 先配置后开工：未登记自配档 ⇒ phase-0 以 low 启动（唯一
-      // 职责=self_effort）；已有自配档（含重置保留的 delegateSelfEfforts）⇒ 直接
-      // 以自配档接续 phase-1。分工表 effort 降为建议（台账保留供看板对照）。
+      // [2.5.0][自配档] 先配置后开工：未登记自配档 ⇒ phase-0 按分工表档启动
+      // （分工表未配档回落 low；职责=self_effort）；已有自配档（含重置保留的
+      // delegateSelfEfforts）⇒ 直接以自配档接续 phase-1。分工表 effort 降为建议
+      // （台账保留供看板对照）。[3.5.2] 用户显式配档（含 max）不再被 phase-0 静默降为 low。
       const stashedSelf = (row.delegateSelfEfforts as any)?.[assignment.member]
       const priorSelf = typeof stashedSelf === 'string' && stashedSelf ? stashedSelf
         : (typeof prior?.selfEffort === 'string' && prior.selfEffort ? prior.selfEffort : '')
@@ -13335,7 +13483,8 @@ ${stashedEvidenceRef
         ctx.llm && typeof ctx.llm.resolveModelInfo === 'function'
         && modelSelection?.provider && modelSelection?.model,
       )
-      const rawMemberEffort = leafPhaseZero ? 'low' : priorSelf
+      const assignedEffort = typeof assignment.effort === 'string' && REASONING_EFFORTS.includes(assignment.effort) ? assignment.effort : 'low'
+      const rawMemberEffort = leafPhaseZero ? assignedEffort : priorSelf
       const memberSupport = memberEffortQueryable && modelSelection
         ? await resolveSupportedEfforts(ctx.llm, modelSelection.provider, modelSelection.model, signal)
         : null
@@ -13381,7 +13530,7 @@ ${stashedEvidenceRef
               ...(modelSelection?.provider && modelSelection?.model
                 ? { provider: modelSelection.provider, model: modelSelection.model }
                 : {}),
-              // [2.5.0][自配档] phase-0 强制 low；phase-1 用成员自配档（权威）。
+              // [2.5.0][自配档] phase-0 按分工表档启动；phase-1 用成员自配档（权威）。
               // [3.2.4][D1] 两档都先过宿主能力钳制；'' = 模型无 reasoning 元数据 ⇒ 不发送。
               ...(memberEffort ? { reasoningEffort: memberEffort } : {}),
             },
@@ -15654,7 +15803,7 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
    */
   const goalTask = human.length === 0 ? goalRoundPlanningTask(ctx, payload, existing) : undefined
   if (human.length === 0 && goalTask === undefined) return downstream
-  const taskText = goalTask?.text ?? taskTextFromMessages(payload.messages)
+  let taskText = goalTask?.text ?? taskTextFromMessages(payload.messages)
   // [3.1.2] 单条口径：消息分类只看最新一条人类消息。全量拼接文本会把短跟进
   // （认可/谢谢/继续/进度如何）淹没在原始任务里，分类器集体失效——这是
   // 「用户确认后插件不再运行」死锁的第一根因（与 onInboxInserted 口径对齐；
@@ -15663,6 +15812,32 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
     const list = humanMessages(payload.messages)
     return list.length ? messageText(list[list.length - 1]).trim() : ''
   })()
+  /*
+   * [3.5.1][Q01 治本] 续跑短词（重试/继续/照旧…）不得单独充当任务原文。
+   *
+   * 实测 session-274e5dab：规划器降级后用户只回了两个字「重试」，插件把它当成
+   * 整个任务锚点与规划文本，生成了一张没有标的、没有要素的空壳计划，三个子任务
+   * 自己挑了沪深300 交付，交付闸只验文字与结构，最终判「可交付」。
+   *
+   * 处理：能接续上一份任务锚点 ⇒ 合并为「原任务 + 续跑指令」继续正常流程；
+   * 接不上（上下文压缩后原文不可见）⇒ 本轮不自动分解，请用户补一句任务。
+   * 关闭开关：DSH_WORKPLAN_CONTINUATION_GUARD=0。
+   */
+  const continued = evaluateContinuationAnchor(taskText, existing?.plan?.taskAnchor?.text)
+  if (continued.blocked) {
+    try {
+      appendUserMessage(session, makeUserMessage(
+        `【dsh-workplan·续跑短词守卫】${continued.message}`,
+        {
+          kind: 'workplan-continuation-guard',
+          form: 'notice',
+          summary: '续跑短词未单独成锚：已拦截空壳计划生成',
+        },
+      ))
+    } catch { /* 通知失败不阻断主流程：下面照样拒绝本轮自动分解 */ }
+    return downstream
+  }
+  if (continued.merged) taskText = continued.merged
   if (!taskText) return downstream
   // 确认回复路由优先于社交短语判定（与 onInboxInserted 同序），否则「好的/可以/没问题/ok」会被 isSocialMessage 拦截导致认可闸门永远不放行。
   if (lastHumanText && isUserConfirmation(lastHumanText)) {

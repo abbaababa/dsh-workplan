@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "3.4.3",
-  "description": "Automatic task decomposition, real department subagents, and a responsive workplan dashboard for DeepSeek Harness — with 90%+ KV-cache token savings, compaction-proof anti-drift anchors, auto-salvage delivery, and instant agent wake-up.",
+  "version": "3.5.2",
+  "description": "Say one sentence: it splits the work into small tasks, gives them to several AIs, checks every result and keeps the evidence so you can review anytime.",
   "type": "module",
   "license": "MIT",
   "repository": {

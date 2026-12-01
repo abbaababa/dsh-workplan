@@ -10,9 +10,10 @@
  * 本模块不写状态、不读会话；只接收 plan/statuses/lessonsBrief 等纯数据。
  */
 
-import { resolveCostProfile } from './caps.js'
+import { causalMacotEnabled, resolveCostProfile } from './caps.js'
 import { compileBrief, renderBrief, type BriefSource } from './context-brief.js'
 import { renderContextOmissions, routeContext, type ContextItem, type ContextStage } from './context-router.js'
+import { analyzeCausalOrderTriplets, extractMacotCapsule, renderMacotExecutionGuidance } from './causal-order-macot.js'
 import { dependencyResultBrief, findSubtask, flattenSubtasks } from './plan.js'
 
 export interface ExpertContextInput {
@@ -176,19 +177,54 @@ export function buildExpertContextPacket(input: ExpertContextInput): string {
   }
 
   const dependsOn = Array.isArray(subtask.dependsOn) ? subtask.dependsOn : []
-  for (const depId of dependsOn.slice(0, 8)) {
+  const causalAnalysis = causalMacotEnabled(profile) ? analyzeCausalOrderTriplets(plan) : null
+  const doneDepIds = new Set(
+    dependsOn
+      .filter((depId: any) => statusOf(input.statuses, String(depId))?.status === 'done')
+      .map((depId: any) => String(depId)),
+  )
+  const orderedDepIds = causalAnalysis
+    ? [...dependsOn.slice(0, 8)].sort((a: any, b: any) => {
+      const ra = causalAnalysis.nodes[String(a)]?.causalRank ?? 9999
+      const rb = causalAnalysis.nodes[String(b)]?.causalRank ?? 9999
+      return ra - rb
+    })
+    : dependsOn.slice(0, 8)
+  for (const depId of orderedDepIds) {
     const dep = findSubtask(plan, String(depId))?.subtask
     const depStatus = statusOf(input.statuses, String(depId))
     if (!dep && !depStatus) continue
+    const shortcut = causalAnalysis && dependsOn.length >= 2 && depStatus?.status === 'done'
+      ? causalAnalysis.indirectShortcuts.find((edge) =>
+        edge.to === subtaskId
+        && edge.from === String(depId)
+        && !edge.preservedDirectArtifact
+        && edge.via.some((m) => doneDepIds.has(m)))
+      : undefined
+    if (shortcut) {
+      const via = shortcut.via.filter((m) => doneDepIds.has(m))
+      items.push({
+        id: `dependency:${String(depId)}`,
+        kind: 'dependency',
+        text: `依赖 ${String(depId)} ${clip(dep?.title, 60)}（已由因果序中介 ${via.join('、')} 吸收，Triplet 省 token；详情按 ref 取回）`,
+        priority: 'normal',
+        role: 'expert',
+        stage: '*',
+        relevance: 45,
+        ref: `status.${String(depId)}`,
+      })
+      continue
+    }
     const artifacts = (Array.isArray(depStatus?.artifacts) ? depStatus.artifacts : [])
       .filter((item: any) => item && item.exists !== false && typeof item.ref === 'string' && item.ref)
       .map((item: any) => String(item.ref))
       .slice(0, 4)
-    const summary = dependencyResultBrief(depStatus?.summary)
+    const capsule = depStatus?.status === 'done' ? extractMacotCapsule(depStatus, dep) : null
+    const summary = capsule ? `[MACoT] ${capsule.text}` : dependencyResultBrief(depStatus?.summary)
     const reason = clip(depStatus?.error, 240)
     const text = [
       `依赖 ${String(depId)} ${clip(dep?.title, 80)}｜状态 ${String(depStatus?.status ?? 'pending')}`,
-      summary ? `摘要：${summary}` : '',
+      summary ? (capsule ? summary : `摘要：${summary}`) : '',
       reason ? `原因：${reason}` : '',
       artifacts.length > 0 ? `已落盘产物：${artifacts.join('、')}` : '',
     ].filter(Boolean).join('｜')
@@ -313,6 +349,19 @@ export function buildExpertContextPacket(input: ExpertContextInput): string {
       stage: '*',
       relevance: 65,
       ref: `subtask.${subtaskId}.risk`,
+    })
+  }
+  const macotGuidance = causalAnalysis ? renderMacotExecutionGuidance(causalAnalysis, subtaskId) : ''
+  if (macotGuidance) {
+    items.push({
+      id: 'macot:causal-guidance',
+      kind: 'strategy',
+      text: macotGuidance,
+      priority: 'high',
+      role: 'expert',
+      stage: '*',
+      relevance: 86,
+      ref: `plan.causalMacotAudit.${subtaskId}`,
     })
   }
 

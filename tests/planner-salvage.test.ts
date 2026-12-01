@@ -310,7 +310,7 @@ test('两个旋钮：MAX_TOKENS / REASONING_EFFORT 透传给模型调用；不�
   await withEnv('DSH_WORKPLAN_PLANNER_MAX_TOKENS', undefined, async () => {
     await withEnv('DSH_WORKPLAN_PLANNER_REASONING_EFFORT', undefined, async () => {
       const seen: any[] = []
-      const { options, telemetry } = runOptions()
+      const { options, telemetry } = runOptions({ modelSelection: { provider: 'fake-provider', model: 'fake-model' } })
       await assert.rejects(() => runPlanner(fakeCtx(quickFail, seen), { ...options, telemetry }))
       assert.ok(seen.length >= 1, '至少调用一次模型')
       assert.equal(seen[0].maxTokens, undefined, '不设旋钮时不得擅自封顶')
@@ -326,7 +326,7 @@ test('两个旋钮：MAX_TOKENS / REASONING_EFFORT 透传给模型调用；不�
   await withEnv('DSH_WORKPLAN_PLANNER_MAX_TOKENS', '4096', async () => {
     await withEnv('DSH_WORKPLAN_PLANNER_REASONING_EFFORT', 'low', async () => {
       const seen: any[] = []
-      const { options, telemetry } = runOptions()
+      const { options, telemetry } = runOptions({ modelSelection: { provider: 'fake-provider', model: 'fake-model' } })
       await assert.rejects(() => runPlanner(fakeCtx(quickFail, seen), { ...options, telemetry }))
       assert.ok(seen.length >= 1, '至少调用一次模型')
       assert.equal(seen[0].maxTokens, 4096, '封顶旋钮必须透传')
@@ -343,15 +343,12 @@ test('两个旋钮：MAX_TOKENS / REASONING_EFFORT 透传给模型调用；不�
 })
 
 /*
- * [2.2.0][T13b/推理等级] 规划器停止继承（用户 2026-11-08 决策 5，选项 A）。
- *
- * 修复前 runtime.ts 是 `plannerEffort || modelSelection.reasoningEffort`：主 Agent
- * 用 low 省成本时规划器也低档，拆解变浅；主 Agent 用 max 时又替用户多花钱。
- * 修复后规划档位只有两个来源：合法旋钮值，或默认 max。本用例把「主 Agent 三档
- * 全试一遍 + 旋钮合法/非法/缺省」全部钉住，任何把 modelSelection 重新接回规划
- * 路径的改动都会在这里红灯。
+ * [3.5.2·2026-12-01 用户新要求] 规划器恢复读取用户初始档（用户实测要求
+ * 「不管哪个模型都按用户初始等级执行」）：优先级为用户初始档 → env 旋钮 →
+ * 家族默认档。本用例把「用户档三档全试 + 缺省 + 旋钮合法/非法/大小写/空白
+ * + 家族收窄」全部钉住：任何一条路径把用户档静默改掉的改动都会在这里红灯。
  */
-test('规划器停止继承：主 Agent low/high/max 一律得家族默认 high；旋钮合法值覆盖、非法值回落（2.5.2）', async () => {
+test('规划器按用户初始档执行：主 Agent 档即用户档；无用户档时按旋钮/家族默认（3.5.2 用户新要求）', async () => {
   const quickFail: Scenario = async function* (signal) {
     await waitOrAbort(5, signal)
     yield { type: 'text-delta', text: '{}' }
@@ -370,26 +367,34 @@ test('规划器停止继承：主 Agent low/high/max 一律得家族默认 high�
     return { effort: seen[0].reasoningEffort, telemetry }
   }
 
+  // 3.5.2 新契约：用户初始档（主 Agent 档）是规划器的最高权威。
   for (const main of ['low', 'high', 'max']) {
     const { effort, telemetry } = await run(main, undefined)
-    assert.equal(effort, 'high', `主 Agent=${main} 时规划器不得继承，必须取家族默认 high`)
-    assert.equal(telemetry.reasoningEffort, 'high', `主 Agent=${main} 时遥测必须记录实际生效的 high`)
-    assert.equal(telemetry.reasoningEffortSource, 'default-high')
+    assert.equal(effort, main, `用户档=${main} 时规划器必须按用户档执行`)
+    assert.equal(telemetry.reasoningEffort, main, `用户档=${main} 时遥测必须记录实际生效档`)
+    assert.equal(telemetry.reasoningEffortSource, 'user')
   }
+
+  // 用户档优先于 env 旋钮（新契约）：用户 max + 旋钮 low ⇒ 仍然 max。
+  const userBeatsKnob = await run('max', 'low')
+  assert.equal(userBeatsKnob.effort, 'max', '用户初始档必须高于 env 旋钮')
+  assert.equal(userBeatsKnob.telemetry.reasoningEffortSource, 'user')
 
   // 主 Agent 未指定档位时也不得变成 undefined（旧实现会把 undefined 透传给宿主→再次继承）。
   const undefinedMain = await run(undefined, undefined)
-  assert.equal(undefinedMain.effort, 'high', '主 Agent 未指定档位时规划器仍须显式取家族默认 high')
+  assert.equal(undefinedMain.effort, 'high', '无用户档时规划器仍须显式取家族默认 high')
+  assert.equal(undefinedMain.telemetry.reasoningEffortSource, 'default-high')
 
-  const lowKnob = await run('max', 'low')
-  assert.equal(lowKnob.effort, 'low', '合法旋钮值必须覆盖默认档（保留降本/提速出口）')
+  // 无用户档时，env 旋钮恢复为第一优先级（保留降本/提速出口）。
+  const lowKnob = await run(undefined, 'low')
+  assert.equal(lowKnob.effort, 'low', '无用户档时合法旋钮值必须生效')
   assert.equal(lowKnob.telemetry.reasoningEffortSource, 'env')
 
-  const upperKnob = await run('max', 'LOW')
+  const upperKnob = await run(undefined, 'LOW')
   assert.equal(upperKnob.effort, 'low', '大小写不应把合法档位变成非法值并静默抬高成本')
 
-  const invalidKnob = await run('low', 'ultra')
-  assert.equal(invalidKnob.effort, 'high', '非法旋钮值不得发给模型，必须回落家族默认 high')
+  const invalidKnob = await run(undefined, 'ultra')
+  assert.equal(invalidKnob.effort, 'high', '无用户档且旋钮非法值不得发给模型，必须回落家族默认 high')
   assert.equal(invalidKnob.telemetry.reasoningEffortSource, 'default-high')
 
   /*
@@ -401,11 +406,11 @@ test('规划器停止继承：主 Agent low/high/max 一律得家族默认 high�
    * （env 合法值不因此报错、来源标记仍是 env），但**实际发送**须过模型家族静态闸
    * ——fake-model 判 'other' ⇒ {low,high,max}：medium→low、xhigh→high（修正轨自动
    * 降级 + 遥测留痕，不中断）；对照 qwen-fake ⇒ {low,medium,xhigh}：high→medium、
-   * max→xhigh。大小写/trim 两用例改在 qwen 家族上验证原意（合法集内原样透传）。
+   * max→xhigh。[3.5.2·用户新要求] 用户初始档优先于 env：旋钮只在无用户档时生效。
    */
   const expectedForOther: Record<string, string> = { low: 'low', medium: 'low', high: 'high', xhigh: 'high', max: 'max' }
   for (const knob of ['low', 'medium', 'high', 'xhigh', 'max']) {
-    const r = await run('max', knob)
+    const r = await run(undefined, knob)
     assert.equal(r.effort, expectedForOther[knob], `非 qwen 家族旋钮 ${knob} 必须按 {low,high,max} 收窄后发送`)
     assert.ok(String(r.telemetry.reasoningEffortSource).startsWith('env'), `旋钮 ${knob} 的来源标记必须是 env`)
     if (expectedForOther[knob] !== knob) {
@@ -415,18 +420,18 @@ test('规划器停止继承：主 Agent low/high/max 一律得家族默认 high�
 
   const expectedForQwen: Record<string, string> = { low: 'low', medium: 'medium', high: 'medium', xhigh: 'xhigh', max: 'xhigh' }
   for (const knob of ['low', 'medium', 'high', 'xhigh', 'max']) {
-    const r = await run('max', knob, 'qwen-fake')
+    const r = await run(undefined, knob, 'qwen-fake')
     assert.equal(r.effort, expectedForQwen[knob], `qwen 家族旋钮 ${knob} 必须按 {low,medium,xhigh} 收窄后发送`)
     assert.ok(String(r.telemetry.reasoningEffortSource).startsWith('env'), `qwen 旋钮 ${knob} 的来源标记必须是 env`)
   }
 
-  const mediumCase = await run('max', 'MEDIUM', 'qwen-fake')
+  const mediumCase = await run(undefined, 'MEDIUM', 'qwen-fake')
   assert.equal(mediumCase.effort, 'medium', '大写合法档不得被大小写打成非法值')
-  const xhighSpaced = await run('max', ' xhigh ', 'qwen-fake')
+  const xhighSpaced = await run(undefined, ' xhigh ', 'qwen-fake')
   assert.equal(xhighSpaced.effort, 'xhigh', '前后空白的合法档必须 trim 后命中白名单')
 
   for (const bad of ['foo', 'xhighX', 'medium-high', 'MAX']) {
-    const r = await run('low', bad)
+    const r = await run(undefined, bad)
     // 'MAX' 归一后是合法 max（env 路径）；其余非法回落家族默认 high——都不许把乱值发给模型。
     assert.ok(['max', 'high'].includes(r.effort), `非法/边界旋钮 ${bad} 不得原样发给模型：${r.effort}`)
     if (bad !== 'MAX') {

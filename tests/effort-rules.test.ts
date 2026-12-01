@@ -260,7 +260,7 @@ test('A3c 规划器（旧宿主+qwen 命名模型）：env 显式 max 被静态�
       taskText: '静态闸规划用例',
       cwd: '/tmp',
       sessionId: `session-effort-rules-${stamp}`,
-      modelSelection: { provider: `p-${stamp}`, model: `qwen-planner-${stamp}`, reasoningEffort: 'low' },
+      modelSelection: { provider: `p-${stamp}`, model: `qwen-planner-${stamp}` },
       signal: new AbortController().signal,
       conversationContext: '',
       budget: {},
