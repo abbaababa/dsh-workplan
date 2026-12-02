@@ -3,7 +3,7 @@
 > **Two selling points, one line: a full ISO/IEC 15408:2026 evidence pack you can verify with 5 commands, and a one-command install with zero runtime dependencies.**
 
 [![verify](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml/badge.svg)](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml)
-[![version](https://img.shields.io/badge/version-3.5.3-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.3)
+[![version](https://img.shields.io/badge/version-3.5.4-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.4)
 
 Adds "plan first → dispatch real department subagents → watch progress in the sidebar" to **DeepSeek Harness (DSH)**. No app, no DSH source patch, no page replacement.
 
@@ -11,6 +11,7 @@ Adds "plan first → dispatch real department subagents → watch progress in th
 - Up to 5 department leads start per round; the whole session tree is capped by the host's `maxActiveSubagents` (default 8)
 - The **Task progress** panel shows who is working, how far, and what is stuck
 - **Latest core capabilities (rock-solid delivery & extreme token savings)**:
+  - **Weak-model test-time boost & inference scaling engine (3.5.4)**: Plugin-level implementation of Verifier-Coupled Effort Escalation (+1 rung only upon deterministic rejection, 0 cost on first-pass success), KV-cached Best-of-2 monotonic refinement for weak/small models, dynamic-tail RAT micro-protocol (0 bytes on strong clean runs), On-Policy trajectory correction & `ARTIFACT_INVALID` self-repair, and session-local In-Context TTRL guardrails
   - **3-tier adaptive planner effort (3.5.3)**: Simple tasks take the 0-token fast path or `low` effort, normal complex work caps at `medium`/`high` to avoid planner stalls, and **ultra-hard architecture / multi-department / deep-research tasks automatically unlock `xhigh`/`max`** (while honoring lower user-selected caps)
   - **Causal Order / Triplet + MACoT engine (3.5.0)**: Zero-token topological causal-order canonicalization prevents whole-plan retries, high-entropy triplets use single-shot KV-cached micro-patches (`{"ok":true}` or tiny diffs), and upstream verified steps condense into ≤240-char MACoT capsules that downshift downstream thinking costs without losing quality
   - **Extreme token savings**: 90%+ cross-subtask KV prefix-cache hit rate, streamlined single-session execution by default (skipping redundant setup rounds and trimming 71% of unused tool definitions), zero-subagent direct answers for read-only questions, and three-stage billing-weighted budgets that never falsely kill high-cache tasks
@@ -106,7 +107,7 @@ The full contract — roles, data shapes, state machine, recovery, and the three
 ## Install
 
 ```bash
-dsh plugin --profile web add dsh-workplan@3.5.3
+dsh plugin --profile web add dsh-workplan@3.5.4
 ```
 
 Restart the DSH Web process (or reload the page) so the bundle is picked up.

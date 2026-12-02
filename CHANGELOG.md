@@ -1,3 +1,12 @@
+## 3.5.4 — 2026-12-02（弱模型测试时增智与推理缩放引擎 + 169 字精炼简介）
+
+- **弱模型测试时增智核心引擎（[src/test-time-boost.ts](src/test-time-boost.ts) + [src/caps.ts](src/caps.ts) + [src/plan.ts](src/plan.ts) + [src/runtime.ts](src/runtime.ts)）**：在不改变静态 KV 共享前缀（100% 跨子任务缓存不变）与零权重修改边界的前提下，落地四条路线中最适合插件层的推理增智机制：
+  - **校验器耦合自适应升档（`escalateEffortOnVerifierFailure`）**：仅当规划器（`INVALID_PLAN` / `CONTEXT_GUARD` / `INVALID_JSON`）或子任务执行（`EVIDENCE_UNPARSABLE` / `EVIDENCE_MISSING` / `EVIDENCE_INCOMPLETE` / `ARTIFACT_INVALID`）被确定性校验器实际拦截失败后，才沿当前模型家族梯级 +1 升档（`balanced` 默认开启，`ultra-lean` 与 `full` 旧锁档默认关闭），首过 **0 额外 Token 开销**；
+  - **程序化计划体检 + 有界 KV 缓存 Best-of-2 单调择优（`scorePlanVerifiability` / `shouldTriggerBestOfNPlanning` / `selectBetterPlanCandidate`）**：零 LLM 调用评估验收可机检性、产物步骤具体度、因果干净度、锚点对齐与弱模型原子粒度；弱模型首版 < 65 分且不与 Triplet 微补丁冲突时触发 1 次 KV 缓存精修，严格高分才替换；
+  - **On-Policy 轨迹纠偏与实质产物盘上自修（`buildOnPolicyCorrectionDirective` / `ARTIFACT_INVALID` / `buildOnPolicyVerifierRetrospective`）**：拦截纯待补充草稿/缺失标签或截断 HTML，先给 1 次不重做已有工作的精准原地自修，修通后自动将校验失败轨迹提炼写入复盘教训；
+  - **轻量模型 RAT 读验微协议 + 同计划实时自适配（`classifyModelCapacityTier` / `renderTestTimeExecutionTail` / `recordSessionVerifierSignal`）** 与 **T1 工具体检增强（`dsh_workplan_verify` 返回 `verifierHints` 与 `artifactAudit`）**：仅写入 `buildChildPrompt` 动态尾部，主力模型首过 0 字节冗余。
+- **三渠道精炼简介更新**：`package.json`、`locale/zh.json`、`locale/en.json`、GitHub 与插件市场目录统一收口至 169 字以内精准简介；新增 `tests/test-time-boost.test.ts` 全套单测。
+
 ## 3.5.3 — 2026-12-02（规划器三阶智能自适应推理档位 + 实质质量与预算闭环 + 实机面板效果图）
 
 - **规划器三阶智能自适应分级（`classifyPlanningComplexity` + `runPlanner`，`src/runtime.ts`）**：在默认的 `balanced` 省钱均衡模式下，将原先的二阶封顶升级为 `light / moderate / heavy` 三阶自适应分类——轻度单域任务走 `low`（或 0 Token 快路径），普通复杂任务封顶家族中等档（非 `qwen` 为 `high`、`qwen` 为 `medium`），**超复杂全链路架构、跨 ≥3 部门、并发/安全根因审计与深度研报级任务自动放行至 `max`（`qwen` 为 `xhigh`，若用户选档更低则尊重用户上限）**；同时修复 `DSH_WORKPLAN_PLANNER_REASONING_EFFORT` 在 `balanced` 模式下被遮蔽的问题，并在遥测记录 `planningComplexity`，新增 `tests/planner-adaptive-effort-3tier.test.ts`。

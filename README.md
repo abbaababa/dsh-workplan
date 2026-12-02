@@ -3,7 +3,7 @@
 > **两个卖点，一句话：ISO/IEC 15408:2026 全套安全证据，5 条命令自己验；安装一条命令、零第三方运行时依赖。**
 
 [![verify](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml/badge.svg)](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml)
-[![version](https://img.shields.io/badge/version-3.5.3-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.3)
+[![version](https://img.shields.io/badge/version-3.5.4-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.4)
 
 给 **DeepSeek Harness（DSH）** 加一段「先拆计划 → 真派部门子 Agent 去做 → 左侧栏实时看进度」的能力。不装 App、不改 DSH 源码、不换页面。
 
@@ -11,6 +11,7 @@
 - 每轮最多 5 个部门负责人并行启动；负责人还会再派专家，整棵会话树同时活跃的子 Agent 受宿主 `maxActiveSubagents` 约束（默认 8）
 - 左侧栏「任务进度」：谁在做、做到哪、哪件卡住了
 - **最新核心能力（既稳又极省 Token）**：
+  - **弱模型测试时增智与推理缩放引擎（3.5.4）**：基于 Inference Scaling Laws、Best-of-N、RAT 读验交替、On-Policy 原地纠偏与会话内自适配实现插件级增智——平时首过 **0 额外消耗**，仅在校验器真实打回后 +1 升档，弱模型自动 KV 缓存 Best-of-2 单调择优，盘上损坏产物/空草稿先 1 轮定向自修并同计划实时防踩坑
   - **三阶智能规划档位（3.5.3）**：简单小活走 0 Token 快路径或 `low` 档，常规复杂任务封顶 `medium/high` 防烧钱卡死，**超难全链路/跨多部门/深度研报自动放行 `xhigh/max`**（同时尊重你更低的手选上限）
   - **Causal Order / Triplet + MACoT 协作引擎（3.5.0）**：零开销因果拓扑序自动归位消除返工重试，高风险三元组才发微补丁消歧；上游提炼 ≤240 字 MACoT 思维链胶囊替代 800 字长文并按需下调下游推理档位，兼顾极高交付质量与极限省钱
   - **极致省钱**：跨子任务共享前缀（KV 缓存命中率 90%+），默认免除多余建会话与无效预告回合、裁剪 71% 无用工具说明；简单只读提问直接回答不建子会话；三段预算与实花权重控预算，绝不误杀高缓存长任务
@@ -97,7 +98,7 @@ grep -RInE "child_process|execSync|eval\(|writeFileSync" src || echo "0 命中�
 ## 一键安装
 
 ```bash
-dsh plugin --profile web add dsh-workplan@3.5.3
+dsh plugin --profile web add dsh-workplan@3.5.4
 ```
 
 装完**重启一次 DSH Web**（或重新载入当前页面）让插件生效。

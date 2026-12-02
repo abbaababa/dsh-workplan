@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task progress",
-    "description": "Splits one sentence into clear steps, dispatches department AIs, and verifies every result; plain-language progress view (collapsible work items for mobile & MacBook) with 3-tier adaptive planning (auto Max for hard tasks), Causal-Order/MACoT & 90%+ cache token savings, anti-drift anchors, and auto-salvage."
+    "description": "Splits tasks for department AIs with strict verification, 3-tier planning (auto Max), Causal-Order/MACoT, 90%+ cache savings, weak-model boost, and mobile/Mac UI."
   }
 }

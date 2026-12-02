@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "3.5.3",
-  "description": "Say one sentence: splits work into clear steps, dispatches real department AIs, verifies every result with evidence, and tracks progress live — with 3-tier adaptive planning (auto Max for hard tasks), Causal-Order/MACoT & 90%+ KV-cache token savings, and a collapsible mobile/MacBook board.",
+  "version": "3.5.4",
+  "description": "Splits tasks for department AIs with strict verification, 3-tier planning (auto Max), Causal-Order/MACoT, 90%+ cache savings, weak-model boost, and mobile/Mac UI.",
   "type": "module",
   "license": "MIT",
   "repository": {

@@ -160,6 +160,7 @@ import {
   assessPlanQuality,
   classifyPlanUsage,
   evaluateContinuationAnchor,
+  isHollowAcceptanceEvidence,
   requestEvidenceExtension,
   resolveBudgetTier,
   resolveCostControls,
@@ -220,6 +221,7 @@ import {
   MIN_COMPLEX_DELEGATE_MEMBERS,
   adaptivePlannerEffortEnabled,
   autoInheritExpertPreRegisterEnabled,
+  bestOfNPlanningMode,
   causalMacotEnabled,
   directBypassEnabled,
   effectiveDepartmentExpertCap,
@@ -232,8 +234,24 @@ import {
   skipChildTimeNoticeEnabled,
   skipLeaderPhaseZeroEnabled,
   stepBudgetEnforceEnabled,
+  testTimeBoostEnabled,
   tripletPromptingEnabled,
+  verifierEffortEscalationEnabled,
 } from './caps.js'
+import {
+  buildBestOfNRefinementPrompt,
+  buildOnPolicyCorrectionDirective,
+  buildOnPolicyVerifierRetrospective,
+  classifyModelCapacityTier,
+  createSessionAdaptationState,
+  escalateEffortOnVerifierFailure,
+  recordSessionVerifierSignal,
+  renderSessionAdaptationTail,
+  renderTestTimeExecutionTail,
+  scorePlanVerifiability,
+  selectBetterPlanCandidate,
+  shouldTriggerBestOfNPlanning,
+} from './test-time-boost.js'
 import {
   analyzeCausalOrderTriplets,
   applyTripletPatch,
@@ -1535,6 +1553,11 @@ export async function runPlanner(ctx: any, options: any) {
   let lastText = ''
   let forceSingleTurnRepair = false
   let tripletPrompted = false
+  const plannerCapacityTier = classifyModelCapacityTier(modelSelection?.model)
+  let attemptPlannerEffort = effectivePlannerEffort
+  const effortEscalations: Array<{ attempt: number; from: string; to: string; code: string }> = []
+  let bestOfNUsed = false
+  let bestOfNCandidates = 1
   for (let attempt = 1; attempt <= PLANNER_MAX_ATTEMPTS; attempt += 1) {
     if (signal.aborted) throw abortError()
     const controller = new AbortController()
@@ -1694,7 +1717,7 @@ export async function runPlanner(ctx: any, options: any) {
         provider: modelSelection.provider,
         model: modelSelection.model,
         // [2.2.7] '' = 模型无 reasoning 元数据，不发送档位字段（发送必被宿主拒绝）。
-        ...(effectivePlannerEffort ? { reasoningEffort: effectivePlannerEffort } : {}),
+        ...(attemptPlannerEffort ? { reasoningEffort: attemptPlannerEffort } : {}),
         ...(plannerMaxTokens > 0 ? { maxTokens: plannerMaxTokens } : {}),
         messages: plannerMessages,
         signal: controller.signal,
@@ -1736,6 +1759,95 @@ export async function runPlanner(ctx: any, options: any) {
             ...canonical.notes,
             ...(Array.isArray((validated as any).notes) ? (validated as any).notes : []),
           ]
+          // [3.5.4] 程序化计划可验证性打分 + 有界 KV 缓存 Best-of-2 单调择优
+          const preAnalysis = causalMacotEnabled(costProfile) ? analyzeCausalOrderTriplets(finalPlan) : null
+          const willRunTripletPatch = Boolean(
+            preAnalysis
+            && tripletPromptingEnabled(costProfile)
+            && options.tripletPrompting !== false
+            && (options.tripletPrompting === true || options.costProfile === 'balanced' || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1')
+            && !tripletPrompted
+            && preAnalysis.needsTripletPrompt,
+          )
+          let planQuality = scorePlanVerifiability(
+            finalPlan,
+            preAnalysis,
+            { capacityTier: plannerCapacityTier, understandingAudit: finalPlan.understandingAudit },
+          )
+          if (
+            testTimeBoostEnabled(costProfile)
+            && !usedMultiTurnRepairDraft
+            && !useSingleTurnRepairDraft
+            && shouldTriggerBestOfNPlanning({
+              score: planQuality,
+              capacityTier: plannerCapacityTier,
+              costProfile,
+              explicitOption: options.bestOfN,
+              tripletPromptingOption: options.tripletPrompting,
+              willRunTripletPatch,
+            })
+            && !signal.aborted
+          ) {
+            bestOfNUsed = true
+            try {
+              const cand2Stream = ctx.llm.stream({
+                provider: modelSelection.provider,
+                model: modelSelection.model,
+                ...(attemptPlannerEffort ? { reasoningEffort: attemptPlannerEffort } : {}),
+                ...(plannerMaxTokens > 0 ? { maxTokens: plannerMaxTokens } : {}),
+                messages: [
+                  { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
+                  { role: 'user', content: [{ type: 'text', text: baseUserPrompt }] },
+                  { role: 'assistant', content: [{ type: 'text', text: lastText }], source: assistantSource },
+                  { role: 'user', content: [{ type: 'text', text: buildBestOfNRefinementPrompt(planQuality, plannerCapacityTier) }] },
+                ],
+                signal: controller.signal,
+                sessionId,
+              })
+              const cand2Text = await collectStream(cand2Stream, onChunk)
+              const cand2Raw = extractJson(cand2Text)
+              const cand2Canonical = causalMacotEnabled(costProfile)
+                ? canonicalizePlanCausalOrder(cand2Raw)
+                : { raw: cand2Raw, reordered: false, prunedShortcuts: 0, notes: [] as string[] }
+              const cand2Validated = validatePlan(cand2Canonical.raw, { allowedEfforts: allowedEffortsForModel(modelSelection.model) })
+              if (cand2Validated.ok) {
+                const cand2Guard = validatePlanContext(cand2Validated.plan, {
+                  taskText,
+                  conversationContext,
+                  sourceMessageIds,
+                  strict: contextGuardStrict(),
+                })
+                if (cand2Guard.ok) {
+                  bestOfNCandidates = 2
+                  const cand2Plan: any = cand2Validated.plan
+                  fillOriginalRequestFromTask(cand2Plan, taskText)
+                  cand2Plan.taskAnchor = cand2Guard.audit.anchor
+                  cand2Plan.understandingAudit = compactUnderstandingAudit(cand2Guard.audit)
+                  const cand2Analysis = causalMacotEnabled(costProfile) ? analyzeCausalOrderTriplets(cand2Plan) : null
+                  const cand2Score = scorePlanVerifiability(cand2Plan, cand2Analysis, {
+                    capacityTier: plannerCapacityTier,
+                    understandingAudit: cand2Plan.understandingAudit,
+                  })
+                  const picked = selectBetterPlanCandidate(
+                    { plan: finalPlan, score: planQuality },
+                    { plan: cand2Plan, score: cand2Score },
+                  )
+                  if (picked.winner === 'b') {
+                    const prevScore = planQuality.score
+                    finalPlan = picked.plan
+                    lastText = cand2Text
+                    planQuality = picked.score
+                    allNotes.push(...cand2Canonical.notes, `best-of-n:upgraded(${prevScore}->${picked.score.score})`)
+                  } else {
+                    allNotes.push(`best-of-n:kept-cand1(${planQuality.score}>=${cand2Score.score})`)
+                  }
+                }
+              }
+            } catch {
+              if (signal.aborted) throw abortError()
+              /* fail-open: Best-of-2 失败或被拒时安全保留已过三闸的 Candidate 1 */
+            }
+          }
           let tripletPatchApplied = false
           if (causalMacotEnabled(costProfile)) {
             let analysis = analyzeCausalOrderTriplets(finalPlan)
@@ -1750,7 +1862,7 @@ export async function runPlanner(ctx: any, options: any) {
               try {
                 // [3.5.3][省钱] Triplet 微补丁只吐 {"ok":true} 或迷你边补丁，绝不跑 max/high 思考链：
                 // 在 balanced 模式下强制压到 low（并过模型支持清单钳制），省掉整整一次高价推理开销。
-                const rawTripletEffort = costProfile === 'full' ? effectivePlannerEffort : 'low'
+                const rawTripletEffort = costProfile === 'full' ? attemptPlannerEffort : 'low'
                 const tripletEffort = rawTripletEffort === ''
                   ? ''
                   : (plannerEffortSupport === null
@@ -1786,13 +1898,18 @@ export async function runPlanner(ctx: any, options: any) {
                         })
                         if (patchedGuard.ok) {
                           const patchedAnalysis = analyzeCausalOrderTriplets(patchedValidated.plan)
-                          if (patchedAnalysis.tripletEntropyScore <= analysis.tripletEntropyScore) {
+                          const patchedQuality = scorePlanVerifiability(patchedValidated.plan, patchedAnalysis, {
+                            capacityTier: plannerCapacityTier,
+                            understandingAudit: compactUnderstandingAudit(patchedGuard.audit),
+                          })
+                          if (patchedAnalysis.tripletEntropyScore <= analysis.tripletEntropyScore && patchedQuality.score >= planQuality.score - 5) {
                             finalPlan = patchedValidated.plan
                             fillOriginalRequestFromTask(finalPlan, taskText)
                             finalPlan.taskAnchor = patchedGuard.audit.anchor
                             finalPlan.understandingAudit = compactUnderstandingAudit(patchedGuard.audit)
                             allNotes.push(...patched.notes)
                             analysis = patchedAnalysis
+                            planQuality = patchedQuality
                             tripletPatchApplied = true
                           }
                         }
@@ -1827,6 +1944,21 @@ export async function runPlanner(ctx: any, options: any) {
               effortCalibrations: calibrations.length,
               extraPrunedShortcuts: canonical.prunedShortcuts,
             })
+            planQuality = scorePlanVerifiability(finalPlan, finalAnalysis, {
+              capacityTier: plannerCapacityTier,
+              understandingAudit: finalPlan.understandingAudit,
+            })
+          }
+          if (testTimeBoostEnabled(costProfile)) {
+            finalPlan.testTimeBoostAudit = {
+              version: 1,
+              capacityTier: plannerCapacityTier,
+              planQualityScore: planQuality.score,
+              bestOfNUsed,
+              candidatesEvaluated: bestOfNCandidates,
+              effortEscalations: effortEscalations.length,
+              weaknesses: planQuality.weaknesses.slice(0, 4),
+            }
           }
           // [2.5.5] 归一化留痕随计划持久化，status/回放可见（治本不静默）。
           if (allNotes.length > 0) {
@@ -1856,11 +1988,41 @@ export async function runPlanner(ctx: any, options: any) {
           ].filter(Boolean).join('；')
           throw new PlanError(reason, 'CLARIFY_NEEDED', question)
         }
+        if (attempt < PLANNER_MAX_ATTEMPTS && verifierEffortEscalationEnabled(costProfile)) {
+          const esc = escalateEffortOnVerifierFailure({
+            scope: 'planner',
+            currentEffort: attemptPlannerEffort,
+            modelId: modelSelection?.model,
+            supportedEfforts: plannerEffortSupport,
+            failureCode: outcome,
+            costProfile,
+            lockedByEnv: Boolean(plannerEffort),
+          })
+          if (esc.escalated) {
+            effortEscalations.push({ attempt, from: esc.from, to: esc.to, code: outcome })
+            attemptPlannerEffort = esc.to
+          }
+        }
         continue
       }
       outcome = 'INVALID_PLAN'
       lastErrors = validated.errors ?? []
       repairErrors = [...lastErrors] // [3.2.3 W1] 结构校验失败走短修复
+      if (attempt < PLANNER_MAX_ATTEMPTS && verifierEffortEscalationEnabled(costProfile)) {
+        const esc = escalateEffortOnVerifierFailure({
+          scope: 'planner',
+          currentEffort: attemptPlannerEffort,
+          modelId: modelSelection?.model,
+          supportedEfforts: plannerEffortSupport,
+          failureCode: outcome,
+          costProfile,
+          lockedByEnv: Boolean(plannerEffort),
+        })
+        if (esc.escalated) {
+          effortEscalations.push({ attempt, from: esc.from, to: esc.to, code: outcome })
+          attemptPlannerEffort = esc.to
+        }
+      }
     } catch (error) {
       /*
        * LLM 层会把 abort 掩码成泛化的 "DeepSeek Messages request aborted"，丢失
@@ -1951,6 +2113,21 @@ export async function runPlanner(ctx: any, options: any) {
             : '末尾未闭合（没有结尾 }）→ 疑似输出被截断，请给出更紧凑的完整 JSON',
         ]
         repairErrors = [...lastErrors] // [3.2.3 W1] INVALID_JSON 的定向语法修复同样走短提示词
+        if (attempt < PLANNER_MAX_ATTEMPTS && verifierEffortEscalationEnabled(costProfile)) {
+          const esc = escalateEffortOnVerifierFailure({
+            scope: 'planner',
+            currentEffort: attemptPlannerEffort,
+            modelId: modelSelection?.model,
+            supportedEfforts: plannerEffortSupport,
+            failureCode: 'INVALID_JSON',
+            costProfile,
+            lockedByEnv: Boolean(plannerEffort),
+          })
+          if (esc.escalated) {
+            effortEscalations.push({ attempt, from: esc.from, to: esc.to, code: 'INVALID_JSON' })
+            attemptPlannerEffort = esc.to
+          }
+        }
       }
       /*
        * [2.2.5][T4] 重试分级 + 退避（T3 根因 P1）：旧实现 catch 后零退避立即
@@ -2023,11 +2200,14 @@ export async function runPlanner(ctx: any, options: any) {
           // （主 Agent 档位），规划器停止继承后它不再等于生效值，照抄会让事后
           // 复盘把「主 Agent=high」误读成「规划器=high」。
           // [2.2.7] 钳制发生时同样记录实际发出值（'' = 未发送）。
-          reasoningEffort: effectivePlannerEffort,
+          reasoningEffort: attemptPlannerEffort,
           reasoningEffortSource: plannerEffortOriginLabel
             + plannerStaticTrace
             + (plannerEffortSupport !== null && effectivePlannerEffort !== staticRulePlannerEffort
               ? `→clamped(${staticRulePlannerEffort})` : ''),
+          capacityTier: plannerCapacityTier,
+          ...(effortEscalations.length > 0 ? { effortEscalations } : {}),
+          ...(bestOfNUsed ? { bestOfNUsed, bestOfNCandidates } : {}),
           attempt,
           planningComplexity,
           taskChars: typeof taskText === 'string' ? taskText.length : 0,
@@ -2669,6 +2849,18 @@ function inspectRealArtifactFile(ref: any, cwd: any): { valid: boolean; sizeByte
         if (content.length < 24 && ARTIFACT_PLACEHOLDER_RE.test(content)) {
           return { valid: false, sizeBytes, invalidReason: '文件仅为占位符草稿' }
         }
+        if (
+          content.length < 160
+          && /^(?:(?:\/\/|#|<!--|\*|-)\s*)?(?:TODO|TBD|FIXME|WIP|PLACEHOLDER|COMING\s+SOON|待补充|待完善|待填写|占位符|此处省略|略)(?:[\s.:：!！\-–—*>/]*)$/i.test(content)
+        ) {
+          return { valid: false, sizeBytes, invalidReason: '文件仅含待补充/占位符草稿' }
+        }
+        if (
+          /\.html?$/i.test(target)
+          && (!/<[a-z!][^>]*>/i.test(content) || (/<html\b/i.test(content) && /<[^>]*$/.test(content)))
+        ) {
+          return { valid: false, sizeBytes, invalidReason: 'HTML 文件缺失标签或截断未闭合' }
+        }
       }
       return { valid: true, sizeBytes }
     } catch {
@@ -3127,7 +3319,11 @@ function settleFromOutput(
    * 判成未完成），但会把失败原因写进本条状态，避免「以为记住了其实没写」。
    */
   let lessonNote = ''
-  if (verdict.status === 'done' && verdict.phases?.verification?.retrospective) {
+  const rawRetrospective = verdict.phases?.verification?.retrospective
+  const effectiveRetrospective = rawRetrospective && rawRetrospective.noIssues === true && options?.onPolicyVerifierRetrospective
+    ? options.onPolicyVerifierRetrospective
+    : rawRetrospective
+  if (verdict.status === 'done' && effectiveRetrospective) {
     try {
       const saved = recordLesson({
         file: resolveLessonsFile(),
@@ -3136,7 +3332,7 @@ function settleFromOutput(
         department: String(subtask.department ?? ''),
         title: `${subtask.id} ${subtask.title}`,
         cwd: typeof options.cwd === 'string' ? options.cwd : '',
-        retrospective: verdict.phases.verification.retrospective,
+        retrospective: effectiveRetrospective,
         now: Date.now(),
       })
       if (saved) {
@@ -3277,6 +3473,14 @@ function settleFromOutput(
   }
   if (effectiveStatus === 'blocked') {
     recordSubtaskError(record, subtask.id, escalated ? `待指示：${verdict.question}` : (effectiveError ?? '未完成'), guard)
+    if (!escalated && testTimeBoostEnabled(record?.plan?.costProfile)) {
+      record.sessionAdaptation ??= createSessionAdaptationState()
+      recordSessionVerifierSignal(record.sessionAdaptation, {
+        subtaskId: String(subtask.id),
+        code: effectiveVerification === 'unparsable' ? 'EVIDENCE_UNPARSABLE' : undefined,
+        message: String(effectiveError ?? ''),
+      })
+    }
   } else if (checked.missingArtifacts.length > 0) {
     recordSubtaskError(record, subtask.id, `声明产物缺失：${checked.missingArtifacts.join('、')}`, guard)
   }
@@ -3371,6 +3575,9 @@ export function shouldRetryAttempt(error: any, attempt: any, remainingMs: any, i
    * 经 previousFailure 回喂同一子会话补报。
    */
   if (code === 'EVIDENCE_INCOMPLETE') {
+    return Number(remainingMs) > Number(idleTimeoutMs)
+  }
+  if (code === 'ARTIFACT_INVALID') {
     return Number(remainingMs) > Number(idleTimeoutMs)
   }
   return true
@@ -3849,6 +4056,55 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
         const childEffort = childEffortSupport === null
           ? staticRuleChildEffort
           : (clampEffortToSupported(staticRuleChildEffort, childEffortSupport) ?? '')
+        const explicitNoticeEnv = process.env.DSH_WORKPLAN_SKIP_TIME_NOTICE !== undefined
+          || process.env.DSH_WORKPLAN_COST_PROFILE !== undefined
+          || process.env.DSH_WORKPLAN_LEAN_MODE !== undefined
+        const effectiveBoostProfile: CostProfile = (record?.plan?.costProfile as CostProfile | undefined)
+          ?? (explicitNoticeEnv ? resolveCostProfile() : 'full')
+        const childCapacityTier = classifyModelCapacityTier(modelSelection?.model)
+        let effectiveChildEffort = childEffort
+        if (!phaseZeroActivation && attempt >= 2 && lastFailure?.code && verifierEffortEscalationEnabled(effectiveBoostProfile)) {
+          const childEsc = escalateEffortOnVerifierFailure({
+            scope: 'subtask',
+            currentEffort: childEffort,
+            modelId: modelSelection?.model,
+            supportedEfforts: childEffortSupport,
+            failureCode: String(lastFailure.code),
+            costProfile: effectiveBoostProfile,
+            lockedByEnv: false,
+          })
+          if (childEsc.escalated) {
+            effectiveChildEffort = childEsc.to
+            lastFailure = {
+              ...lastFailure,
+              escalatedFrom: childEsc.from,
+              escalatedTo: childEsc.to,
+              onPolicyCorrection: buildOnPolicyCorrectionDirective({
+                code: String(lastFailure.code),
+                message: String(lastFailure.message ?? ''),
+                previousOutputDraft: lastFailure.previousOutputDraft,
+                expectedAcceptance: Array.isArray(subtask?.acceptance) ? subtask.acceptance : [],
+                invalidArtifacts: lastFailure.invalidArtifacts,
+                escalatedFrom: childEsc.from,
+                escalatedTo: childEsc.to,
+              }),
+            }
+            record.errors = [
+              ...(record.errors ?? []),
+              `${subtask.id}: 校验器触发推理档自适配升级 ${childEsc.from}→${childEsc.to}（原因：${lastFailure.code}）`,
+            ].slice(-20)
+          }
+        }
+        const sessionAdaptationTail = testTimeBoostEnabled(effectiveBoostProfile)
+          ? renderSessionAdaptationTail(record.sessionAdaptation)
+          : ''
+        const testTimeBoostTail = renderTestTimeExecutionTail({
+          capacityTier: childCapacityTier,
+          subtask,
+          sessionAdaptationTail,
+          isRetry: attempt >= 2 || Boolean(lastFailure),
+          costProfile: effectiveBoostProfile,
+        })
         /*
          * [2.5.5][治本] 宿主 SubagentActivationSpec 契约：prompt/parent/cwd/
          * agentOptions/maxDepth 必须在 spec **顶层**（dsh-subagent types.d.ts
@@ -3984,17 +4240,18 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
                 // [3.1.1] 第 4 参回注登记原文：direct/review 在负责人会话登记、执行在
                 // 新会话承接时，接续提示必须带登记证据原文，否则收尾必然被变薄退回。
                 phaseZeroContinuation: phaseZeroCompleted
-                  ? buildPhaseZeroContinuationHint(String(childEffort || effortRow?.effortOverride || ''), phaseZeroOutput, effortRow?.effortOverride === 'low' && (effortRow?.consolidation?.assignments ?? []).length === 0, effortRow?.startPhases, phaseZeroEvidenceRef ?? '')
+                  ? buildPhaseZeroContinuationHint(String(effectiveChildEffort || effortRow?.effortOverride || ''), phaseZeroOutput, effortRow?.effortOverride === 'low' && (effortRow?.consolidation?.assignments ?? []).length === 0, effortRow?.startPhases, phaseZeroEvidenceRef ?? '')
                   : preRegisteredContinuation,
                 skipTimeNotice: skipChildNotice,
                 directMode: isDirectSubtask,
+                testTimeBoostTail,
                 llmRulesBrief: buildLlmRulesBrief({
                   model: modelSelection?.model ?? null,
-                  effort: staticRuleChildEffort || null,
+                  effort: effectiveChildEffort || staticRuleChildEffort || null,
                   requested: childStaticCorrection ? requestedChildEffort : null,
                   correctionReason: childStaticCorrection?.reason ?? null,
                   tier: 'department',
-                  taskEffort: childEffort || null,
+                  taskEffort: effectiveChildEffort || null,
                   // [3.2.4][省钱 R6] phase-1 接续或预登记直入时简报不再重述开工流程。
                   phase1: phaseZeroCompleted || Boolean(preRegisteredStartPhases),
                 }),
@@ -4019,7 +4276,7 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
                 ? { provider: modelSelection.provider, model: modelSelection.model }
                 : {}),
               // [2.2.7] '' = 模型无 reasoning 元数据 ⇒ 不发送，避免派发期即中断。
-              ...(childEffort ? { reasoningEffort: childEffort } : {}),
+              ...(effectiveChildEffort ? { reasoningEffort: effectiveChildEffort } : {}),
             },
             /*
              * [2.3.9][T4b] 三层派发深度（用户强制要求 4/5）：主 Agent(0) →
@@ -4463,6 +4720,21 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
             throw incompleteError
           }
         }
+        // [3.5.4] 盘上声明产物实质内容预核验（空文件/损坏 JSON/占位符/截断 HTML）：允许有界回喂自修一次。
+        if (settleVerdict && settleVerdict.status === 'done' && testTimeBoostEnabled(effectiveNoticeProfile)) {
+          const preArtifactCheck = checkArtifacts(settleVerdict.artifacts, options.cwd, options.artifactExists)
+          if (Array.isArray((preArtifactCheck as any).invalidArtifacts) && (preArtifactCheck as any).invalidArtifacts.length > 0) {
+            const invalidList = (preArtifactCheck as any).invalidArtifacts as Array<{ ref: string; reason: string }>
+            const artifactError = new PlanError(
+              `声明产物未通过盘上实质核验：${invalidList.slice(0, 5).map((item) => `${item.ref}（${item.reason}）`).join('；')}。请补写完整有效内容并核验后再提交。`,
+              'ARTIFACT_INVALID',
+              { subtaskId: subtask.id, previousOutputDraft: output, invalidArtifacts: invalidList },
+            )
+            if (shouldRetryAttempt(artifactError, attempt, Number.POSITIVE_INFINITY, idleTimeoutMs)) {
+              throw artifactError
+            }
+          }
+        }
         /*
          * [1.7.0] Evidence decides the verdict.
          *
@@ -4472,7 +4744,13 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
          * is the single deterministic table; `settleFromOutput` adds the
          * environment-dependent artifact check.
          */
-        settleFromOutput(record, subtask, output, guard, options, settleVerdict ?? undefined)
+        const onPolicyRetro = lastFailure && testTimeBoostEnabled(effectiveNoticeProfile)
+          ? buildOnPolicyVerifierRetrospective(lastFailure, subtask?.title)
+          : null
+        const settleOptions = onPolicyRetro
+          ? { ...options, onPolicyVerifierRetrospective: onPolicyRetro }
+          : options
+        settleFromOutput(record, subtask, output, guard, settleOptions, settleVerdict ?? undefined)
         // [3.2.4][W7] 格式退回记账：把产生退回的尝试号写进行上（未知字段直写
         // 通道，同 criterionDirectWrite 纪律），跨轮重派时据此抬升 firstAttempt，
         // 格式重交从此有界（最多两次完整重交，而不是每轮重派都重新拿两次预算）。
@@ -4485,6 +4763,14 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
         lastError = error
         const isAbort = parentSignal.aborted || child.controller.signal.aborted
         const remaining = Number.POSITIVE_INFINITY
+        if (!isAbort && testTimeBoostEnabled(record?.plan?.costProfile)) {
+          record.sessionAdaptation ??= createSessionAdaptationState()
+          recordSessionVerifierSignal(record.sessionAdaptation, {
+            subtaskId: String(subtask.id),
+            code: error?.code,
+            message: describeError(error),
+          })
+        }
         /*
          * [1.7.0] The retry carries the previous failure with it.
          *
@@ -4500,6 +4786,20 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
           previousOutputDraft: typeof error?.details?.previousOutputDraft === 'string'
             ? error.details.previousOutputDraft
             : undefined,
+          invalidArtifacts: Array.isArray(error?.details?.invalidArtifacts)
+            ? error.details.invalidArtifacts
+            : undefined,
+          onPolicyCorrection: buildOnPolicyCorrectionDirective({
+            code: String(error?.code ?? 'UNKNOWN'),
+            message: describeError(error),
+            previousOutputDraft: typeof error?.details?.previousOutputDraft === 'string'
+              ? error.details.previousOutputDraft
+              : undefined,
+            expectedAcceptance: Array.isArray(subtask?.acceptance) ? subtask.acceptance : [],
+            invalidArtifacts: Array.isArray(error?.details?.invalidArtifacts)
+              ? error.details.invalidArtifacts
+              : undefined,
+          }),
           // [3.1.1] 带上登记原文回喂：EVIDENCE_INCOMPLETE 的重试根因常是「登记在
           // 别的会话、交卷人没见过原文」，只回数字会把补报退化成凑字数；附原文后
           // buildChildPrompt 会渲染登记证据块，交卷人照抄即可。settleRow 声明在
@@ -10826,6 +11126,7 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
      * 作为验收标准，subtaskId 回报所属部门行。第一层路径逐行不变。
      */
     const row = (record?.statuses ?? []).find((item: any) => item?.childId === childSession.id)
+    let verifySubtaskObj: any = null
     let planId = ''
     let subtaskId = ''
     let expectedAcceptance: any[] = []
@@ -10840,6 +11141,7 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
         return { ok: false, code: 'ALREADY_DONE', passed: false, subtaskId: row.subtaskId, error: '该子任务已标记完成，无需再次核验' }
       }
       const found = findSubtask(record.plan, row.subtaskId)
+      verifySubtaskObj = found?.subtask ?? null
       planId = record.plan.planId
       subtaskId = row.subtaskId
       expectedAcceptance = Array.isArray(found?.subtask?.acceptance) ? found.subtask.acceptance : []
@@ -10912,13 +11214,63 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
       }
       return ''
     })()
+    // [3.5.4] T1 工具辅助程序化核验提示：检查显式提交 checks 是否空洞、核盘声明输出文件存在性与内容有效性（兼容保留 ok:true）。
+    const verifierHints: string[] = []
+    let artifactAudit: { verified: string[]; missing: string[]; invalid: Array<{ ref: string; reason: string }> } | undefined
+    if (submittedChecks) {
+      const checksList = (rawPhases as any).verification.checks as any[]
+      const hollowChecks = checksList
+        .filter((item: any) => (
+          (item?.result === 'pass' || item?.passed === true || (item?.result === undefined && item?.passed === undefined))
+          && isHollowAcceptanceEvidence(item?.evidence)
+        ))
+        .map((item: any) => String(item?.criterion ?? item?.item ?? '').trim())
+        .filter(Boolean)
+      if (hollowChecks.length > 0) {
+        verifierHints.push(`部分核验项证据偏空洞（${hollowChecks.slice(0, 3).join('、')}），结算前请替换为具体命令输出或文件核查实证`)
+      }
+    }
+    const verifyCwd = typeof childSession?.header?.cwd === 'string' && childSession.header.cwd.trim()
+      ? childSession.header.cwd.trim()
+      : ''
+    if (verifyCwd && verifySubtaskObj && Array.isArray(verifySubtaskObj.outputs) && existsSync(verifyCwd)) {
+      const candidateFiles: string[] = []
+      const FILE_OUTPUT_RE = /(?:^|[\s(（"'`\[,;：:])((?:\.{0,2}\/|src\/|tests\/|docs\/|reports\/|scripts\/|lib\/)?[A-Za-z0-9_.\-\/]+\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s,，。；、)）\]"'`])/g
+      for (const outItem of verifySubtaskObj.outputs) {
+        if (typeof outItem !== 'string') continue
+        FILE_OUTPUT_RE.lastIndex = 0
+        for (const match of outItem.matchAll(FILE_OUTPUT_RE)) {
+          const ref = String(match[1] ?? '').trim().replace(/^\.\//, '')
+          if (ref.length >= 4 && !(!ref.includes('/') && /^v?\d+\./i.test(ref))) {
+            candidateFiles.push(ref)
+          }
+        }
+      }
+      const uniqueFiles = [...new Set(candidateFiles)].slice(0, 8)
+      if (uniqueFiles.length > 0) {
+        const checkedOutputs = checkArtifacts(uniqueFiles.map((ref) => ({ kind: 'file', ref })), verifyCwd, existsSync)
+        const verified = checkedOutputs.artifacts.filter((a: any) => a.exists === true && a.valid !== false).map((a: any) => String(a.ref))
+        const missing = [...checkedOutputs.missingArtifacts]
+        const invalid = [...(checkedOutputs.invalidArtifacts ?? [])]
+        artifactAudit = { verified, missing, invalid }
+        if (missing.length > 0) {
+          verifierHints.push(`计划声明产物尚未在盘上找到：${missing.slice(0, 4).join('、')}`)
+        }
+        if (invalid.length > 0) {
+          verifierHints.push(`盘上产物内容体检未通过：${invalid.slice(0, 3).map((x) => `${x.ref}(${x.reason})`).join('；')}`)
+        }
+      }
+    }
     return {
       ok: true,
       passed: true,
       phase: 'verification',
       planId,
       subtaskId,
-      summary: phaseSummaryLine(check.phases),
+      summary: phaseSummaryLine(check.phases)
+        + (verifierHints.length > 0 ? `｜物理复核提示：${verifierHints.join('；')}` : ''),
+      ...(verifierHints.length > 0 ? { verifierHints } : {}),
+      ...(artifactAudit ? { artifactAudit } : {}),
       message: (registeredStartPhases
         ? '插件核验通过：第四步证据齐全、验证全部通过。结果块可省略 phases.planning / phases.preparation（平台会自动并入 phase-0 登记原文），只写 execution / verification 与顶层字段，并按第五步以 JSON mode 交回本部门负责人。'
         : '插件核验通过：第四步证据齐全、验证全部通过。本任务没有 phase-0 登记证据，结果块必须写全 phases.planning / phases.preparation / phases.execution / phases.verification 四组，再按第五步以 JSON mode 交回本部门负责人。')
