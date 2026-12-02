@@ -3,7 +3,7 @@
 > **Two selling points, one line: a full ISO/IEC 15408:2026 evidence pack you can verify with 5 commands, and a one-command install with zero runtime dependencies.**
 
 [![verify](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml/badge.svg)](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml)
-[![version](https://img.shields.io/badge/version-3.5.0-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.0)
+[![version](https://img.shields.io/badge/version-3.5.3-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.3)
 
 Adds "plan first → dispatch real department subagents → watch progress in the sidebar" to **DeepSeek Harness (DSH)**. No app, no DSH source patch, no page replacement.
 
@@ -11,12 +11,21 @@ Adds "plan first → dispatch real department subagents → watch progress in th
 - Up to 5 department leads start per round; the whole session tree is capped by the host's `maxActiveSubagents` (default 8)
 - The **Task progress** panel shows who is working, how far, and what is stuck
 - **Latest core capabilities (rock-solid delivery & extreme token savings)**:
+  - **3-tier adaptive planner effort (3.5.3)**: Simple tasks take the 0-token fast path or `low` effort, normal complex work caps at `medium`/`high` to avoid planner stalls, and **ultra-hard architecture / multi-department / deep-research tasks automatically unlock `xhigh`/`max`** (while honoring lower user-selected caps)
   - **Causal Order / Triplet + MACoT engine (3.5.0)**: Zero-token topological causal-order canonicalization prevents whole-plan retries, high-entropy triplets use single-shot KV-cached micro-patches (`{"ok":true}` or tiny diffs), and upstream verified steps condense into ≤240-char MACoT capsules that downshift downstream thinking costs without losing quality
-  - **Extreme token savings**: 90%+ cross-subtask KV prefix-cache hit rate, streamlined single-session execution by default (skipping redundant setup rounds and trimming 71% of unused tool definitions), zero-subagent direct answers for read-only questions, and billing-weighted budgets that never falsely kill high-cache tasks
-  - **Anti-drift memory**: Immutable system-level task anchors survive long runs and context compaction without losing requirements
+  - **Extreme token savings**: 90%+ cross-subtask KV prefix-cache hit rate, streamlined single-session execution by default (skipping redundant setup rounds and trimming 71% of unused tool definitions), zero-subagent direct answers for read-only questions, and three-stage billing-weighted budgets that never falsely kill high-cache tasks
+  - **Anti-drift memory & responsive collapsible board**: Immutable system-level task anchors survive compaction; mobile- and MacBook-ready dashboard collapses per-step concrete work items by default with one-tap expand/collapse
   - **No lost work, no dead waiting**: 1-step grace window + automatic post-abort evidence salvage (99%-finished work is never thrown away), plus instant inbox wake-up so the main agent never waits blindly
 
 **中文（简体）说明：** [README.md](README.md)
+
+## Live Task Progress Preview
+
+> Real screenshots of `dsh-workplan` running in the DSH Web **Task progress** panel: top summary counters and status ring at a glance, plus grouped cards highlighting completed, blocked/stuck, and remaining work.
+
+![Task Progress Overview Dashboard](https://raw.githubusercontent.com/abbaababa/dsh-workplan/main/docs/screenshots/task-progress-overview.png)
+
+![Grouped In-Progress and Ended Plan Cards](https://raw.githubusercontent.com/abbaababa/dsh-workplan/main/docs/screenshots/task-progress-cards.png)
 
 ---
 
@@ -97,7 +106,7 @@ The full contract — roles, data shapes, state machine, recovery, and the three
 ## Install
 
 ```bash
-dsh plugin --profile web add dsh-workplan@3.5.2
+dsh plugin --profile web add dsh-workplan@3.5.3
 ```
 
 Restart the DSH Web process (or reload the page) so the bundle is picked up.

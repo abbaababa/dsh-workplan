@@ -30,6 +30,7 @@ import { pruneJournal } from './dept-journal.js'
 // [3.2.9] 供应商 KV 前缀缓存只读计量：只观察 usage，不修改模型请求。
 import { cacheMeterEnabled, observeLlmStream, renderCacheSummary } from './cache-meter.js'
 import { renderCausalMacotSummary } from './causal-order-macot.js'
+import { shouldSuppressDuplicateAnchor } from './plan-policy.js'
 
 /*
  * [1.8.14] Identity of the modules this process actually loaded (N1).
@@ -350,7 +351,7 @@ export function workplanToolAdmitted(toolName: string, session: any): boolean {
  *     保证同计划所有子会话的 node 0 `system/message` 逐字节一致（真正跨会话命中 KV Cache），
  *     同时消除 agent/created 时锚点尚未入表的抢跑竞态。
  */
-const PROMPT_SHADOW_ANCHOR_STATE = new WeakMap<object, boolean>()
+const PROMPT_SHADOW_ANCHOR_STATE = new WeakMap<object, { hasAnchor: boolean; sha: string }>()
 const CHILD_PROMPT_SHADOW = [
   '本会话是 dsh-workplan 的子会话：按任务书与下方任务锚点严格执行，不得扩题、偏题或违背硬约束；',
   '主计划的创建、派发、审阅与最终交付由主 Agent 负责；交付时按契约输出完整结构化结果块（平台自动落盘结算备份，无需另调写文件工具重复写结算 JSON）。',
@@ -370,13 +371,18 @@ function shadowWorkplanPromptForChild(agent: any, runtime?: any) {
       || (typeof runtime?.childAnchorForSession === 'function' ? runtime.childAnchorForSession(sid) : '')
       || (parentSid ? REGISTERED_PARENT_PLAN_ANCHORS.get(parentSid) : '')
     const hasAnchor = typeof anchorText === 'string' && anchorText.trim() !== ''
-    const prevHadAnchor = PROMPT_SHADOW_ANCHOR_STATE.get(agent)
-    if (prevHadAnchor === true || (prevHadAnchor === false && !hasAnchor)) return
+    const nextSha = hasAnchor ? createHash('sha256').update(anchorText.trim()).digest('hex').slice(0, 16) : ''
+    const prevState = PROMPT_SHADOW_ANCHOR_STATE.get(agent)
+    if (prevState) {
+      if (prevState.hasAnchor && hasAnchor && shouldSuppressDuplicateAnchor(prevState.sha, nextSha)) return
+      if (prevState.hasAnchor && !hasAnchor) return
+      if (!prevState.hasAnchor && !hasAnchor) return
+    }
     const shadowText = hasAnchor
       ? `${CHILD_PROMPT_SHADOW}\n\n${anchorText.trim()}`
       : CHILD_PROMPT_SHADOW
     scoped.systemPrompt.section({ name, order: PROMPT_ORDER, text: shadowText, interpolate: false })
-    PROMPT_SHADOW_ANCHOR_STATE.set(agent, hasAnchor)
+    PROMPT_SHADOW_ANCHOR_STATE.set(agent, { hasAnchor, sha: nextSha })
   } catch {
     /* fail-open：注册不上就保留全局段（多付 token，不少能力）。 */
   }
@@ -410,13 +416,13 @@ export const PROMPT_ORDER = 40
  * 自报版本时被误导，用户也拿不到真实版本（用户要求 13/G 要如实报告版本）。
  * 硬编码字符串与 meta 双写是根因，改为同一常量派生。
  */
-export const PLUGIN_VERSION = '3.5.2'
+export const PLUGIN_VERSION = '3.5.3'
 
 const PROMPT_SECTION = [
   '本会话已启用自动任务分解。新任务首步前生成【任务分解】；分配任务前必须先告知预估耗时（由平台自动发【规划预告】/【派发预告】与固定文案「任务正在分配中，请稍等一下......」「任务已经完成分配，正在执行中......」，勿重复、勿改任务原文）；需派发/续跑或汇合等待在途派发优先调 dsh_workplan_dispatch（默认 mode: "wait" 在途自动汇合并立即返回；长任务用 mode: "async" 后再用 mode: "wait" 汇合或 dsh_workplan_status 查进度，严禁对本插件派发调 wait_agent 空等；后台生成计划中先等待）。',
   `质量与原子门禁：子任务须含 qualityRequirements（缺拒 DISPATCH_QUALITY_REQUIREMENTS_MISSING / DELEGATE_QUALITY_REQUIREMENTS_MISSING，replan 补齐）；单句 ≤300 字单目标单产物无并列词（DELEGATE_TASK_NOT_ATOMIC）；role 仅 expert；专家交 F10 report，负责人交 F11 departmentSummary。${PLUGIN_VERSION} 版本（用户要求 13）：对外一律写 ${PLUGIN_VERSION}。`,
   '主 Agent 五步开工证据协议（3.0.8）：首次 dispatch 须附 startPhases——第一步全面、全盘、深入梳理、研究、思考自己的任务；第二步基于刚才第一步完成好的所有结果，再全面、全盘、深入地开展梳理、研究和思考（资源、工具与少走弯路的方法、流程和步骤及 approachBasis）；第三步备齐资源工具并给就绪证据（缺/不达标硬拒 START_EVIDENCE_MISSING / START_EVIDENCE_INCOMPLETE，重规划须重交）。',
-  'plan 模式禁 dispatch；寒暄/确认/“继续”/问进度不分解；降级先报原因等确认。交付判据：全 done 且 deliveryReady=true（verification="structured" 且 acceptance 全 pass），取消≠完成；未就绪禁 present，开头写「未完成：剩余 N 项与原因」并继续 dispatch。最终答复 ≤800 字（紧扣用户原意，不复述证据 JSON）。',
+  'plan 模式禁 dispatch；寒暄/确认/“继续”/问进度不分解；降级先报原因等确认。交付判据：全 done 且 deliveryReady=true（verification="structured"、acceptance 全 pass 且含可复核实证、产物非空且内容有效），取消≠完成；未就绪禁 present，开头写「未完成：剩余 N 项与原因」并继续 dispatch。涉及 Web/UI 任务须经真实浏览器验收（客观受限则明说“真实浏览器端尚未验证”，禁拿 curl/mock 冒充）。最终答复紧扣用户原意直奔结论（简单任务简短，复杂/研报任务完整呈现核心结论、关键数据与产物路径，不复述证据 JSON）。',
   '无执行时限：不设总时长、单次时长、空闲无进展或回执硬截止，不得仅因执行较久、暂时无新事件或未立即回执而中止；estimateMinutes、timeNotice、timeSpentMinutes 只用于协调与告知，extendMs 已停用（TIME_LIMITS_DISABLED）；用户显式取消、真实执行错误、证据/质量门禁仍然有效。',
   '闭环：①待指示（escalated）用 dsh_workplan_instruct 答复或 update 置 blocked；②ackOverdue 先 status 必要时 followup；③需求变更或用户澄清改口径须用 replan（在途加 abortRunning: true）后 dispatch（确需先问用户可先 dsh_workplan_hold，勿绕开本插件私调内置 subagent 致进度面板失步），补说明用 update.note；若个别受阻项确由主 Agent 亲自补做，落盘核验后须调 dsh_workplan_update（附 structured + acceptance pass + artifacts）改判 done 再 dispatch 解锁下游，禁抛开台账包揽全部剩余项或扫 reports 历史旧目录；④「跨部门待转达」（needs）用 dsh_workplan_handoff 处置完，否则拦 present；⑤第四步复盘自动落永久记忆（dsh_workplan_lessons 只读查询，occurrences≥2 写入后续约束）。',
 ].join('\n')
@@ -1633,8 +1639,12 @@ function createStatusTool(runtime: any) {
           : ''
         const budget = isRecord(result.budget) ? result.budget : null
         const budgetLine = budget && Number(cache?.calls ?? 0) > 0
-          ? `成本档位：${String(budget.costProfile ?? 'balanced')}｜计划消耗 ${Number(budget.planTokens ?? 0).toLocaleString('en-US')} raw / ${Number(budget.planWeightedTokens ?? 0).toLocaleString('en-US')} 等效计费 token`
+          ? `成本档位：${String(budget.costProfile ?? 'balanced')}${budget.usageStage ? `（${String(budget.usageStage)}）` : ''}｜计划消耗 ${Number(budget.planTokens ?? 0).toLocaleString('en-US')} raw / ${Number(budget.planWeightedTokens ?? 0).toLocaleString('en-US')} 等效计费 token`
             + (Number(budget.planWeightedLimit ?? 0) > 0 ? `（等效上限 ${Number(budget.planWeightedLimit).toLocaleString('en-US')}）` : '')
+          : ''
+        const quality = isRecord(result.quality) ? result.quality : null
+        const qualityLine = quality && typeof quality.tier === 'string'
+          ? `质量评估：${quality.tier}${typeof quality.message === 'string' && quality.message ? `｜${quality.message}` : ''}`
           : ''
         const causalMacotLine = isRecord(result.causalMacot) ? renderCausalMacotSummary(result.causalMacot) : ''
         const channelLines = statuses
@@ -1697,6 +1707,7 @@ function createStatusTool(runtime: any) {
           plannerLine,
           cacheLine,
           budgetLine,
+          qualityLine,
           causalMacotLine,
           ...deliverableLines,
           ...channelLines,

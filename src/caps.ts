@@ -185,14 +185,14 @@ export function silentChatHeartbeatEnabled(profile?: CostProfile): boolean {
   return (profile ?? resolveCostProfile()) !== 'full'
 }
 
-/** 规划器自适应档位：简单单域任务用 low、真正复杂/跨模块/架构/排错任务升回家族中档。 */
+/** 规划器三阶自适应档位：轻度单域用 low、普通复杂用家族中档（medium/high）、超复杂架构/跨多部门/深度研报自动放行最高档（xhigh/max）。 */
 export function adaptivePlannerEffortEnabled(profile?: CostProfile): boolean {
   const explicit = parseExplicitBoolEnv('DSH_WORKPLAN_ADAPTIVE_PLANNER_EFFORT')
   if (explicit !== null) return explicit
   return (profile ?? resolveCostProfile()) !== 'full'
 }
 
-/** 运行期有效全计划专家上限（显式环境变量永远优先；否则 balanced=8、ultra-lean=4、full=30）。 */
+/** 运行期有效全计划专家上限（显式环境变量永远优先；balanced=8、ultra-lean=4、full=30）。 */
 export function effectivePlanExpertCap(profile?: CostProfile): number {
   const raw = process.env.DSH_WORKPLAN_MAX_TOTAL_EXPERTS_PER_PLAN
   if (typeof raw === 'string' && raw.trim() !== '') return MAX_TOTAL_EXPERTS_PER_PLAN
@@ -202,7 +202,7 @@ export function effectivePlanExpertCap(profile?: CostProfile): number {
   return MAX_TOTAL_EXPERTS_PER_PLAN
 }
 
-/** 运行期有效单部门专家上限（显式环境变量永远优先；否则 balanced=4、ultra-lean=2、full=25）。 */
+/** 运行期有效单部门专家上限（显式环境变量永远优先；balanced=4、ultra-lean=2、full=25）。 */
 export function effectiveDepartmentExpertCap(profile?: CostProfile): number {
   const raw = process.env.DSH_WORKPLAN_MAX_COMPLEX_DELEGATE_MEMBERS
   if (typeof raw === 'string' && raw.trim() !== '') return MAX_COMPLEX_DELEGATE_MEMBERS

@@ -41,6 +41,8 @@ export const NOTICE_LEDGER_VERSION = 1
 export const NOTICE_LEDGER_OVERFLOW_MAX = 100
 /** 台账行数上限：超过即重写为「最新 N 行」。可被 DSH_WORKPLAN_NOTICES_MAX_LINES（正整数）覆盖。 */
 export const NOTICE_LEDGER_MAX_LINES = 5000
+/** [3.5.3] 台账体积上限（默认 4 MB）：即使单行 durable 较大，总文件体积也不无限膨胀。可被 DSH_WORKPLAN_NOTICES_MAX_BYTES 覆盖。 */
+export const NOTICE_LEDGER_MAX_BYTES = 4 * 1024 * 1024
 
 function errorText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error)
@@ -57,6 +59,15 @@ function resolveNoticeLedgerMaxLines(env: NodeJS.ProcessEnv = process.env): numb
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : NOTICE_LEDGER_MAX_LINES
 }
 
+function resolveNoticeLedgerMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = typeof env?.DSH_WORKPLAN_NOTICES_MAX_BYTES === 'string'
+    ? env.DSH_WORKPLAN_NOTICES_MAX_BYTES.trim()
+    : ''
+  if (!raw) return NOTICE_LEDGER_MAX_BYTES
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) && parsed >= 1024 ? parsed : NOTICE_LEDGER_MAX_BYTES
+}
+
 /** 统计文本中的行数（按换行计；本模块写盘恒以 \n 结尾，行数 == \n 数）。 */
 function countNewlines(text: string): number {
   let count = 0
@@ -67,10 +78,10 @@ function countNewlines(text: string): number {
 }
 
 /**
- * 行数治理：写后若总行数超过上限，重写为「最新 N 行」。
+ * 行数与体积双上限治理：写后若总行数或总字节数超过上限，重写为「最新且在体积预算内的 N 行」。
  * 全程 best-effort：任何失败只 console.warn，绝不抛错、绝不拖垮已成功的写入。
  */
-function enforceNoticeLedgerCap(file: string, maxLines: number): void {
+function enforceNoticeLedgerCap(file: string, maxLines: number, maxBytes: number = resolveNoticeLedgerMaxBytes()): void {
   if (!Number.isSafeInteger(maxLines) || maxLines <= 0) return
   let text: string
   try {
@@ -80,7 +91,9 @@ function enforceNoticeLedgerCap(file: string, maxLines: number): void {
     return
   }
   const total = countNewlines(text)
-  if (total <= maxLines) return
+  const byteLen = Buffer.byteLength(text, 'utf8')
+  const overBytes = Number.isSafeInteger(maxBytes) && maxBytes > 0 && byteLen > maxBytes
+  if (total <= maxLines && !overBytes) return
   // 防符号链接投毒：重写前再确认目标是普通文件（TOCTOU 缩小面；rename 只换链接本身也不跟随，但按纪律跳过）。
   try {
     if (lstatSync(file).isSymbolicLink()) {
@@ -92,16 +105,24 @@ function enforceNoticeLedgerCap(file: string, maxLines: number): void {
     return
   }
   const allLines = text.split('\n').filter((line) => line.trim() !== '')
+  let kept = allLines.slice(-maxLines)
+  if (overBytes && kept.length > 1) {
+    let accBytes = 0
+    const trimmedByBytes: string[] = []
+    for (let i = kept.length - 1; i >= 0; i -= 1) {
+      const lineBytes = Buffer.byteLength(kept[i] as string, 'utf8') + 1
+      if (trimmedByBytes.length > 0 && accBytes + lineBytes > maxBytes) break
+      trimmedByBytes.push(kept[i] as string)
+      accBytes += lineBytes
+    }
+    kept = trimmedByBytes.reverse()
+  }
   /*
    * [3.2.7][P1] 溢出必须留告警。
-   * 本文件头宣称「失败行绝不静默丢」，但这里超限时直接砍最旧的行、连一条日志
-   * 都没有：审计链断档后没人知道到底丢了哪一段。保留既有裁剪行为（避免磁盘
-   * 无限增长），但把「丢了多少行、上限是多少、文件在哪」写进 warn。
    */
-  if (allLines.length > maxLines) {
-    console.warn(`dsh-workplan: notice 台账超过上限，裁剪最旧 ${allLines.length - maxLines} 行（保留最新 ${maxLines} 行）file=${file}`)
+  if (allLines.length > kept.length) {
+    console.warn(`dsh-workplan: notice 台账超过上限，裁剪最旧 ${allLines.length - kept.length} 行（保留最新 ${kept.length} 行，上限 ${maxLines} 行 / ${Math.round(maxBytes / 1024)} KB）file=${file}`)
   }
-  const kept = allLines.slice(-maxLines)
   const body = kept.length > 0 ? `${kept.join('\n')}\n` : ''
   const tmp = `${file}.tmp-${process.pid}`
   try {

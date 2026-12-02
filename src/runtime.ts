@@ -155,8 +155,16 @@ import {
   parseTokenBudget,
   resolveProfileBudgets,
 } from './step-budget.js'
-// [3.5.1] 预算治理与质量档位策略（续跑短词守卫等纯函数，见 plan-policy.ts）。
-import { evaluateContinuationAnchor } from './plan-policy.js'
+// [3.5.1→3.5.3] 预算治理、锚点去重与质量档位策略全量接线（见 plan-policy.ts）。
+import {
+  assessPlanQuality,
+  classifyPlanUsage,
+  evaluateContinuationAnchor,
+  requestEvidenceExtension,
+  resolveBudgetTier,
+  resolveCostControls,
+  shouldSuppressDuplicateAnchor,
+} from './plan-policy.js'
 // [3.0.0] 用户 2026-11-14 第 2、4 条：两条逐字冻结的会话固定文案。
 import { STATUS_ASSIGNED_TEXT, STATUS_ASSIGNING_TEXT, checkExpertReport, checkSubtaskQualityRequirements, detectSequentialChainTask, isQualityGatePlan } from './v3-contract.js'
 import type { PresentDenialVerdict, PresentDenyCode } from './plan.js'
@@ -181,11 +189,13 @@ import {
   buildLlmRulesBrief,
   classifyModelFamily,
   correctEffortForModel,
+  effortForComplexity,
   highestEffortOf,
   planDelegations,
   buildPhaseZeroDelegateePrompt,
   resolveTaskEffort,
   readUserSelectedEffort,
+  type TaskComplexity,
 } from './llm-rules.js'
 // [3.2.9] 角色上下文包（RCR/Latent Brief/ASTC）与供应商 KV 前缀缓存计量。
 import { buildExpertContextPacket } from './context-packets.js'
@@ -600,7 +610,7 @@ function readinessOf(record: any, snapshot?: any) {
     record?.plan ? blockCancelledDependents(record.plan, record?.statuses) : record?.statuses,
     record?.plan ? definedSubtaskCount(record.plan) : undefined,
   )
-  return deliveryReadiness(snap, {
+  const base = deliveryReadiness(snap, {
     phase: record?.phase,
     changePending: record?.changeRequest?.status === 'pending',
     reportPending: deriveReportPending(record),
@@ -610,6 +620,23 @@ function readinessOf(record: any, snapshot?: any) {
      */
     expectedAcceptance: record?.plan ? expectedAcceptanceOf(record.plan) : undefined,
   })
+  /*
+   * [3.5.3][BL-1 标的对齐底线闸] 接通 plan-policy.assessPlanQuality：
+   * 若用户原要求锚点明确指定了 6 位标的/证券代码或具体文件路径，而全部 done 行
+   * 的产物/摘要/验收中完全未命中该标的（如 session-274e5dab 错把 159667 写成沪深300），
+   * 则交付门禁拦截并点名缺失标的（可通过 DSH_WORKPLAN_QUALITY_TIERS=0 关闭）。
+   */
+  if (base.ready && record?.plan && resolveCostControls(process.env).qualityTiers) {
+    const quality = assessPlanQuality(record.plan, snap.statuses, base)
+    if (quality.missingTargetTokens.length > 0) {
+      const blockers = [
+        ...base.blockers,
+        `BL-1 标的对齐未通过：交付成果未覆盖任务原要求中的关键标的（${quality.missingTargetTokens.join('、')}），请核对是否跑题或用 dsh_workplan_update 补充真实标的核验证据`,
+      ]
+      return { ...base, ready: false, blockers }
+    }
+  }
+  return base
 }
 
 /**
@@ -1272,26 +1299,64 @@ function salvagePartialPlan(text: any, guardOptions: any) {
  * 每次中止都携带真实旋钮（DSH_WORKPLAN_PLANNER_TIMEOUT_MS /
  * DSH_WORKPLAN_PLANNER_IDLE_TIMEOUT_MS），而不是让用户去改源码常量。
  */
+const PLANNING_MODERATE_KEYWORD_RE = /(架构|重构|根因|排查|诊断|全链路|多模块|多阶段|全面|深度|审计|调研|研究|分析|方案|设计|对比|迁移|安全|性能|并发|系统|报告|analyze|architect|refactor|audit|research|migrate|investigate)/i
+const PLANNING_MULTI_STEP_RE = /(?:第一步|第二步|^\s*1\..*2\.|并且|同时|另外)/m
+const PLANNING_HEAVY_ARCH_RE = /(?:全链路|跨系统|跨多个系统|多系统|分布式|微服务|系统架构|底层架构|整体架构|架构(?:设计|重构|升级|治理|评审|审计|改造|演进|方案)|architecture|multi-?system|distributed|end-to-end\s+(?:refactor|redesign|architecture))/i
+const PLANNING_HEAVY_SCOPE_RE = /(?:多模块|跨模块|全仓|全系统|整个系统|全面重构|彻底重构|大规模重构|整体重构|深度重构|系统迁移|数据库迁移|全面改造|架构级修复|multi-?module|full[- ]?(?:refactor|migration|overhaul|rewrite)|codebase[- ]?wide)/i
+const PLANNING_HEAVY_HARD_TECH_RE = /(?:并发|竞态|死锁|内存泄漏|数据丢失|安全审计|漏洞排查|权限体系|根因(?:排查|定位|诊断|分析)|排查.*根因|诊断.*根因|concurrency|deadlock|race\s+condition|memory\s+leak|root[- ]?cause|security\s+audit)/i
+const PLANNING_HEAVY_RESEARCH_RE = /(?:深度(?:研报|调研|研究|分析|排查|审计|报告)|全盘|全方位|全面(?:审计|调研|剖析|评估|分析|升级|诊断)|投资(?:研报|研究|分析报告)|行业(?:研报|深度报告)|可行性(?:研究|分析报告)|deep[- ]?(?:research|dive|audit)|comprehensive\s+(?:audit|analysis|report|design))/i
+const PLANNING_HEAVY_STAGE_RE = /(?:多阶段|分阶段|阶段[一二三四1-4]|第[三四五3-5]步)/i
+const PLANNING_THREE_STEP_LIST_RE = /(?:^|\n)\s*1[.、)].*(?:\n[\s\S]*?)2[.、)].*(?:\n[\s\S]*?)3[.、)]/m
+const PLANNING_BULLET_LINE_RE = /(?:^|\n)\s*(?:[-*•]|\d+[.、)]|[A-F][.、)])\s*\S/gm
+
 /**
- * [3.4.2] 规划器自适应复杂度判定：
- * 真正复杂（长需求、多部门、架构/重构/根因排查/审计/研究/多步编排）才开家族中档推理，
- * 简单单域任务用 low 档即可准确分解，既不拉低难活的顶层设计质量，又砍掉简单任务高价思考链。
+ * 规划器三阶复杂度判定（复用 plan.ts TaskComplexity = 'light' | 'moderate' | 'heavy'）：
+ *  - light：简单单域任务 → low 档；
+ *  - moderate：普通复杂任务（单/双部门常规开发、重构、排查、调研）→ 家族中等档（非 qwen=high / qwen=medium）；
+ *  - heavy：超复杂/架构/跨多系统/多部门（≥3）/深度研报/超长复合需求 → 放行家族最高档（非 qwen=max / qwen=xhigh）。
  */
-export function isComplexPlanningTask(taskText: string, _conversationContext = ''): boolean {
+export function classifyPlanningComplexity(taskText: string, _conversationContext = ''): TaskComplexity {
   const text = typeof taskText === 'string' ? taskText.trim() : ''
-  if (!text) return false
-  if (text.length > 260) return true
-  if (/(架构|重构|根因|排查|诊断|全链路|多模块|多阶段|全面|深度|审计|调研|方案|设计|对比|迁移|安全|性能|并发|系统|报告|analyze|architect|refactor|audit|research|migrate|investigate)/i.test(text)) {
-    return true
-  }
-  if (/(?:第一步|第二步|^\s*1\..*2\.|并且|同时|另外)/m.test(text)) return true
+  if (!text) return 'light'
+  const len = text.length
+  let deptCount = 0
   try {
     const coverage = auditDepartmentCoverage(text, { stages: [] })
-    if (Array.isArray(coverage?.required) && coverage.required.length >= 2) return true
+    if (Array.isArray(coverage?.required)) deptCount = coverage.required.length
   } catch {
     /* ignore */
   }
-  return false
+
+  let heavyDims = 0
+  if (PLANNING_HEAVY_ARCH_RE.test(text)) heavyDims += 1
+  if (PLANNING_HEAVY_SCOPE_RE.test(text)) heavyDims += 1
+  if (PLANNING_HEAVY_HARD_TECH_RE.test(text)) heavyDims += 1
+  if (PLANNING_HEAVY_RESEARCH_RE.test(text)) heavyDims += 1
+  const bulletCount = text.match(PLANNING_BULLET_LINE_RE)?.length ?? 0
+  if (PLANNING_HEAVY_STAGE_RE.test(text) || PLANNING_THREE_STEP_LIST_RE.test(text) || bulletCount >= 4) {
+    heavyDims += 1
+  }
+
+  const isModerateOrAbove = len > 260
+    || PLANNING_MODERATE_KEYWORD_RE.test(text)
+    || PLANNING_MULTI_STEP_RE.test(text)
+    || deptCount >= 2
+
+  if (
+    deptCount >= 3
+    || heavyDims >= 2
+    || (deptCount >= 2 && heavyDims >= 1)
+    || (len > 420 && heavyDims >= 1)
+    || (len > 700 && isModerateOrAbove)
+  ) {
+    return 'heavy'
+  }
+  if (isModerateOrAbove) return 'moderate'
+  return 'light'
+}
+
+export function isComplexPlanningTask(taskText: string, conversationContext = ''): boolean {
+  return classifyPlanningComplexity(taskText, conversationContext) !== 'light'
 }
 
 export async function runPlanner(ctx: any, options: any) {
@@ -1343,26 +1408,71 @@ export async function runPlanner(ctx: any, options: any) {
   const costProfile: CostProfile = options.costProfile
     ?? (process.env.DSH_WORKPLAN_COST_PROFILE ? resolveCostProfile() : 'full')
   const plannerStaticAllowed = allowedEffortsForModel(modelSelection?.model)
+  const plannerFamily = classifyModelFamily(modelSelection?.model)
   const plannerModerateDefault = classifyModelFamily(modelSelection?.model) === 'qwen' ? 'medium' : 'high'
+  const plannerHeavyDefault = effortForComplexity(plannerFamily, 'heavy') ?? 'max'
+  const planningComplexity = classifyPlanningComplexity(taskText, conversationContext)
+  const plannerTierDefault = effortForComplexity(plannerFamily, planningComplexity)
+    ?? (planningComplexity === 'light' ? 'low' : planningComplexity === 'heavy' ? 'max' : 'high')
   const plannerModerateFallback = (plannerStaticAllowed && plannerStaticAllowed.includes(plannerModerateDefault)
     ? plannerModerateDefault
     : highestEffortOf(plannerStaticAllowed)) ?? ''
+  const adaptiveBalancedActive = costProfile === 'balanced' && adaptivePlannerEffortEnabled(costProfile)
   const adaptivePlannerDefault = costProfile === 'ultra-lean'
     ? 'low'
-    : (costProfile === 'balanced' && adaptivePlannerEffortEnabled(costProfile) && !isComplexPlanningTask(taskText, conversationContext)
-      ? 'low'
-      : plannerModerateDefault)
+    : (adaptiveBalancedActive ? plannerTierDefault : plannerModerateDefault)
   const plannerFamilyDefault = (plannerStaticAllowed && plannerStaticAllowed.includes(adaptivePlannerDefault)
     ? adaptivePlannerDefault
     : plannerModerateFallback) ?? ''
-  // [3.5.2·2026-12-01 用户新要求] 规划器也按用户初始选择档执行（env 旋钮次之）。
+
   const userPlannerEffort = readUserSelectedEffort(modelSelection?.reasoningEffort) ?? ''
-  const requestedPlannerEffort = userPlannerEffort || plannerEffort || plannerFamilyDefault
-  const plannerEffortOriginLabel = userPlannerEffort
-    ? 'user'
-    : (plannerEffort
-      ? 'env'
-      : (plannerFamilyDefault ? `default-${plannerFamilyDefault}` : 'default-omit'))
+  const forceUserPlannerEffort = /^(1|true|on|yes)$/i.test(String(process.env.DSH_WORKPLAN_PLANNER_USER_EFFORT ?? '').trim())
+  const effortRank = (value: string) => {
+    const idx = EFFORT_STRENGTH_ORDER.indexOf(value as any)
+    return idx >= 0 ? idx : 99
+  }
+
+  let requestedPlannerEffort = ''
+  let plannerEffortOriginLabel = 'default-omit'
+  if (costProfile === 'ultra-lean') {
+    if (plannerEffort) {
+      requestedPlannerEffort = plannerEffort
+      plannerEffortOriginLabel = 'env'
+    } else {
+      requestedPlannerEffort = 'low'
+      plannerEffortOriginLabel = 'default-low'
+    }
+  } else if (adaptiveBalancedActive && !forceUserPlannerEffort) {
+    if (plannerEffort) {
+      // 显式规划器环境变量在 balanced 模式下优先于自动封顶，避免被用户界面选档封顶逻辑遮蔽。
+      requestedPlannerEffort = plannerEffort
+      plannerEffortOriginLabel = 'env'
+    } else if (userPlannerEffort) {
+      const tierCap = planningComplexity === 'light'
+        ? 'low'
+        : (planningComplexity === 'moderate' ? plannerModerateDefault : plannerHeavyDefault)
+      const capped = planningComplexity === 'heavy'
+        ? userPlannerEffort
+        : (effortRank(userPlannerEffort) > effortRank(tierCap) ? tierCap : userPlannerEffort)
+      requestedPlannerEffort = capped
+      plannerEffortOriginLabel = capped !== userPlannerEffort ? `user-capped-${capped}` : 'user'
+    } else {
+      requestedPlannerEffort = plannerFamilyDefault
+      plannerEffortOriginLabel = plannerFamilyDefault ? `default-${plannerFamilyDefault}` : 'default-omit'
+    }
+  } else {
+    // full 模式、显式关闭自适应、或 DSH_WORKPLAN_PLANNER_USER_EFFORT=1：保持 3.5.2 用户初始档优先契约。
+    if (userPlannerEffort) {
+      requestedPlannerEffort = userPlannerEffort
+      plannerEffortOriginLabel = 'user'
+    } else if (plannerEffort) {
+      requestedPlannerEffort = plannerEffort
+      plannerEffortOriginLabel = 'env'
+    } else {
+      requestedPlannerEffort = plannerFamilyDefault
+      plannerEffortOriginLabel = plannerFamilyDefault ? `default-${plannerFamilyDefault}` : 'default-omit'
+    }
+  }
   const plannerStaticCorrection = requestedPlannerEffort !== '' && plannerStaticAllowed && !plannerStaticAllowed.includes(requestedPlannerEffort)
     ? correctEffortForModel(requestedPlannerEffort, modelSelection?.model)
     : null
@@ -1638,10 +1748,18 @@ export async function runPlanner(ctx: any, options: any) {
             if (shouldTripletPrompt) {
               tripletPrompted = true
               try {
+                // [3.5.3][省钱] Triplet 微补丁只吐 {"ok":true} 或迷你边补丁，绝不跑 max/high 思考链：
+                // 在 balanced 模式下强制压到 low（并过模型支持清单钳制），省掉整整一次高价推理开销。
+                const rawTripletEffort = costProfile === 'full' ? effectivePlannerEffort : 'low'
+                const tripletEffort = rawTripletEffort === ''
+                  ? ''
+                  : (plannerEffortSupport === null
+                    ? rawTripletEffort
+                    : (clampEffortToSupported(rawTripletEffort, plannerEffortSupport) ?? ''))
                 const tripletStream = ctx.llm.stream({
                   provider: modelSelection.provider,
                   model: modelSelection.model,
-                  ...(effectivePlannerEffort ? { reasoningEffort: effectivePlannerEffort } : {}),
+                  ...(tripletEffort ? { reasoningEffort: tripletEffort } : {}),
                   ...(plannerMaxTokens > 0 ? { maxTokens: plannerMaxTokens } : {}),
                   messages: [
                     { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
@@ -1911,6 +2029,7 @@ export async function runPlanner(ctx: any, options: any) {
             + (plannerEffortSupport !== null && effectivePlannerEffort !== staticRulePlannerEffort
               ? `→clamped(${staticRulePlannerEffort})` : ''),
           attempt,
+          planningComplexity,
           taskChars: typeof taskText === 'string' ? taskText.length : 0,
           promptChars,
           chunks,
@@ -2517,24 +2636,89 @@ export async function withSharedStateLocks<T>(scope: object, keys: string[], fn:
   }
 }
 
+const ARTIFACT_TEXT_EXT_RE = /\.(?:md|txt|html?|csv|ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|css|ya?ml|sql|sh)$/i
+const ARTIFACT_PLACEHOLDER_RE = /^(?:#+\s*)?(?:todo|tbd|placeholder|wip|待补充|待完成|待完善|占位|略|暂无)[\s.。…:：-]*$/i
+
 /**
- * [1.7.0] Check the files a child declared.
+ * [3.5.3] 实质产物内容体检（仅在真实文件系统 existsSync 模式下执行，不影响单测自定义桩）：
+ *  - 拦截 0 字节空文件；
+ *  - 拦截纯空白或占位符草稿文件；
+ *  - 对 ≤2MB 的 .json 文件做真实 JSON.parse 语法校验，防止截断/损坏 JSON 混过交付闸。
+ */
+function inspectRealArtifactFile(ref: any, cwd: any): { valid: boolean; sizeBytes?: number; invalidReason?: string } {
+  for (const target of artifactPathCandidates(ref, cwd)) {
+    try {
+      if (!existsSync(target)) continue
+      const st = statSync(target)
+      if (st.isDirectory()) return { valid: true }
+      const sizeBytes = Number(st.size) || 0
+      if (sizeBytes <= 0) {
+        return { valid: false, sizeBytes: 0, invalidReason: '文件为空（0 字节）' }
+      }
+      if (/\.json$/i.test(target) && sizeBytes <= 2 * 1024 * 1024) {
+        try {
+          JSON.parse(readFileSync(target, 'utf8'))
+        } catch {
+          return { valid: false, sizeBytes, invalidReason: 'JSON 语法损坏或截断' }
+        }
+      } else if (ARTIFACT_TEXT_EXT_RE.test(target) && sizeBytes <= 512 * 1024) {
+        const content = readFileSync(target, 'utf8').trim()
+        if (!content) {
+          return { valid: false, sizeBytes, invalidReason: '文件仅含空白字符' }
+        }
+        if (content.length < 24 && ARTIFACT_PLACEHOLDER_RE.test(content)) {
+          return { valid: false, sizeBytes, invalidReason: '文件仅为占位符草稿' }
+        }
+      }
+      return { valid: true, sizeBytes }
+    } catch {
+      /* 读失败时试下一个基座 */
+    }
+  }
+  return { valid: true }
+}
+
+/**
+ * [1.7.0→3.5.3] Check the files a child declared.
  *
- * Only `kind:'file'` is verifiable here. A url or a note is taken at face
- * value; pretending to verify them would be worse than not checking at all.
- * The verdict is recorded rather than enforced: a missing file makes the
- * dependency gate fail, but it does not silently rewrite "done" to "blocked".
+ * Only `kind:'file'` is verifiable here. In real filesystem mode (`artifactExists === existsSync`),
+ * also validates non-empty size, non-placeholder text, and JSON parseability so empty/broken
+ * files can no longer pass as "completed".
  */
 export function checkArtifacts(artifacts: any, cwd: any, artifactExists: any = existsSync) {
   const list = Array.isArray(artifacts) ? artifacts : []
   const missingArtifacts: string[] = []
+  const invalidArtifacts: Array<{ ref: string; reason: string }> = []
+  const realFs = artifactExists === existsSync
   const checked = list.map((item: any) => {
     if (!isRecord(item) || item.kind !== 'file') return item
     const exists = artifactExistsAt(item.ref, cwd, artifactExists)
-    if (!exists) missingArtifacts.push(String(item.ref))
+    if (!exists) {
+      missingArtifacts.push(String(item.ref))
+      return { ...item, exists }
+    }
+    if (realFs) {
+      const inspection = inspectRealArtifactFile(item.ref, cwd)
+      if (!inspection.valid) {
+        invalidArtifacts.push({ ref: String(item.ref), reason: inspection.invalidReason ?? '内容无效' })
+        return {
+          ...item,
+          exists: true,
+          valid: false,
+          ...(inspection.sizeBytes !== undefined ? { sizeBytes: inspection.sizeBytes } : {}),
+          ...(inspection.invalidReason ? { invalidReason: inspection.invalidReason } : {}),
+        }
+      }
+      return {
+        ...item,
+        exists: true,
+        valid: true,
+        ...(inspection.sizeBytes !== undefined ? { sizeBytes: inspection.sizeBytes } : {}),
+      }
+    }
     return { ...item, exists }
   })
-  return { artifacts: checked, missingArtifacts }
+  return { artifacts: checked, missingArtifacts, invalidArtifacts }
 }
 
 /**
@@ -2974,6 +3158,17 @@ function settleFromOutput(
    */
   let effectiveStatus = verdict.status
   let effectiveError = settleError
+  let effectiveVerification = verdict.verification
+  // [3.5.3][实质产物内容硬闸] 声明产物存在但为空文件/JSON 损坏/纯占位符时，禁止结算为 done！
+  if (effectiveStatus === 'done' && Array.isArray((checked as any).invalidArtifacts) && (checked as any).invalidArtifacts.length > 0) {
+    const detail = (checked as any).invalidArtifacts
+      .slice(0, 5)
+      .map((entry: any) => `${entry.ref}（${entry.reason}）`)
+      .join('；')
+    effectiveStatus = 'blocked'
+    effectiveVerification = 'failed'
+    effectiveError = `声明产物内容未通过实质核验（禁止空文件/损坏 JSON/占位符过关）：${detail}。请补全真实有效内容后重新验证并提交。`
+  }
   let criterionResultValue: string | null = null
   let criterionDirectWrite: any = null
   if (verdict.status === 'done' && criterionV2Active(record.plan?.createdAt)) {
@@ -3021,7 +3216,7 @@ function settleFromOutput(
     finishedAt: Date.now(),
     summary: truncate(lessonNote ? `${output}\n[自我学习] ${lessonNote}` : output, 3000),
     error: effectiveError,
-    verification: verdict.verification,
+    verification: effectiveVerification,
     acceptance: verdict.acceptance,
     artifacts: checked.artifacts.length > 0
       ? checked.artifacts
@@ -3937,16 +4132,19 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
         // [2.2.9][handle-policy] 卫生类（T1 报告 R7）：只丢一次「已下发未响应」提示，保留 unref。
         noticeTimer.unref?.()
         ackTimers.push(noticeTimer)
-        // 未收到回执只保留 ackOverdue 提示；执行等待没有硬截止，绝不因此 blocked/abort。
+        // 未收到回执只保留 ackOverdue 提示；执行无固定总时限（hardMs=Infinity，正在推进的任务绝不因跑得久被误杀）。
+        // [3.5.3][防真卡死安全网] 若子会话日志完全可观测却连续极端静默（默认 15 分钟零任何新事件，
+        // 可通过 DSH_WORKPLAN_STALL_SILENCE_MS 调整或设 0/off 关闭），才触发无进展止损并保留盘上产物，
+        // 避免真卡死的子会话无限干等 60 分钟。
+        const stallSilenceRaw = String(process.env.DSH_WORKPLAN_STALL_SILENCE_MS ?? '').trim().toLowerCase()
+        const stallSilenceMs = (stallSilenceRaw === '0' || stallSilenceRaw === 'false' || stallSilenceRaw === 'off' || stallSilenceRaw === 'no')
+          ? 0
+          : (() => {
+              const parsed = Number(stallSilenceRaw)
+              return stallSilenceRaw !== '' && Number.isFinite(parsed) && parsed >= 1_000 ? Math.floor(parsed) : 900_000
+            })()
         const watchdog = createProgressWatchdog({
-          /*
-           * [3.2.7][文档诚实] 这里的 false 是刻意的：idleMs/hardMs 都是 Infinity，
-           * 执行等待没有硬截止，绝不因超时 blocked/abort（300s 定时器事故的根治）。
-           * 也就是说 watchdog 在唯一的生产调用点上是「只观测、不执法」。
-           * 真正的停滞收敛由 markStalledDelegates 负责（子会话消失 + 无结束快照
-           * + 活体探针都为空才判死），不是这里的超时臂。
-           */
-          enforceTimeouts: false,
+          enforceTimeouts: stallSilenceMs > 0,
           getSeq: () => {
             try {
               const childSession = ctx.sessions?.get?.(activation.childId)
@@ -3956,7 +4154,7 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
               return undefined
             }
           },
-          idleMs: Number.POSITIVE_INFINITY,
+          idleMs: stallSilenceMs > 0 ? stallSilenceMs : Number.POSITIVE_INFINITY,
           hardMs: Number.POSITIVE_INFINITY,
           pollMs: CHILD_POLL_MS,
           onProgress: ({ now, seq, elapsedMs }: any) => {
@@ -3974,8 +4172,11 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
             }, guard)
             if (acked) clearAckTimers()
           },
-          // 纯观测模式永不调用；保留参数以兼容 watchdog 的公开工厂接口。
-          makeError: () => new PlanError('执行时限已禁用', 'TIME_LIMITS_DISABLED', { subtaskId: subtask.id }),
+          makeError: () => new PlanError(
+            `子会话连续 ${Math.round(stallSilenceMs / 60_000)} 分钟零任何新事件（疑似真卡死/挂起），已安全中止并保留在盘产物`,
+            'STALL_SILENCE_ABORT',
+            { subtaskId: subtask.id, idleMs: stallSilenceMs },
+          ),
         })
         let result: any
         try {
@@ -3983,7 +4184,15 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
           // The losing side of the race may reject after the watchdog fired;
           // keep that rejection handled so Node never reports it as unhandled.
           waiter.catch(() => {})
-          result = await waiter
+          result = stallSilenceMs > 0
+            ? await Promise.race([
+                waiter,
+                watchdog.fired.catch((err: any) => {
+                  try { child.controller.abort(err) } catch { /* ignore */ }
+                  throw err
+                }),
+              ])
+            : await waiter
         } finally {
           watchdog.stop()
         }
@@ -4145,6 +4354,7 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
           : adjudicateResult({
             output,
             strict: options.strictEvidence !== false,
+            rejectHollowEvidence: options.strictEvidence !== false && options.rejectHollowEvidence !== false && isQualityGatePlan(record?.plan) && resolveCostControls(process.env).qualityTiers,
             expectedAcceptance: Array.isArray(subtask?.acceptance) ? subtask.acceptance : [],
             // [3.0.8] 开工-结算一致性比对输入（行级登记值，历史行跳过）。
             startPhases: settleRow?.startPhases ?? undefined,
@@ -5008,7 +5218,7 @@ export function evaluateFastPathEligibility(input: any): { ok: boolean; code: st
     if (/(?:^|[，,；;。])\s*(?:再|然后|接着|同时|另外|以及|其次|最后|第一步|第二步|after|then|also|plus|finally)/i.test(text)) {
       return { ok: false, code: 'MULTI_STEP' }
     }
-    if (/(分析|调研|评估|规划|拆解|方案对比|为什么|根因|排查|诊断|重构|架构|跨模块|全链路|性能优化|安全审计|并发|死锁|内存泄漏|-review|analyze|research|plan\b|design\b|compare|architect|refactor|investigate|debug)/i.test(text)) {
+    if (/(分析|调研|评估|规划|拆解|方案对比|为什么|根因|排查|诊断|重构|架构|跨模块|全链路|性能优化|安全|漏洞|越权|鉴权|权限|加密|支付|资金|崩溃|并发|竞态|死锁|内存泄漏|数据丢失|回归|-review|analyze|research|plan\b|design\b|compare|architect|refactor|investigate|debug|security|vuln|(?<![/\\.-])\bauth\b(?![/\\.-])|csrf|xss|sql|race|crash|leak|corrupt)/i.test(text)) {
       return { ok: false, code: 'ANALYSIS' }
     }
     const verbs = text.match(/修复|修改|改动|改一下|改写|改|修|实现|新增|添加|加上|删除|移除|优化|升级|回退|重写|生成|创建|构建|提交|更新|调整|替换|补全|补上|补充|rename|fix|implement|add|remove|update|create|write|build|edit|patch|replace/gi) ?? []
@@ -7664,6 +7874,12 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
    */
   const childBudgetTrackers = new Map<string, any>()
   const lastCompactionSeq = new Map<string, number>()
+  // [3.5.3] 锚点去重状态（按 sessionId 记最近一次已注入的锚点哈希与压缩序号，避免重复注入同一锚点烧 token）。
+  const lastInjectedAnchorBySession = new Map<string, { sha: string; compactionSeq: number }>()
+
+  function hashAnchorText(text: string): string {
+    return createHash('sha256').update(text).digest('hex').slice(0, 16)
+  }
 
   function childAnchorForSession(sessionId: string): string {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return ''
@@ -7736,8 +7952,15 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
       if (!session?.id) return
       const anchorText = buildPostCompactionAnchorText(session)
       if (!anchorText) return
+      const sid = String(session.id)
       const currentSeq = Number.isFinite(Number(session.seq)) ? Math.floor(Number(session.seq)) : Date.now()
-      lastCompactionSeq.set(String(session.id), currentSeq)
+      const anchorSha = hashAnchorText(anchorText)
+      const prevAnchor = lastInjectedAnchorBySession.get(sid)
+      if (prevAnchor && prevAnchor.compactionSeq === currentSeq && shouldSuppressDuplicateAnchor(prevAnchor.sha, anchorSha)) {
+        return
+      }
+      lastCompactionSeq.set(sid, currentSeq)
+      lastInjectedAnchorBySession.set(sid, { sha: anchorSha, compactionSeq: currentSeq })
       appendUserMessage(session, makeUserMessage(anchorText, {
         kind: 'workplan-compaction-anchor',
         form: 'notice',
@@ -7922,23 +8145,30 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
       if (session?.id) {
         const compactionSeq = detectNewCompactionEventSeq(session)
         if (compactionSeq !== null) {
-          lastCompactionSeq.set(String(session.id), compactionSeq)
+          const sid = String(session.id)
+          lastCompactionSeq.set(sid, compactionSeq)
           const recoveryAnchor = buildPostCompactionAnchorText(session)
           if (recoveryAnchor) {
-            extraPreStepMessages.push(makeUserMessage(recoveryAnchor, {
-              kind: 'workplan-compaction-anchor',
-              form: 'notice',
-              summary: '压缩后任务锚点恢复',
-            }))
+            const anchorSha = hashAnchorText(recoveryAnchor)
+            const prevAnchor = lastInjectedAnchorBySession.get(sid)
+            const suppressed = Boolean(
+              prevAnchor
+              && prevAnchor.compactionSeq === compactionSeq
+              && shouldSuppressDuplicateAnchor(prevAnchor.sha, anchorSha),
+            )
+            if (!suppressed) {
+              lastInjectedAnchorBySession.set(sid, { sha: anchorSha, compactionSeq })
+              extraPreStepMessages.push(makeUserMessage(recoveryAnchor, {
+                kind: 'workplan-compaction-anchor',
+                form: 'notice',
+                summary: '压缩后任务锚点恢复',
+              }))
+            }
           }
         }
       }
       /*
-       * [3.4.0→3.4.2][运行期步数 + 真实计费权重 + 全计划总预算防失控熔断]
-       * 针对活跃子会话（部门负责人 / 专家）在每步入环前检查真实步数、单会话原始/等效计费 token，
-       * 以及整份计划的累计原始/等效计费 token：
-       *  - 触及计划级或单会话硬上限 ⇒ 立即中止（触发已有产物收编，杜绝多会话联合烧穿预算）；
-       *  - 触及软上限 ⇒ 单次注入温和收尾提醒（不催交、不削减证据要求）。
+       * [3.4.0→3.5.3][运行期步数 + 真实计费权重 + 全计划三段预算治理（80%收缩 / 100%一次性+10%补证 / 110%硬停）]
        */
       if (session?.id && stepBudgetEnforceEnabled()) {
         const tracker = childBudgetTrackers.get(String(session.id))
@@ -7950,8 +8180,8 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
               break
             }
           }
-          const activeProfile: CostProfile = activePlanRecord?.plan?.costProfile
-            ?? (process.env.DSH_WORKPLAN_COST_PROFILE ? resolveCostProfile() : 'full')
+          // [3.5.3] 缺省 costProfile 回落 resolveCostProfile()（默认 balanced），绝不再静默回退到无预算限制的 full 模式！
+          const activeProfile: CostProfile = activePlanRecord?.plan?.costProfile ?? resolveCostProfile()
           const rawSubtaskCount = activePlanRecord?.plan ? definedSubtaskCount(activePlanRecord.plan) : 0
           const activeSubtaskCount = Number.isFinite(rawSubtaskCount) && rawSubtaskCount > 0 && rawSubtaskCount < Number.MAX_SAFE_INTEGER
             ? rawSubtaskCount
@@ -7966,6 +8196,35 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
             : snap
           const planTokens = computeRawTokens(planSummary)
           const planWeightedTokens = computeWeightedTokens(planSummary)
+          /*
+           * [3.5.3] 真正接通 3.5.1 的计划三段阀值与一次性 +10% 补证宽限：
+           *  - 到达 100% 计划加权上限且尚未用过宽限时，授予一次 +10% 仅补证窗口（hardStopRatio = 1.1），
+           *    让 plan-evidence-only-100 真正可达，避免在「刚好差一步交卷」的悬崖把前面成果白白打水漂；
+           *  - 到达 110% 严格硬熔断，绝不循环续命；关闭开关时回退 1.0。
+           */
+          const costControls = resolveCostControls(process.env)
+          let effectiveHardStopRatio: number | undefined = undefined
+          if (
+            activePlanRecord
+            && costControls.planUsageStages
+            && costControls.evidenceExtension
+            && budgets.planWeightedConfig.hard !== null
+            && !process.env.DSH_WORKPLAN_PLAN_HARD_STOP_RATIO
+          ) {
+            if (activePlanRecord.evidenceExtensionState?.granted === true) {
+              effectiveHardStopRatio = 1.1
+            } else if (planWeightedTokens >= budgets.planWeightedConfig.hard) {
+              const ext = requestEvidenceExtension(
+                activePlanRecord.evidenceExtensionState,
+                planWeightedTokens,
+                budgets.planWeightedConfig.hard,
+              )
+              if (ext.allowed) {
+                activePlanRecord.evidenceExtensionState = ext.state
+                effectiveHardStopRatio = 1.1
+              }
+            }
+          }
           const directive = evaluateRuntimeBudget({
             steps: liveSteps,
             tokens: liveTokens,
@@ -7977,6 +8236,7 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
             weightedConfig: budgets.sessionWeightedConfig,
             planTokenConfig: budgets.planTokenConfig,
             planWeightedConfig: budgets.planWeightedConfig,
+            ...(effectiveHardStopRatio !== undefined ? { hardStopRatio: effectiveHardStopRatio } : {}),
           })
           if (directive.action === 'abort') {
             // [3.4.3] 运行期硬上限「收尾步 + 全工具锁定」：
@@ -8051,14 +8311,27 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
             }
           } else if (directive.action === 'warn') {
             const isPlanWarn = directive.scope === 'plan' && activePlanRecord
-            const alreadyWarned = isPlanWarn ? Boolean(activePlanRecord.planBudgetWarned) : tracker.warned
-            if (!alreadyWarned) {
-              if (isPlanWarn && activePlanRecord) activePlanRecord.planBudgetWarned = true
-              else tracker.warned = true
+            const warnKey = isPlanWarn ? `plan:${directive.reason}` : `session:${directive.reason}`
+            if (isPlanWarn && activePlanRecord) {
+              if (!activePlanRecord.planBudgetStagesWarned) activePlanRecord.planBudgetStagesWarned = new Set<string>()
+              const alreadyWarned = activePlanRecord.planBudgetStagesWarned.has(warnKey)
+              if (!alreadyWarned) {
+                activePlanRecord.planBudgetStagesWarned.add(warnKey)
+                activePlanRecord.planBudgetWarned = true
+                extraPreStepMessages.push(makeUserMessage(directive.message, {
+                  kind: 'workplan-budget-warn',
+                  form: 'notice',
+                  summary: directive.reason === 'plan-evidence-only-100'
+                    ? '计划预算 100% 仅补证窗口提醒'
+                    : '计划总预算软上限提醒',
+                }))
+              }
+            } else if (!tracker.warned) {
+              tracker.warned = true
               extraPreStepMessages.push(makeUserMessage(directive.message, {
                 kind: 'workplan-budget-warn',
                 form: 'notice',
-                summary: isPlanWarn ? '计划总预算软上限提醒' : '步数/token 预算软上限提醒',
+                summary: '步数/token 预算软上限提醒',
               }))
             }
           }
@@ -10400,15 +10673,32 @@ export function createWorkplanRuntime(ctx: any, options: WorkplanRuntimeOptions 
        */
       cache: cacheSummary,
       ...(causalMacotAudit ? { causalMacot: causalMacotAudit } : {}),
-      budget: {
-        costProfile: statusProfile,
-        planTokens: computeRawTokens(cacheSummary),
-        planWeightedTokens: computeWeightedTokens(cacheSummary),
-        planRawLimit: statusBudgets.planTokenConfig.hard,
-        planWeightedLimit: statusBudgets.planWeightedConfig.hard,
-        sessionRawLimit: statusBudgets.sessionTokenConfig.hard,
-        sessionWeightedLimit: statusBudgets.sessionWeightedConfig.hard,
-      },
+      quality: (() => {
+        const qa = assessPlanQuality(record.plan, snapshot.statuses, readiness)
+        return {
+          tier: qa.tier,
+          missing: qa.missing.slice(0, 6),
+          hollowEvidenceRows: qa.hollowEvidenceRows.slice(0, 10),
+          invalidArtifactRows: qa.invalidArtifactRows.slice(0, 10),
+          missingTargetTokens: qa.missingTargetTokens.slice(0, 6),
+          message: qa.message,
+        }
+      })(),
+      budget: (() => {
+        const usedWeighted = computeWeightedTokens(cacheSummary)
+        const usage = classifyPlanUsage(usedWeighted, statusBudgets.planWeightedConfig.hard)
+        return {
+          costProfile: statusProfile,
+          tier: resolveBudgetTier(statusBudgets.planWeightedConfig.hard),
+          usageStage: usage.stage,
+          planTokens: computeRawTokens(cacheSummary),
+          planWeightedTokens: usedWeighted,
+          planRawLimit: statusBudgets.planTokenConfig.hard,
+          planWeightedLimit: statusBudgets.planWeightedConfig.hard,
+          sessionRawLimit: statusBudgets.sessionTokenConfig.hard,
+          sessionWeightedLimit: statusBudgets.sessionWeightedConfig.hard,
+        }
+      })(),
       // [T4][F6] 一致性告警（只告警，不改变 deliveryReady 与 done 判定）。
       ...(consistencyWarnings.length > 0 ? { warnings: consistencyWarnings } : {}),
       ...(running
@@ -14672,17 +14962,27 @@ ${stashedEvidenceRef
       }
       /*
        * 即使规划在 turn-stopping 前已完成，也必须把结果交回主 Agent 消费一次。
-       * 标记只挂在后台规划的终态 record 上；held 计划下一步仍等待用户认可，
-       * 不会落入普通“未完成计划”循环。plan mode 也要先完成这次交回。
+       * [3.5.3][省钱治本] 当计划已自动派发（record.dispatchPromise 在途、非 planMode、非认可闸门、
+       * 非降级/澄清）时，直接穿透到下方等待 dispatchPromise 结算，消灭“规划刚完就空唤醒一次主 Agent
+       * 说一句正在执行、2 秒后再等完派发又唤醒一次”的整整一轮全量上下文空转！
        */
       if (Number(record?.createdTurn ?? record?.plan?.createdTurn) === turn && record?.planningCompletionPending === true) {
         record.planningCompletionPending = false
-        agent.steer(makeUserMessage([
-          '【后台规划结果待处理】任务分解已经结束，结果已写入本会话。',
-          '请立即读取最新结果并据此继续：若计划已生成，先向用户展示计划并遵守其中的认可闸门或派发要求；若处于认可闸门，只能针对这份已生成的计划请求认可，不得再说“计划尚未生成”；若规划降级或需要澄清，如实说明原因并提出下一步。',
-          '不得把本回合停留在“计划仍在生成”的旧状态。',
-        ].join('\n'), { kind: 'workplan-planning-complete', form: 'notice' }))
-        return
+        const autoDispatchAlreadyRunning = Boolean(
+          record?.dispatchPromise
+          && !record?.dispatchHold
+          && !isPlanModeActive(ctx, session)
+          && record?.phase !== 'degraded'
+          && record?.phase !== 'clarify',
+        )
+        if (!autoDispatchAlreadyRunning) {
+          agent.steer(makeUserMessage([
+            '【后台规划结果待处理】任务分解已经结束，结果已写入本会话。',
+            '请立即读取最新结果并据此继续：若计划已生成，先向用户展示计划并遵守其中的认可闸门或派发要求；若处于认可闸门，只能针对这份已生成的计划请求认可，不得再说“计划尚未生成”；若规划降级或需要澄清，如实说明原因并提出下一步。',
+            '不得把本回合停留在“计划仍在生成”的旧状态。',
+          ].join('\n'), { kind: 'workplan-planning-complete', form: 'notice' }))
+          return
+        }
       }
       if (isPlanModeActive(ctx, session)) return
       if (!stopGateApplies(record, session, turn)) return
@@ -14772,8 +15072,10 @@ ${stashedEvidenceRef
               String(record.plan?.taskAnchor?.text ?? record.plan?.taskUnderstanding?.originalRequest ?? '').replace(/\s+/g, ' ').trim(),
               240,
             )
+            const synthesisQuality = assessPlanQuality(record.plan, record.statuses, settledReady)
+            const synthesisNeedsBrowser = /\.(?:html?|tsx|jsx|css|vue|svelte)\b|网页|页面|前端|界面|浏览器|\b(?:ui|spa|dom|react|vue|frontend)\b/i.test(anchorPreview)
             agent.steer(makeUserMessage(
-              `【计划已全部完成且可交付（${record.plan?.planId ?? ''}）】请立刻结合上方【各部门交付摘要】与原要求锚点${anchorPreview ? `「${anchorPreview}」` : ''}，直接向用户输出简洁、准确、逐项对齐的最终答复（≤800 字，不复述证据 JSON）。`,
+              `【计划已全部完成且可交付（${record.plan?.planId ?? ''}｜质量档位 ${synthesisQuality.tier}）】请立刻结合上方【各部门交付摘要】与原要求锚点${anchorPreview ? `「${anchorPreview}」` : ''}，直接向用户输出准确、逐项对齐的最终答复（简单任务简洁答复，复杂/研报/多文件任务完整呈现核心结论、关键数据与产物路径，不复述证据 JSON${synthesisNeedsBrowser ? '；若涉及 Web/UI 交付且未实际使用真实浏览器验证，须明确标注“真实浏览器端尚未验证”' : ''}）。`,
               { kind: 'workplan-synthesis', form: 'notice', summary: '计划已全部完成：请整合最终答复' },
             ))
           }

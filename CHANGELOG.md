@@ -1,3 +1,12 @@
+## 3.5.3 — 2026-12-02（规划器三阶智能自适应推理档位 + 实质质量与预算闭环 + 实机面板效果图）
+
+- **规划器三阶智能自适应分级（`classifyPlanningComplexity` + `runPlanner`，`src/runtime.ts`）**：在默认的 `balanced` 省钱均衡模式下，将原先的二阶封顶升级为 `light / moderate / heavy` 三阶自适应分类——轻度单域任务走 `low`（或 0 Token 快路径），普通复杂任务封顶家族中等档（非 `qwen` 为 `high`、`qwen` 为 `medium`），**超复杂全链路架构、跨 ≥3 部门、并发/安全根因审计与深度研报级任务自动放行至 `max`（`qwen` 为 `xhigh`，若用户选档更低则尊重用户上限）**；同时修复 `DSH_WORKPLAN_PLANNER_REASONING_EFFORT` 在 `balanced` 模式下被遮蔽的问题，并在遥测记录 `planningComplexity`，新增 `tests/planner-adaptive-effort-3tier.test.ts`。
+- **实质质量、靶向校验与预算闭环强化**：
+  - `src/plan-policy.ts` / `src/plan.ts` / `src/runtime.ts`：新计划接入空洞验收证据拦截（拒绝仅写 `ok/通过/已完成` 充数）与 `BL-1` 标的对齐底线闸（防 6 位证券代码/路径跑题）、实盘产物文件完整性体检（拦截 0 字节空文件/占位草稿/损坏 JSON），并保留历史旧计划兼容豁免；
+  - `src/runtime.ts`（`onPreStep` / `onTurnStopping` / `evaluateFastPathEligibility`）：接通 100% 用量一次性 `+10%` 仅补证窗口与 110% 硬熔断、取消自动派发刚落地时的空转二次唤醒、`direct` 纯文本/只读代码查问扩大旁路、单文件路径 `src/auth.ts` 精准识别；
+  - `src/causal-order-macot.ts` / `src/lessons.ts` / `src/notice-ledger.ts`：Triplet 微补丁 `balanced` 下强制降为 `low` 省思考链，保护金融投研/安全合规收尾叶节点，防坑规则在传递剪枝中不丢失，历史教训严格跨项目隔离、收紧提示注入至 `3 条 / 1200 字` 并为台账增加 `4 MB` 体积上限保护。
+- **插件简介与实机执行效果图入库**：同步更新 `package.json`、`locale/zh.json`、`locale/en.json`、三语 README 及发布说明，并在 `docs/screenshots/` 存入真实执行效果截图。
+
 ## 3.5.2 — 2026-12-01（修复：显式选择的推理档被静默降为 low）
 
 （2026-12-01 同日应用户实测追加修正·全域扩充版）**无论使用哪个大模型，规划器一律按用户初始选择的推理等级执行**（原修复仅覆盖两个预设模型的档位表）：`runPlanner` 新增用户初始档最高权威（用户档 → `DSH_WORKPLAN_PLANNER_REASONING_EFFORT` 旋钮 → 家族默认），并在任务提交时把用户档落盘存档。部门负责人与第三层专家子会话**保持按各自复杂度自判档位**（自配档/分工表档→计划档→默认档），不继承用户/主 Agent 档位——其「高被钳成 low」由 3.5.2 的 phase-0 修复与档位表修复根治。家族白名单与宿主能力钳制仍按用户规则 20 就近归一（qwen 无 max→xhigh 等），不跨家族静默改档。**v4pro／4.1 档位表最终为 low/high/xhigh/max**：补上缺失的 high 以根治「高被钳成 low」，保留 low——轻度任务照常可用低档，各级子任务一律按自己的复杂度用最合适的档位。

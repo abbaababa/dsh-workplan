@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "3.5.2",
-  "description": "Say one sentence: it splits the work into small tasks, gives them to several AIs, checks every result and keeps the evidence so you can review anytime.",
+  "version": "3.5.3",
+  "description": "Say one sentence: splits work into clear steps, dispatches real department AIs, verifies every result with evidence, and tracks progress live — with 3-tier adaptive planning (auto Max for hard tasks), Causal-Order/MACoT & 90%+ KV-cache token savings, and a collapsible mobile/MacBook board.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -47,6 +47,7 @@
     "CHANGELOG.md",
     "README.md",
     "README.en.md",
+    "README.zh.md",
     "LICENSE",
     "SECURITY.md",
     "docs",

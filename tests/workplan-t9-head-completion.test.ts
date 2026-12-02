@@ -24,6 +24,7 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import {
@@ -58,17 +59,29 @@ after(() => {
   }
 })
 
+function ensureWritableBase() {
+  try {
+    mkdirSync(BASE, { recursive: true })
+    return BASE
+  } catch (err: any) {
+    if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err
+    const fallback = join(tmpdir(), '_t9_head_report_20261112')
+    mkdirSync(fallback, { recursive: true })
+    return fallback
+  }
+}
+
 function makeJournalDir(tag: string) {
-  mkdirSync(BASE, { recursive: true })
-  const dir = mkdtempSync(join(BASE, `journal-${tag}-`))
+  const root = ensureWritableBase()
+  const dir = mkdtempSync(join(root, `journal-${tag}-`))
   cleanupDirs.push(dir)
   process.env.DSH_WORKPLAN_JOURNAL_DIR = dir
   return dir
 }
 
 function makeBackupCwd() {
-  mkdirSync(BASE, { recursive: true })
-  const cwd = mkdtempSync(join(BASE, 'backup-'))
+  const root = ensureWritableBase()
+  const cwd = mkdtempSync(join(root, 'backup-'))
   mkdirSync(join(cwd, 'reports'), { recursive: true })
   cleanupDirs.push(cwd)
   return cwd

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task progress",
-    "description": "Plain-language view of the steps, who is doing the work, how far it has gone, and what is stuck — with 90%+ cache token savings, anti-drift anchors, auto-salvage delivery, and instant wake-up; technical notes stay collapsed."
+    "description": "Splits one sentence into clear steps, dispatches department AIs, and verifies every result; plain-language progress view (collapsible work items for mobile & MacBook) with 3-tier adaptive planning (auto Max for hard tasks), Causal-Order/MACoT & 90%+ cache token savings, anti-drift anchors, and auto-salvage."
   }
 }

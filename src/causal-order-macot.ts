@@ -149,7 +149,8 @@ const ORDERED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
 const CONVERGENCE_GUARD_RE = /一致|核对|对齐|冲突|矛盾|整合|校验|汇总|对比|交叉|reconcil|consisten|conflict|integrat|verify/i
 const LEAF_MECHANICAL_RE = /整理|汇总|格式|润色|排版|清单|摘要|复制|归档|文档|README|CHANGELOG|format|summary|copy|list/i
-const HARD_ENGINEERING_RE = /架构|重构|根因|安全|审计|并发|算法|核心|诊断|排查|修复|debug|architect|refactor|security|audit|root.?cause/i
+// [3.5.3] 保护硬核工程、安全鉴权、金融投研决策、法务合规与深度研判收尾叶节点，绝不静默降档削弱质量
+const HARD_ENGINEERING_RE = /架构|重构|根因|安全|漏洞|越权|鉴权|审计|并发|算法|核心|诊断|排查|修复|投资|估值|策略|风控|决策|研判|法务|合规|推演|终审|debug|architect|refactor|security|vuln|auth|audit|root.?cause|strategy|valuation|decision|compliance/i
 const ARTIFACT_PATH_RE = /(?:^|[\s(（"'`\[,;：:])((?:\.{0,2}\/|reports\/|src\/|docs\/|tests\/)?[A-Za-z0-9_.\-\/]+\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s,，。；、)）\]"'`])/g
 const EVIDENCE_STRIP_RE = /<!--\s*(?:WORKPLAN_EVIDENCE|DSH-WORKPLAN[^\s>]*)\s*:?(?:START|BEGIN)?\s*-->[\s\S]*?(?:<!--\s*(?:WORKPLAN_EVIDENCE|DSH-WORKPLAN[^\s>]*)\s*:?END\s*-->|$)/gi
 
@@ -1170,9 +1171,18 @@ export function synthesizeMacotUpstreamChain(
       const activeVia = shortcut.via.filter((m) => doneIds.has(m))
       if (activeVia.length > 0) {
         prunedIds.push(id)
+        // [3.5.3] 剪枝省 token 时若祖先携带了关键防坑约束且未被中介复述，仍以 ≤50 字单句透传防失真
+        const ancestorCapsule = extractMacotCapsule(statusById.get(id) ?? item)
+        const ancestorGuard = ancestorCapsule?.guardrail ? clipText(ancestorCapsule.guardrail, 50) : ''
+        const viaCoveredGuard = ancestorGuard !== '' && activeVia.some((m) => {
+          const viaRow = statusById.get(m)
+          const viaCapsule = viaRow ? extractMacotCapsule(viaRow) : null
+          return Boolean(viaCapsule?.text && viaCapsule.text.includes(ancestorGuard.slice(0, 12)))
+        })
+        const guardSuffix = ancestorGuard && !viaCoveredGuard ? `｜继承防坑:${ancestorGuard}` : ''
         return {
           ...item,
-          summary: `已由因果序中介 ${activeVia.join('、')} 吸收（Triplet 传递剪枝省 token；详情按需查 status.${id}）`,
+          summary: `已由因果序中介 ${activeVia.join('、')} 吸收（Triplet 传递剪枝省 token；详情按需查 status.${id}）${guardSuffix}`,
           artifacts: [],
         }
       }
@@ -1208,7 +1218,7 @@ export function synthesizeMacotDeliveryChain(
   planOrStatuses: any,
   statusesInput?: readonly any[],
   analysisInput?: CausalOrderAnalysis,
-  maxChars = 1200,
+  maxChars = 2200,
 ): string[] {
   const isStatusArray = Array.isArray(planOrStatuses)
   const plan = isStatusArray ? null : planOrStatuses

@@ -20,7 +20,7 @@
 import { createHash } from 'node:crypto'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve as resolvePath, sep as pathSep } from 'node:path'
 
 export const LESSON_VERSION = 1
 export const MAX_LESSON_ITEMS = 12
@@ -30,9 +30,9 @@ export const MIN_RETRO_PROBLEM_CHARS = 20
 export const MIN_RETRO_RESOLUTION_CHARS = 20
 export const MIN_RETRO_PREVENTION_CHARS = 16
 /** 提示词里最多注入多少条历史教训（太多会淹没当前任务）。 */
-/* [3.2.0][省钱] 8→6 条、3200→2200 字：只保留最高相关教训；同主题去重，避免同一规则反复付费。 */
-export const MAX_LESSONS_IN_PROMPT = 6
-export const MAX_LESSON_BRIEF_CHARS = 2200
+/* [3.5.3][高质省钱+防跨项目串台] 6→3 条、2200→1200 字：严格按项目目录隔离并只保留高相关硬规则，省 ~1000 字/会话同时防旧项目污染。 */
+export const MAX_LESSONS_IN_PROMPT = 3
+export const MAX_LESSON_BRIEF_CHARS = 1200
 
 export type Retrospective = {
   /** 本次遇到的问题（现象/根因），必填。 */
@@ -345,6 +345,11 @@ export function recordLesson(input: RecordLessonInput): RecordLessonResult | nul
   const retro = input.retrospective
   if (!retro || isEmptyRetrospective(retro)) return null
   const file = input.file ?? resolveLessonsFile()
+  // [3.5.3] 阻止临时测试目录污染用户全局永久记忆文件；显式传入 input.file 的单测路径不受影响。
+  const rawCwd = typeof input.cwd === 'string' ? input.cwd.trim() : ''
+  if (!input.file && rawCwd && /(?:^\/var\/folders\/[^/]+\/[^/]+\/T\/wp-|^\/tmp\/(?:dsh-workplan-|dsh-wp-|wp-))/i.test(rawCwd)) {
+    return null
+  }
   const now = Number(input.now) || Date.now()
   const fingerprint = fingerprintLesson({
     department: input.department,
@@ -444,24 +449,59 @@ function keywordsOf(query: LessonQuery): string[] {
   return Array.from(pieces).filter((item) => item.length >= 2).slice(0, 60)
 }
 
-/** 相关度排序：同部门 > 同项目 > 关键词命中 > 重复次数 > 新近程度。 */
+function isSameProjectCwd(a: string, b: string): boolean {
+  const na = resolvePath(a)
+  const nb = resolvePath(b)
+  return na === nb || na.startsWith(`${nb}${pathSep}`) || nb.startsWith(`${na}${pathSep}`)
+}
+
+/**
+ * [3.5.3][防跨项目上下文漂移 + 省 token] 相关度排序：同项目 > 关键词命中 > 同部门 > 重复次数 > 新近程度。
+ *  - 当 query.cwd 与 lesson.cwd 均有值且属于不同项目时，严禁仅靠「同部门」把旧项目教训强塞给新项目；
+ *    跨项目教训只有在重复发生 ≥2 次且命中 ≥2 个任务关键词时才允许作为通用硬规则透传，并施以跨项目降权；
+ *  - 即使同项目/无 cwd，若任务提供了有效关键词，单靠同部门而 0 关键词命中且仅发生 1 次的无关教训也不注入。
+ */
 export function rankLessons(lessons: LessonRecord[], query: LessonQuery = {}): LessonRecord[] {
   const now = Number(query.now) || Date.now()
   const words = keywordsOf(query)
-  const hasFilter = Boolean(query.department || query.cwd || words.length > 0)
+  const queryCwd = typeof query.cwd === 'string' ? query.cwd.trim() : ''
+  const hasFilter = Boolean(query.department || queryCwd || words.length > 0)
   const scored = lessons.map((lesson) => {
     let score = 0
     let matched = false
-    if (query.department && lesson.department === query.department) { score += 40; matched = true }
-    if (query.cwd && lesson.cwd && lesson.cwd === query.cwd) { score += 12; matched = true }
+    const lessonCwd = typeof lesson.cwd === 'string' ? lesson.cwd.trim() : ''
+    const hasBothCwds = Boolean(queryCwd && lessonCwd)
+    const sameProject = hasBothCwds ? isSameProjectCwd(queryCwd, lessonCwd) : false
+    const crossProject = hasBothCwds && !sameProject
+
     const haystack = `${lesson.title} ${lesson.problems.join(' ')} ${lesson.detours.join(' ')} ${lesson.prevention.join(' ')}`.toLowerCase()
     let hits = 0
     for (const word of words) {
       if (haystack.includes(word)) hits += 1
     }
-    if (hits > 0) matched = true
-    score += Math.min(hits, 8) * 3
-    score += Math.min(lesson.occurrences, 6) * 4
+    const sameDept = Boolean(query.department && lesson.department === query.department)
+
+    if (crossProject) {
+      // 跨项目隔离红线：仅允许经重复验证（occurrences>=2）且至少命中 2 个当前任务关键词的通用硬规则透传
+      if (lesson.occurrences >= 2 && hits >= 2) {
+        matched = true
+        score += Math.min(hits, 8) * 5 + Math.min(lesson.occurrences, 6) * 4 + (sameDept ? 10 : 0) - 20
+      } else {
+        matched = false
+      }
+    } else {
+      if (sameProject) { score += 35 }
+      if (sameDept) { score += 24 }
+      if (hits > 0) { score += Math.min(hits, 8) * 6 }
+      // 若提供了任务关键词，同项目/同部门的不同主题教训按命中分降序保留（跨项目仍严格隔离）
+      if (words.length > 0) {
+        matched = hits > 0 || sameProject || sameDept
+      } else {
+        matched = sameProject || sameDept
+      }
+      score += Math.min(lesson.occurrences, 6) * 4
+    }
+
     const ageDays = Math.max(0, (now - lesson.at) / 86_400_000)
     if (ageDays <= 7) score += 6
     else if (ageDays <= 30) score += 3
