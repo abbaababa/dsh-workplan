@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "3.5.4",
-  "description": "Splits tasks for department AIs with strict verification, 3-tier planning (auto Max), Causal-Order/MACoT, 90%+ cache savings, weak-model boost, and mobile/Mac UI.",
+  "version": "3.5.5",
+  "description": "Splits tasks for department AIs with strict checks, OpenRouter :free & weak-model boost, 3-tier planning, Causal/MACoT, 90%+ cache savings, and mobile/Mac UI.",
   "type": "module",
   "license": "MIT",
   "repository": {

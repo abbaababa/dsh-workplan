@@ -1,3 +1,16 @@
+## 3.5.5 — 2026-12-03（OpenRouter 全量免费模型深度适配 + 复杂任务自适应规划 + 直执紧凑提示词极省 Token）
+
+- **OpenRouter 全量 `:free` 与 `openrouter/free` 深度适配（[src/openrouter-free.ts](src/openrouter-free.ts) + [src/host.ts](src/host.ts) + [src/runtime.ts](src/runtime.ts)）**：
+  - 扩展模型画像以全面覆盖 `gemma-4`（自动将 `system` 指令合并进首条 `user`）、`lfm-3-1.7b`（轻量免工具候选）、`nemotron-3-ultra-550b` / `nemotron-3.5-super-vl`（旗舰大参数 `:free` 识别）及未来任意 `:free` / `openrouter/free` 模型，免费模型自动串行 1 路并隐藏不支持工具模型的 `dsh_workplan_*` 工具面；
+  - 挂载进程级只读 `llm/stream` 统一节流与自学习护航（`observeOpenRouterFreeStream`，绝不改写深度冻结请求对象，非免费模型同步零开销直通），覆盖主规划器与子代理多轮工具循环全链路，实时捕获 429 冷却及 `noSystemRole` / `noReasoningEffort` / `noToolCalling`；
+  - `extractJsonWithMeta` + 顶层 ~200 Token 增量补丁（`extractTopLevelPatchKeys` / `mergeTopLevelPlanPatch`）与无损线格式归一，避免整份 JSON 重写。
+- **复杂任务自适应深度规划与真实崩溃修复（[src/openrouter-free.ts](src/openrouter-free.ts) + [src/test-time-boost.ts](src/test-time-boost.ts) + [src/plan.ts](src/plan.ts)）**：
+  - `buildCompactFreePlannerSystemPrompt` 按「任务复杂度 × 模型输出窗」自适应扩展：重复杂大输出免费模型放行 2–4 阶段 3–6 个原子子任务并要求末阶段独立核验，小输出窗口（如 `openrouter/free` 4K 上限）收敛至 2–4 个高密度短项防截断；重复杂低分（<50）或高因果熵时保留 1 次 KV 缓存精修（Triplet / Best-of-2）；
+  - 新增字符串感知平衡 JSON 对象提取器（`extractBalancedJsonObjects`）与无损证据归一（`normalizeEvidencePayload`），根治模型闭合括号后附带文字或多余 `}` 导致的崩溃，同时严格守住空/空洞证据拦截门禁。
+- **极度省 Token 与 169 字三渠道简介（[src/caps.ts](src/caps.ts) + [src/plan.ts](src/plan.ts)）**：
+  - 新增直执单会话紧凑子任务提示词（`compactDirectPrompt` / `compactDirectChildPromptEnabled`），直执模式子任务书体积实测缩减 **54.9%**（规划系统提示词缩减 **51.4%–52.3%**），跨兄弟子任务静态 KV 前缀 100% 字节一致；
+  - 新增 [tests/openrouter-free-and-economy.test.ts](tests/openrouter-free-and-economy.test.ts)，同步 `3.5.5` 版本号与 169 字以内中英双语简介。
+
 ## 3.5.4 — 2026-12-02（弱模型测试时增智与推理缩放引擎 + 169 字精炼简介）
 
 - **弱模型测试时增智核心引擎（[src/test-time-boost.ts](src/test-time-boost.ts) + [src/caps.ts](src/caps.ts) + [src/plan.ts](src/plan.ts) + [src/runtime.ts](src/runtime.ts)）**：在不改变静态 KV 共享前缀（100% 跨子任务缓存不变）与零权重修改边界的前提下，落地四条路线中最适合插件层的推理增智机制：

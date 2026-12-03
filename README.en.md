@@ -3,7 +3,7 @@
 > **Two selling points, one line: a full ISO/IEC 15408:2026 evidence pack you can verify with 5 commands, and a one-command install with zero runtime dependencies.**
 
 [![verify](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml/badge.svg)](https://github.com/abbaababa/dsh-workplan/actions/workflows/verify.yml)
-[![version](https://img.shields.io/badge/version-3.5.4-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.4)
+[![version](https://img.shields.io/badge/version-3.5.5-blue.svg)](https://github.com/abbaababa/dsh-workplan/releases/tag/v3.5.5)
 
 Adds "plan first → dispatch real department subagents → watch progress in the sidebar" to **DeepSeek Harness (DSH)**. No app, no DSH source patch, no page replacement.
 
@@ -11,6 +11,7 @@ Adds "plan first → dispatch real department subagents → watch progress in th
 - Up to 5 department leads start per round; the whole session tree is capped by the host's `maxActiveSubagents` (default 8)
 - The **Task progress** panel shows who is working, how far, and what is stuck
 - **Latest core capabilities (rock-solid delivery & extreme token savings)**:
+  - **Full OpenRouter `:free` Adaptation & Compact Direct Token Economy (3.5.5)**: Process-wide read-only `llm/stream` RPM pacing & live 429/quirk learning across root + child loops, Gemma-4 system-role folding, automatic no-tools direct mode, Complexity × Output-Window adaptive planning (keeping deep decomposition for heavy tasks), string-aware balanced JSON extraction + lossless wire normalization (preserving strict anti-hollow checks), and compact direct-mode child prompts (~55% shorter with 100% byte-identical sibling KV prefix)
   - **Weak-model test-time boost & inference scaling engine (3.5.4)**: Plugin-level implementation of Verifier-Coupled Effort Escalation (+1 rung only upon deterministic rejection, 0 cost on first-pass success), KV-cached Best-of-2 monotonic refinement for weak/small models, dynamic-tail RAT micro-protocol (0 bytes on strong clean runs), On-Policy trajectory correction & `ARTIFACT_INVALID` self-repair, and session-local In-Context TTRL guardrails
   - **3-tier adaptive planner effort (3.5.3)**: Simple tasks take the 0-token fast path or `low` effort, normal complex work caps at `medium`/`high` to avoid planner stalls, and **ultra-hard architecture / multi-department / deep-research tasks automatically unlock `xhigh`/`max`** (while honoring lower user-selected caps)
   - **Causal Order / Triplet + MACoT engine (3.5.0)**: Zero-token topological causal-order canonicalization prevents whole-plan retries, high-entropy triplets use single-shot KV-cached micro-patches (`{"ok":true}` or tiny diffs), and upstream verified steps condense into ≤240-char MACoT capsules that downshift downstream thinking costs without losing quality
@@ -107,7 +108,7 @@ The full contract — roles, data shapes, state machine, recovery, and the three
 ## Install
 
 ```bash
-dsh plugin --profile web add dsh-workplan@3.5.4
+dsh plugin --profile web add dsh-workplan@3.5.5
 ```
 
 Restart the DSH Web process (or reload the page) so the bundle is picked up.

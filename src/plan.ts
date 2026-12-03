@@ -52,6 +52,7 @@ import {
 // [3.2.9] 执行通道判定 + 依赖摘要的软硬信息压缩（纯函数，无宿主依赖）。
 import { decideDelegationStrategy, renderDelegationStrategyLine } from './context-strategy.js'
 import { condenseText } from './context-brief.js'
+import { buildCompactFreePlannerSystemPrompt, stripReasoningTags, unwrapMarkdownJsonFence } from './openrouter-free.js'
 
 export const PLAN_VERSION = 1
 
@@ -296,11 +297,11 @@ export type ModelFamily = 'qwen' | 'other'
 export const QWEN_MODEL_EFFORTS: readonly string[] = Object.freeze(['low', 'medium', 'xhigh'])
 export const OTHER_MODEL_EFFORTS: readonly string[] = Object.freeze(['low', 'high', 'max'])
 
-/** 判定模型家族：qwen 开头（trim+小写）→ 'qwen'；其余非空 → 'other'；空/缺失 → null（不约束）。 */
+/** 判定模型家族：qwen 开头或提供商前缀含 /qwen（trim+小写）→ 'qwen'；其余非空 → 'other'；空/缺失 → null（不约束）。 */
 export function classifyModelFamily(modelId?: string | null): ModelFamily | null {
   const normalized = String(modelId ?? '').trim().toLowerCase()
   if (!normalized) return null
-  return normalized.startsWith('qwen') ? 'qwen' : 'other'
+  return normalized.startsWith('qwen') || /(?:^|\/)qwen(?:$|[-_.:/0-9])/i.test(normalized) ? 'qwen' : 'other'
 }
 
 /** 家族 → 允许等级集合（用户要求 1/2 硬白名单）；未知家族 → null = 不施加约束。 */
@@ -1400,8 +1401,55 @@ function checkPlanGraph(plan: any, errors: string[]) {
 export function normalizePlanRaw(raw: any, allowedEfforts?: readonly string[] | null): { raw: any; notes: string[] } {
   const notes: string[] = []
   if (!isRecord(raw)) return { raw, notes }
-  const out: any = { ...raw }
+  let working: any = raw
   let changed = false
+  // [根因修复·结构提升] 1) 若模型把整份计划包在单层外壳对象（{ plan: {...} } / { workplan: {...} }）内，无损解包（同时保留外层同级顶层字段）。
+  if (!Array.isArray(working.stages)) {
+    for (const wrapperKey of ['plan', 'workplan', 'result', 'data']) {
+      const inner = working[wrapperKey]
+      if (isRecord(inner) && Array.isArray(inner.stages)) {
+        notes.push(`plan: 展开外层包装键 ${wrapperKey}（结构提升留痕）`)
+        const lifted: Record<string, any> = { ...inner }
+        for (const topKey of ['version', 'title', 'taskUnderstanding', 'contradictions', 'risks', 'verification', 'practiceLoop']) {
+          if (lifted[topKey] === undefined && working[topKey] !== undefined) {
+            lifted[topKey] = working[topKey]
+          }
+        }
+        working = lifted
+        changed = true
+        break
+      }
+    }
+  }
+  const out: any = { ...working }
+  // [根因修复·结构提升] 2) version 为字符串 "1" 时无损转数字 1。
+  if (out.version === '1') {
+    out.version = 1
+    notes.push('version: 字符串 "1"→1（无损类型归一留痕）')
+    changed = true
+  }
+  // [根因修复·结构提升] 3) 4 层嵌套 stages 尾部括号少写一层时，模型常把真实的 risks / verification /
+  // practiceLoop 误放到 stages[last] 内。原样提升到顶层（100% 保留模型真实内容，绝不编造）。
+  if (Array.isArray(out.stages) && out.stages.length > 0) {
+    const hoistSpecs: Array<{ key: 'risks' | 'verification' | 'practiceLoop'; check: (v: any) => boolean }> = [
+      { key: 'risks', check: (v) => Array.isArray(v) },
+      { key: 'verification', check: (v) => Array.isArray(v) && v.length > 0 },
+      { key: 'practiceLoop', check: (v) => isRecord(v) },
+    ]
+    for (const { key, check } of hoistSpecs) {
+      if (out[key] === undefined || out[key] === null) {
+        for (let sIdx = out.stages.length - 1; sIdx >= 0; sIdx -= 1) {
+          const stg = out.stages[sIdx]
+          if (isRecord(stg) && check(stg[key])) {
+            out[key] = stg[key]
+            notes.push(`stages[${sIdx}].${key}→顶层.${key}（错层结构提升留痕）`)
+            changed = true
+            break
+          }
+        }
+      }
+    }
+  }
   const coerceStringArray = (value: any, path: string): any => {
     if (typeof value === 'string' && value.trim() !== '') {
       notes.push(`${path}: 字符串→[字符串]（自动归一留痕）`)
@@ -1415,9 +1463,9 @@ export function normalizePlanRaw(raw: any, allowedEfforts?: readonly string[] | 
     }
     return value
   }
-  if (Array.isArray(raw.stages)) {
+  if (Array.isArray(out.stages)) {
     let stagesChanged = false
-    const stages = raw.stages.map((stage: any, stageIndex: number) => {
+    const stages = out.stages.map((stage: any, stageIndex: number) => {
       if (!isRecord(stage) || !Array.isArray(stage.subtasks)) return stage
       let subtasksChanged = false
       const subtasks = stage.subtasks.map((subtask: any, subtaskIndex: number) => {
@@ -1457,8 +1505,8 @@ export function normalizePlanRaw(raw: any, allowedEfforts?: readonly string[] | 
     })
     if (stagesChanged) { out.stages = stages; changed = true }
   }
-  if (isRecord(raw.taskUnderstanding)) {
-    const tu: any = { ...raw.taskUnderstanding }
+  if (isRecord(out.taskUnderstanding)) {
+    const tu: any = { ...out.taskUnderstanding }
     let tuChanged = false
     if (Array.isArray(tu.anchors) && tu.anchors.length > 40) {
       notes.push(`taskUnderstanding.anchors: ${tu.anchors.length}→40（上限截断留痕）`)
@@ -1653,6 +1701,13 @@ export function repairJsonStructure(input: string): string {
         afterValue = true
         continue
       }
+      // [根因修复·防提前闭合根对象截肢] 4 层嵌套 stages 结束后若多写了一个 `}`，
+      // 前瞻检测：若此处 `}` 即将关闭唯一根 `{`，但后面紧跟 `, "key":` 或 `"key":`，
+      // 说明这个 `}` 是多余的提前闭合符——跳过它以保住后续真实顶层字段。
+      if (ch === '}' && stack.length === 1 && stack[0] === '{' && hasFollowingObjectKey(input, i + 1)) {
+        afterValue = true
+        continue
+      }
       const want = ch === '}' ? '{' : '['
       while (stack.length > 0 && stack[stack.length - 1] !== want) {
         out += stack.pop() === '{' ? '}' : ']'
@@ -1686,6 +1741,47 @@ export function repairJsonStructure(input: string): string {
   if (inString) out += '"'
   while (stack.length > 0) out += stack.pop() === '{' ? '}' : ']'
   return stripTrailingCommas(out)
+}
+
+/** 前瞻判断从 start 起（跳过空白和可选逗号）是否紧跟一个 JSON 对象键 `"key":`。 */
+function hasFollowingObjectKey(input: string, start: number): boolean {
+  let j = start
+  while (j < input.length && /\s/.test(input[j] as string)) j += 1
+  if (j < input.length && (input[j] === ',' || input[j] === '，')) {
+    j += 1
+    while (j < input.length && /\s/.test(input[j] as string)) j += 1
+  }
+  if (j >= input.length) return false
+  const quote = input[j]
+  if (quote !== '"' && quote !== '“' && quote !== '”' && quote !== '＂') return false
+  const isUnicodeQuote = quote !== '"'
+  j += 1
+  let escaped = false
+  let keyChars = 0
+  while (j < input.length) {
+    const ch = input[j] as string
+    if (escaped) {
+      escaped = false
+      j += 1
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      j += 1
+      continue
+    }
+    if (ch === '"' || (isUnicodeQuote && ch === '”')) {
+      j += 1
+      break
+    }
+    if (ch === '\n' || ch === '\r') return false
+    keyChars += 1
+    if (keyChars > 120) return false
+    j += 1
+  }
+  if (keyChars === 0) return false
+  while (j < input.length && /\s/.test(input[j] as string)) j += 1
+  return j < input.length && (input[j] === ':' || input[j] === '：')
 }
 
 function stripTrailingCommas(input: string): string {
@@ -1778,43 +1874,76 @@ function parseFailureHint(candidate: string, error: unknown): string {
     + '——请只修复该处 JSON 语法后重新输出完整对象，不得改动任何字段值'
 }
 
-export function extractJson(text: any) {
+/**
+ * 带元信息的 JSON 提取器（供 runPlanner 精确区分「完整解析 / 结构修复 / 截断砍尾」）。
+ */
+export function extractJsonWithMeta(text: any): { value: any; repaired: boolean; truncated: boolean } {
   if (typeof text !== 'string' || text.trim() === '') {
     throw new PlanError('规划器没有返回内容', 'EMPTY_OUTPUT')
   }
-  let value = text.trim()
-  const fenced = value.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  if (fenced) value = fenced[1].trim()
+  let value = stripReasoningTags(text.replace(/^\uFEFF/, '')).trim()
+  if (!value) {
+    throw new PlanError('规划器没有返回内容', 'EMPTY_OUTPUT')
+  }
+  const fenceMatches: string[] = []
+  const fenceRe = /```(?:json|JSON)?\s*([\s\S]*?)```/g
+  let fm: RegExpExecArray | null
+  while ((fm = fenceRe.exec(value)) !== null) {
+    const inner = String(fm[1] ?? '').trim()
+    if (inner.includes('{')) fenceMatches.push(inner)
+  }
+  if (fenceMatches.length === 1) {
+    value = fenceMatches[0]
+  } else if (fenceMatches.length > 1) {
+    for (let idx = fenceMatches.length - 1; idx >= 0; idx -= 1) {
+      const block = fenceMatches[idx]
+      try {
+        const parsed = JSON.parse(block)
+        if (isRecord(parsed)) return { value: parsed, repaired: false, truncated: false }
+      } catch {
+        try {
+          const parsedRepaired = JSON.parse(repairJsonStructure(block))
+          if (isRecord(parsedRepaired)) return { value: parsedRepaired, repaired: true, truncated: false }
+        } catch {
+          /* try earlier fence or fall through */
+        }
+      }
+    }
+    value = fenceMatches[fenceMatches.length - 1]
+  }
   const first = value.indexOf('{')
   if (first < 0) {
     throw new PlanError('规划器返回内容中没有 JSON 对象', 'NO_JSON')
   }
   const last = value.lastIndexOf('}')
-  // [2.1.0] 输出被截断时没有结尾 `}`，旧实现这里直接判 NO_JSON —— 改成仍以 `{` 起头做修复。
+  const unclosedTail = last <= first || !value.slice(first).trimEnd().endsWith('}')
   const candidate = last > first ? value.slice(first, last + 1) : value.slice(first)
 
   try {
-    return JSON.parse(candidate)
+    return { value: JSON.parse(candidate), repaired: false, truncated: false }
   } catch (error) {
     const repaired = repairJsonStructure(candidate)
     try {
       const value2 = JSON.parse(repaired)
       console.warn('[dsh-workplan] 规划器 JSON 结构已修复（只动括号/逗号/字符串外全角标点，未改内容）')
-      return value2
+      return { value: value2, repaired: true, truncated: unclosedTail }
     } catch {
       for (const attempt of truncatedCandidates(repaired)) {
         try {
           const value3 = JSON.parse(attempt)
           console.warn('[dsh-workplan] 规划器 JSON 被截断，已丢弃末尾残缺成员后解析成功')
-          return value3
+          return { value: value3, repaired: true, truncated: true }
         } catch {
           continue
         }
       }
     }
-    // [2.3.2][D2-P1] 抛出前附断点原文切片：重试请求据此定向修复，不再盲掷全文。
     throw new PlanError(`规划器返回的 JSON 无法解析：${error instanceof Error ? error.message : String(error)}${parseFailureHint(candidate, error)}`, 'INVALID_JSON')
   }
+}
+
+export function extractJson(text: any) {
+  return extractJsonWithMeta(text).value
 }
 
 export function departmentLabel(id: any, language: any = 'zh') {
@@ -1852,6 +1981,14 @@ export function departmentKey(id: any) {
  *    既有测试与遥测按「一个字符串」断言内容与长度，零回归。
  */
 export function buildPlannerSystemPrompt(budget: any = {}) {
+  if (budget?.compactFreePrompt === true) {
+    return buildCompactFreePlannerSystemPrompt(DEPARTMENT_IDS, {
+      complexity: budget?.planningComplexity,
+      maxOutputTokens: budget?.maxOutputTokens,
+      isFlagshipFree: budget?.isFlagshipFree,
+      isFreeRouter: budget?.isFreeRouter,
+    })
+  }
   const concurrency = Math.max(1, Number(budget?.concurrency) || MAX_CONCURRENT)
   const resumes = Number.isFinite(Number(budget?.maxResumes)) ? Number(budget.maxResumes) : MAX_PLAN_RESUMES
   const departments = DEPARTMENT_CAPABILITIES
@@ -1877,12 +2014,12 @@ export function buildPlannerSystemPrompt(budget: any = {}) {
     departments,
     '',
     '输出精简（严格省输出 token）：每条字符串 ≤160 字、直奔要点零废话，数组取最少必要条数（简单任务 1 阶段 1 子任务，非必要绝不拆多子任务）；整份计划 JSON 保持紧凑。',
-    '输出 JSON 结构（字段齐全、值具体）：',
-    '{"version":1,"title":"短标题","taskUnderstanding":{"anchors":["硬要素"],"deliverable":"交付物","successCriteria":["验收标准"],"constraints":["约束"],"knownFacts":["事实"],"unknowns":["未知：如何验证"],"assumptions":["假设"]},"contradictions":{"primary":{"statement":"主要矛盾","evidence":["证据"],"whyPrimary":"为何决定成败"},"secondary":["次要矛盾"],"transformationConditions":["转化条件"]},"stages":[{"id":"S1","name":"阶段名","goal":"目标","rationale":"为何需要","checkpoint":"检查点","subtasks":[{"id":"T1","title":"子任务","department":"engineering","departmentRationale":"命中职责与要素","role":"资深架构师·全球顶尖水准","objective":"目标","method":["方法"],"inputs":["输入"],"outputs":["产物"],"dependsOn":[],"qualityRequirements":["质量要求"],"acceptance":["验收"],"risk":"风险","estimateMinutes":5,"reasoningEffort": "high"}]}],"risks":[{"risk":"风险","likelihood":"low","impact":"影响","mitigation":"缓解","trigger":"信号"}],"verification":[{"item":"验证项","method":"方法","evidence":"证据形式"}],"practiceLoop":{"plan":"计划","do":"执行","check":"检查","act":"修正"}}',
+    '输出 JSON 结构（字段齐全、值具体；先输出简短顶层字段 risks / verification / practiceLoop，再输出 stages，防止长嵌套后漏写尾部字段）：',
+    '{"version":1,"title":"短标题","taskUnderstanding":{"anchors":["硬要素"],"deliverable":"交付物","successCriteria":["验收标准"],"constraints":["约束"],"knownFacts":["事实"],"unknowns":["未知：如何验证"],"assumptions":["假设"]},"contradictions":{"primary":{"statement":"主要矛盾","evidence":["证据"],"whyPrimary":"为何决定成败"},"secondary":["次要矛盾"],"transformationConditions":["转化条件"]},"risks":[{"risk":"风险","likelihood":"low","impact":"影响","mitigation":"缓解","trigger":"信号"}],"verification":[{"item":"验证项","method":"方法","evidence":"证据形式"}],"practiceLoop":{"plan":"计划","do":"执行","check":"检查","act":"修正"},"stages":[{"id":"S1","name":"阶段名","goal":"目标","rationale":"为何需要","checkpoint":"检查点","subtasks":[{"id":"T1","title":"子任务","department":"engineering","departmentRationale":"命中职责与要素","role":"资深架构师·全球顶尖水准","objective":"目标","method":["方法"],"inputs":["输入"],"outputs":["产物"],"dependsOn":[],"qualityRequirements":["质量要求"],"acceptance":["验收"],"risk":"风险","estimateMinutes":5,"reasoningEffort": "high"}]}]}',
   ].join('\n')
 }
 
-export function buildPlannerUserPrompt(taskText: any, cwd: any, conversationContext: any = '') {
+export function buildPlannerUserPrompt(taskText: any, cwd: any, conversationContext: any = '', maxContextChars?: number) {
   const task = truncate(taskText, 16000)
   const directory = typeof cwd === 'string' && cwd ? cwd : '（未知）'
   /*
@@ -1890,7 +2027,11 @@ export function buildPlannerUserPrompt(taskText: any, cwd: any, conversationCont
    * When the task has none, keep the most recent 1,800 chars instead of 3,000/7,000.
    */
   const plannerNeedsFullContext = taskHasReferences(taskText)
-  const context = truncateTail(conversationContext, plannerNeedsFullContext ? 6000 : 1800)
+  const defaultCap = plannerNeedsFullContext ? 6000 : 1800
+  const cap = Number.isFinite(Number(maxContextChars)) && Number(maxContextChars) > 0
+    ? Math.min(defaultCap, Math.floor(Number(maxContextChars)))
+    : defaultCap
+  const context = truncateTail(conversationContext, cap)
   return [
     `工作目录：${directory}`,
     '',
@@ -4009,12 +4150,214 @@ export function acceptanceCoverage(expected: any, actual: any) {
   return { total: want.length, covered: want.length - missing.length, missing }
 }
 
+function extractBalancedJsonObjects(text: string, maxObjects = 32): string[] {
+  const objects: string[] = []
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] as string
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth += 1
+      continue
+    }
+    if (ch === '}' && depth > 0) {
+      depth -= 1
+      if (depth === 0 && start >= 0) {
+        objects.push(text.slice(start, i + 1))
+        start = -1
+        if (objects.length >= maxObjects) break
+      }
+    }
+  }
+  return objects
+}
+
+const EVIDENCE_STATUS_ALIASES: Record<string, string> = {
+  done: 'done',
+  completed: 'done',
+  complete: 'done',
+  success: 'done',
+  succeeded: 'done',
+  ok: 'done',
+  finished: 'done',
+  已完成: 'done',
+  完成: 'done',
+  blocked: 'blocked',
+  failed: 'blocked',
+  fail: 'blocked',
+  error: 'blocked',
+  stuck: 'blocked',
+  受阻: 'blocked',
+  阻塞: 'blocked',
+  partial: 'partial',
+  incomplete: 'partial',
+  in_progress: 'partial',
+  部分完成: 'partial',
+}
+
+/**
+ * 严格无损的证据载荷线格式归一（绝不编造任何证据内容！）：
+ *  - status 同义词归一（completed/success/已完成 → done；failed/受阻 → blocked）；
+ *  - phases.execution.steps 若误写为非空单字符串 → [字符串]；
+ *  - departmentSummary.keyResults 若误写为非空单字符串 → [字符串]，若缺可选空数组字段（keyInfo/importantInfo/sources）则补 []；
+ *  - 仍保留严格 status 白名单与反空洞证据门禁。
+ */
+export function normalizeEvidencePayload(payload: any): any {
+  if (!isRecord(payload)) return payload
+  const out: any = { ...payload }
+  let changed = false
+
+  if (typeof out.status === 'string') {
+    const mappedStatus = EVIDENCE_STATUS_ALIASES[out.status.trim().toLowerCase()]
+    if (mappedStatus && mappedStatus !== out.status) {
+      out.status = mappedStatus
+      changed = true
+    }
+  }
+
+  if (isRecord(out.phases) && isRecord(out.phases.execution)) {
+    const exec = out.phases.execution
+    if (typeof exec.steps === 'string' && exec.steps.trim() !== '') {
+      out.phases = {
+        ...out.phases,
+        execution: {
+          ...exec,
+          steps: [exec.steps.trim()],
+          deviations: Array.isArray(exec.deviations) ? exec.deviations : [],
+        },
+      }
+      changed = true
+    }
+  }
+
+  if (isRecord(out.departmentSummary)) {
+    const ds = { ...out.departmentSummary }
+    let dsChanged = false
+    if (typeof ds.keyResults === 'string' && ds.keyResults.trim() !== '') {
+      ds.keyResults = [ds.keyResults.trim()]
+      dsChanged = true
+    }
+    if (Array.isArray(ds.keyResults) && ds.keyResults.length > 0) {
+      for (const optKey of ['keyInfo', 'importantInfo', 'sources'] as const) {
+        if (ds[optKey] === undefined || ds[optKey] === null) {
+          ds[optKey] = []
+          dsChanged = true
+        }
+      }
+    }
+    if (dsChanged) {
+      out.departmentSummary = ds
+      changed = true
+    }
+  }
+
+  if (Array.isArray(out.artifacts)) {
+    let artChanged = false
+    const nextArts = out.artifacts.map((item: any) => {
+      if (typeof item === 'string' && item.trim() !== '') {
+        artChanged = true
+        const trimmed = item.trim()
+        return { kind: /^https?:\/\//i.test(trimmed) ? 'url' : 'file', ref: trimmed }
+      }
+      if (isRecord(item) && (typeof item.ref !== 'string' || item.ref.trim() === '')) {
+        const rawRef = item.path ?? item.file ?? item.url ?? ''
+        if (typeof rawRef === 'string' && rawRef.trim() !== '') {
+          artChanged = true
+          const rawKind = typeof item.kind === 'string' ? item.kind.trim().toLowerCase() : ''
+          const kind = rawKind === 'file' || rawKind === 'url' || rawKind === 'note'
+            ? rawKind
+            : (typeof item.url === 'string' ? 'url' : 'file')
+          return { ...item, kind, ref: rawRef.trim() }
+        }
+      }
+      return item
+    })
+    if (artChanged) {
+      out.artifacts = nextArts
+      changed = true
+    }
+  }
+
+  if (Array.isArray(out.acceptance)) {
+    let accChanged = false
+    const nextAcc = out.acceptance.map((item: any) => {
+      if (!isRecord(item)) return item
+      const next: any = { ...item }
+      let local = false
+      if ((typeof next.criterion !== 'string' || next.criterion.trim() === '')) {
+        const rawCriterion = next.item ?? next.id ?? next.check ?? next.name
+        if (typeof rawCriterion === 'string' && rawCriterion.trim() !== '') {
+          next.criterion = rawCriterion.trim()
+          local = true
+        }
+      }
+      if (typeof next.result !== 'string' || !ACCEPTANCE_RESULTS.includes(next.result)) {
+        const rawRes = typeof next.result === 'string'
+          ? next.result.trim().toLowerCase()
+          : (typeof next.status === 'string' ? next.status.trim().toLowerCase() : '')
+        const mappedRes = rawRes === 'pass' || rawRes === 'passed' || rawRes === 'ok' || rawRes === 'success' || rawRes === '通过'
+          ? 'pass'
+          : rawRes === 'fail' || rawRes === 'failed' || rawRes === '失败'
+            ? 'fail'
+            : rawRes === 'unverified' || rawRes === 'pending' || rawRes === '未验证'
+              ? 'unverified'
+              : (typeof next.passed === 'boolean' ? (next.passed ? 'pass' : 'fail') : '')
+        if (mappedRes) {
+          next.result = mappedRes
+          local = true
+        }
+      }
+      if (typeof next.evidence !== 'string' || next.evidence.trim() === '') {
+        const rawEv = next.proof ?? next.output ?? next.actual ?? next.detail
+        if (typeof rawEv === 'string' && rawEv.trim() !== '') {
+          next.evidence = rawEv.trim()
+          local = true
+        }
+      }
+      if (local) accChanged = true
+      return local ? next : item
+    })
+    if (accChanged) {
+      out.acceptance = nextAcc
+      changed = true
+    }
+  }
+
+  return changed ? out : payload
+}
+
 function readEvidenceAcceptance(value: any) {
   if (!Array.isArray(value)) return []
   return value.slice(0, MAX_EVIDENCE_ACCEPTANCE).map((item: any) => {
     const source = isRecord(item) ? item : {}
-    const stated = ACCEPTANCE_RESULTS.includes(source.result) ? source.result : 'unverified'
-    const evidence = truncate(String(source.evidence ?? ''), 300)
+    const rawResult = typeof source.result === 'string'
+      ? source.result.trim().toLowerCase()
+      : (typeof source.status === 'string' ? source.status.trim().toLowerCase() : '')
+    const mappedFromText = rawResult === 'pass' || rawResult === 'passed' || rawResult === 'ok' || rawResult === 'success' || rawResult === '通过'
+      ? 'pass'
+      : rawResult === 'fail' || rawResult === 'failed' || rawResult === '失败'
+        ? 'fail'
+        : rawResult === 'unverified' || rawResult === 'pending' || rawResult === '未验证'
+          ? 'unverified'
+          : ''
+    const stated = mappedFromText && ACCEPTANCE_RESULTS.includes(mappedFromText)
+      ? mappedFromText
+      : (typeof source.passed === 'boolean' ? (source.passed ? 'pass' : 'fail') : 'unverified')
+    const rawEvidence = source.evidence ?? source.proof ?? source.output ?? source.actual ?? source.detail ?? ''
+    const evidence = truncate(String(rawEvidence), 300)
     /*
      * [1.11.0] C-19：`pass` 必须有证据。
      *
@@ -4023,8 +4366,9 @@ function readEvidenceAcceptance(value: any) {
      * `unverified`，交付门禁据此继续拦，而不是被一行空字符串骗过。
      */
     const result = stated === 'pass' && evidence.trim() === '' ? 'unverified' : stated
+    const rawCriterion = source.criterion ?? source.item ?? source.id ?? source.check ?? source.name ?? ''
     return {
-      criterion: truncate(String(source.criterion ?? ''), 500),
+      criterion: truncate(String(rawCriterion), 500),
       result,
       evidence,
     }
@@ -4034,9 +4378,24 @@ function readEvidenceAcceptance(value: any) {
 function readEvidenceArtifacts(value: any) {
   if (!Array.isArray(value)) return []
   return value.slice(0, MAX_EVIDENCE_ARTIFACTS).map((item: any) => {
+    if (typeof item === 'string') {
+      const refStr = truncate(item.trim(), 500)
+      if (!refStr) return { kind: 'note', ref: '' }
+      return { kind: /^https?:\/\//i.test(refStr) ? 'url' : 'file', ref: refStr }
+    }
     const source = isRecord(item) ? item : {}
-    const kind = ['file', 'url', 'note'].includes(source.kind) ? source.kind : 'note'
-    const artifact: any = { kind, ref: truncate(String(source.ref ?? ''), 500) }
+    const rawRef = source.ref ?? source.path ?? source.file ?? source.url ?? ''
+    const rawKind = typeof source.kind === 'string' ? source.kind.trim().toLowerCase() : ''
+    const normalizedKind = rawKind === 'file' || rawKind === 'filepath' || rawKind === 'path'
+      ? 'file'
+      : rawKind === 'url' || rawKind === 'link' || rawKind === 'uri'
+        ? 'url'
+        : rawKind === 'note'
+          ? 'note'
+          : (typeof source.path === 'string' || typeof source.file === 'string')
+            ? 'file'
+            : (typeof source.url === 'string' ? 'url' : 'note')
+    const artifact: any = { kind: normalizedKind, ref: truncate(String(rawRef), 500) }
     if (typeof source.exists === 'boolean') artifact.exists = source.exists
     if (typeof source.valid === 'boolean') artifact.valid = source.valid
     if (typeof source.invalidReason === 'string' && source.invalidReason.trim()) {
@@ -4518,15 +4877,51 @@ function lastSafeCut(text: string): number {
 }
 
 export function repairEvidenceJson(text: string): any {
-  let body = String(text ?? '').trim()
+  let body = unwrapMarkdownJsonFence(stripReasoningTags(String(text ?? '').replace(/^\uFEFF/, ''))).trim()
+  if (!body) return null
+  // [3.5.4+openrouter-free] 优先提取字符串感知的平衡 JSON 对象（逆序取最后一条），
+  // 彻底解决模型在闭合 `}` 后附加解释文字、多余 `}` 或前置示例片段导致的 Unexpected non-whitespace character 报错。
+  const balancedObjects = extractBalancedJsonObjects(body)
+  let fallbackRecord: any = null
+  for (let idx = balancedObjects.length - 1; idx >= 0; idx -= 1) {
+    const segment = balancedObjects[idx]
+    let parsed: any = null
+    try {
+      parsed = JSON.parse(segment)
+    } catch {
+      try {
+        parsed = JSON.parse(repairJsonStructure(segment))
+      } catch {
+        parsed = null
+      }
+    }
+    if (!isRecord(parsed)) continue
+    const normalized = normalizeEvidencePayload(parsed)
+    if (EVIDENCE_STATUSES.includes(normalized.status)) return normalized
+    if (!fallbackRecord) fallbackRecord = normalized
+  }
+  if (fallbackRecord) return fallbackRecord
+
+  try {
+    const structRepaired = repairJsonStructure(body)
+    const parsed = JSON.parse(structRepaired)
+    if (isRecord(parsed)) return normalizeEvidencePayload(parsed)
+  } catch {
+    /* 走下方截断闭合修复 */
+  }
   for (let attempt = 0; attempt < 24 && body.length > 0; attempt += 1) {
     const closed = closeOpenJson(body)
     if (closed) {
       try {
         const value = JSON.parse(closed)
-        if (isRecord(value)) return value
+        if (isRecord(value)) return normalizeEvidencePayload(value)
       } catch {
-        /* 继续往前切 */
+        try {
+          const value2 = JSON.parse(repairJsonStructure(closed))
+          if (isRecord(value2)) return normalizeEvidencePayload(value2)
+        } catch {
+          /* 继续往前切 */
+        }
       }
     }
     const cut = lastSafeCut(body)
@@ -4539,21 +4934,18 @@ export function repairEvidenceJson(text: string): any {
 /**
  * [2.0.4] 没写规定标记、但内容其实交齐了的回执（用户 m00302）。
  *
- * 子会话原文核查（T1 报告 §2.3）显示：T5/T7 的证据块 **JSON 完全合法**，
- * status/phases/acceptance/artifacts 一样不缺，只是被放进了 Markdown 代码块，
- * 没有写 `WORKPLAN_EVIDENCE:START/END`。旧实现直接判「结果块缺失」，把
- * 「格式没按规定」说成「没交作业」。
- *
  * 这里做的是**有界认领**：只认带 `status` 且至少还有一个证据字段的 JSON
  * 对象，绝不把任意 JSON（比如计划载荷、配置片段）当成回执。
  */
 function rescueEvidence(output: any): { payload: any; raw: string; repaired: boolean } | null {
-  const text = typeof output === 'string' ? output : ''
+  const text = typeof output === 'string' ? stripReasoningTags(output) : ''
   if (!text.includes('{')) return null
-  const candidates: string[] = []
-  const fence = /```(?:json|JSON)?\s*\n([\s\S]*?)```/g
+  const fencedCandidates: string[] = []
+  const fence = /```(?:json|JSON)?\s*\n?([\s\S]*?)```/g
   let match: RegExpExecArray | null
-  while ((match = fence.exec(text)) !== null) candidates.push(match[1])
+  while ((match = fence.exec(text)) !== null) fencedCandidates.push(match[1])
+  const balancedCandidates = extractBalancedJsonObjects(text).reverse()
+  const candidates: string[] = [...fencedCandidates.reverse(), ...balancedCandidates]
   const first = text.indexOf('{')
   const last = text.lastIndexOf('}')
   if (first >= 0 && last > first) candidates.push(text.slice(first, last + 1))
@@ -4562,7 +4954,7 @@ function rescueEvidence(output: any): { payload: any; raw: string; repaired: boo
     let value: any = null
     let repaired = false
     try {
-      value = JSON.parse(body)
+      value = normalizeEvidencePayload(JSON.parse(body))
     } catch {
       value = repairEvidenceJson(body)
       repaired = value !== null
@@ -4583,7 +4975,7 @@ export function rescueEvidenceFromFence(output: any): any {
 }
 
 export function parseEvidenceBlock(output: any) {
-  const text = typeof output === 'string' ? output : ''
+  const text = typeof output === 'string' ? stripReasoningTags(output) : ''
   const begin = text.lastIndexOf(EVIDENCE_MARKER_BEGIN)
   if (begin < 0) {
     const rescued = rescueEvidence(text)
@@ -4603,24 +4995,11 @@ export function parseEvidenceBlock(output: any) {
   }
   const bodyStart = begin + EVIDENCE_MARKER_BEGIN.length
   const end = text.indexOf(EVIDENCE_MARKER_END, bodyStart)
-  /*
-   * [2.0.4] 结束标记缺失 = 输出被截断，不是「格式错误」。
-   *
-   * 旧实现遇到这种情况直接判 malformed，还把 `truncated` 写成 false，于是
-   * 上层拿到的是「无法解析」，看不出真正原因。现在先把标记之后的全部内容
-   * 当作候选块，交给有界修复；修得回来就是可用证据，修不回来才报截断。
-   */
-  const raw = (end < 0 ? text.slice(bodyStart) : text.slice(bodyStart, end)).trim()
+  const rawSegment = (end < 0 ? text.slice(bodyStart) : text.slice(bodyStart, end)).trim()
+  const raw = unwrapMarkdownJsonFence(rawSegment)
   const truncated = end < 0 || raw.length > MAX_EVIDENCE_BLOCK_CHARS
-  /*
-   * [2.2.8][T7] 回喂重报需要的「解析器具体错误」。
-   *
-   * 旧实现把 JSON.parse 的异常吞掉，只留一句「结果块 JSON 非法」；子会话收到
-   * 回喂时看不到是哪个字符、哪一列坏了，只能整块盲改。现在把解析器的原始
-   * 报错（含 position/line/column）随 malformed 一并带回，供结算回喂与
-   * blocked 记录逐字引用。
-   */
-  const accept = (payload: any, repaired: boolean, parseError = '') => {
+  const accept = (rawPayload: any, repaired: boolean, parseError = '') => {
+    const payload = normalizeEvidencePayload(rawPayload)
     if (!isRecord(payload) || !EVIDENCE_STATUSES.includes(payload.status)) {
       return {
         found: true,
@@ -8062,6 +8441,7 @@ export function buildChildPrompt({
   compactBackground = false,
   skipTimeNotice = false,
   directMode = false,
+  compactDirectPrompt = false,
   testTimeBoostTail = '',
 }: any) {
   const noticeTarget = readLeadAgentId(leadAgentId)
@@ -8135,9 +8515,13 @@ export function buildChildPrompt({
    * 「它」，用户却可能在上文刚改过要求）。唯一信息的删除就是注意力丢失，
    * 已回滚：自包含任务也保留最近 1,200 字背景；只有探测到指代才放 7,000 字。
    */
+  const isCompactDirect = Boolean(compactDirectPrompt) && (Boolean(directMode) || compactDirectPrompt === true)
+  const backgroundCap = isCompactDirect
+    ? (childNeedsFullContext ? 4000 : 900)
+    : (childNeedsFullContext ? 7000 : 1200)
   const background = compactBackground
-    ? truncateTail(backgroundSource, childNeedsFullContext ? 7000 : 1200)
-    : backgroundSource
+    ? truncateTail(backgroundSource, backgroundCap)
+    : (isCompactDirect ? truncateTail(backgroundSource, backgroundCap) : backgroundSource)
   const understanding = plan?.taskUnderstanding ?? {}
   /*
    * [3.4.0][闭合审计通过却被丢弃的黑洞]
@@ -8458,6 +8842,82 @@ export function buildChildPrompt({
   const tailConstraintReminder = hardConstraints.length > 0
     ? `；严守 ${hardConstraints.length} 条硬约束（首条：${truncate(hardConstraints[0], 90)}）`
     : ''
+  if (isCompactDirect) {
+    const compactTeam = team ? truncate(team, 600) : ''
+    const compactTemplateLines = phaseZeroContinuation
+      ? [
+          '- phase-0 已登记 phases.planning / phases.preparation，严禁重复输出这两组（平台会自动并入；verification.checks/allPassed 亦由顶层 acceptance 自动生成；sources 写 []）：',
+          '{"status":"done","phases":{"execution":{"steps":["步骤"],"deviations":[]},"verification":{"retrospective":{"noIssues":true}}},"acceptance":[{"criterion":"A1","result":"pass","evidence":"具体命令输出或文件实证"}],"artifacts":[{"kind":"file","ref":"路径"}],"departmentSummary":{"keyResults":["成果"],"keyInfo":[],"importantInfo":[],"sources":[]}}',
+        ]
+      : [
+          '{"status":"done","phases":{"planning":{"problemAnalysis":["问题"],"resources":["资源"],"tools":["工具"],"approach":["步骤"],"approachBasis":["依据"]},"preparation":{"prepared":["已备"],"evidence":["证据"]},"execution":{"steps":["步骤"],"deviations":[]},"verification":{"retrospective":{"noIssues":true}}},"acceptance":[{"criterion":"A1","result":"pass","evidence":"具体命令输出或文件实证"}],"artifacts":[{"kind":"file","ref":"路径"}],"departmentSummary":{"keyResults":["成果"],"keyInfo":[],"importantInfo":[],"sources":[]}}',
+        ]
+    return defuseSessionReferenceText([
+      '你是 dsh-workplan 部门执行 Agent，只负责下方【你的子任务】一项工作。',
+      '【直执单会话模式】无需再拆分第三层专家，由你亲自彻底、高质量完成全部实现与严格验证。',
+      '紧凑执行纪律（F1-F9）：① 正文汇报 ≤200 字 ≤3 句（结论/产物路径/遗留项）；② 严守下方 A1–An 验收，每条必须附真实命令输出/文件路径+行号/关键数值实证，禁写“ok/通过/已完成”或编造证据，未验写“未验证”；③ 省 token：脚本直接从磁盘读上游文件（禁把大表硬编码进脚本），长产物用短命令核验（禁全文重读自己刚写的长文件），禁 ls -R reports 扫无关旧目录；④ 缺权限/输入/矛盾/连败两次无法推进时立即调 dsh_workplan_escalate（或结果块写 "status":"blocked","question":"..."）并停猜；⑤ 禁派生子 Agent、禁装依赖或重启服务。',
+      ...(phaseZeroContinuation ? ['- 前三步已在 phase-0 登记，直接执行并核验后交卷。'] : ['- 需交齐五步与 acceptance/artifacts 结果块。']),
+      `结果回传（必填，参考上限 ${MAX_EVIDENCE_BLOCK_CHARS} 字符）：`,
+      EVIDENCE_MARKER_BEGIN,
+      ...compactTemplateLines,
+      EVIDENCE_MARKER_END,
+      '',
+      globalTaskLine,
+      `最终交付物：${understanding.deliverable ?? '（未记录）'}`,
+      ...anchorBlock,
+      ...(hardConstraints.length ? [`用户硬约束（逐字遵守，不得违背）：${hardConstraints.join('；')}`] : []),
+      ...(successCriteria.length ? [`全局成功标准：${successCriteria.join('；')}`] : []),
+      ...(knownFacts.length ? [`已知事实：${knownFacts.join('；')}`] : []),
+      ...(unknowns.length ? [`待确认项：${unknowns.join('；')}`] : []),
+      ...(assumptions.length ? [`前提假设：${assumptions.join('；')}`] : []),
+      ...(planVerification.length ? [`计划级整体验证要求：${planVerification.join('；')}`] : []),
+      ...replanDeltaLines,
+      `主要矛盾：${contradiction}`,
+      `工作目录：${cwd || '（未知）'}`,
+      `产物根目录：${cwd ? `${cwd}/reports/` : '（工作目录）/reports/'}`,
+      '',
+      '最近对话背景（仅用于指代）：',
+      background || '（无）',
+      '',
+      `【你的子任务】${subtask.id} ${subtask.title}（所属部门：${departmentLabel(subtask.department)}）`,
+      `当前阶段：${stageName}${stageGoal && stageGoal !== '（未记录目标）' ? `（${stageGoal}）` : ''}`,
+      ...(stageCheckpoint ? [`阶段检查点：${stageCheckpoint}`] : []),
+      `角色：${subtask.role}`,
+      `目标：${subtask.objective}`,
+      `方法：${(subtask.method ?? []).join('；') || '（未指定）'}`,
+      `输入：${Array.isArray(subtask.inputs) && subtask.inputs.length ? subtask.inputs.join('；') : '无'}`,
+      `输出：${(subtask.outputs ?? []).join('；') || '（未指定）'}`,
+      `验收标准（按编号逐条回应）：${(subtask.acceptance ?? []).map((item: any, index: number) => `A${index + 1} ${String(item)}`).join('；') || '（未指定）'}`,
+      qualityBlock,
+      `风险：${subtask.risk}`,
+      ...(() => {
+        const guidance = causalAnalysis ? renderMacotExecutionGuidance(causalAnalysis, String(subtask?.id ?? '')) : ''
+        return guidance ? [guidance] : []
+      })(),
+      '',
+      '依赖子任务的已知结果：',
+      dependencies,
+      ...(compactTeam ? ['', '兄弟进展（只读）：', compactTeam] : []),
+      ...(handoffBrief ? ['', handoffBrief] : []),
+      ...(failure ? [failure] : []),
+      ...(resumeHint ? [resumeHint] : []),
+      ...(phaseZeroContinuation ? [phaseZeroContinuation] : []),
+      ...(pendingInstruction ? [pendingInstruction] : []),
+      ...(reviveBlock ? [reviveBlock] : []),
+      ...(typeof lessonsBrief === 'string' && lessonsBrief.trim() !== '' ? ['', lessonsBrief.trim()] : []),
+      ...(skipTimeNotice
+        ? ['- 省流模式已免除开工前 send_message 预估上报，请直接执行核心任务；长任务及时落盘，完成即回报。']
+        : [
+            noticeTargetLine,
+            `- 开工前先报预估时长：用 \`${noticeCall}\` 上报；变化更新，长任务及时落盘，完成即回报。`,
+          ]),
+      `- 结算备份：平台自动原样另存 reports/wp-settlement-${plan?.planId ? `${plan.planId}-` : ''}${subtask.id}.json（免另写文件）。`,
+      ...webBrowserGateLines,
+      ...(typeof testTimeBoostTail === 'string' && testTimeBoostTail.trim() ? [testTimeBoostTail.trim()] : []),
+      `【防偏离锚定】对照「用户原要求」与目标「${truncate(String(subtask?.objective ?? '').replace(/\s+/g, ' ').trim(), 220) || String(subtask?.title ?? '')}」，逐项落实验收（${Array.isArray(subtask?.acceptance) ? subtask.acceptance.length : 0} 条）${tailConstraintReminder}，严禁跑题或漏项。`,
+      '提交前核对 JSON 闭合、A1–An 实证具体且无空洞措辞。',
+    ].join('\n'))
+  }
   return defuseSessionReferenceText([
     '你是 dsh-workplan 部门执行 Agent，只负责下方【你的子任务】一项工作。',
     `专家定位：${DEPARTMENT_EXPERT_STANDARD.child}`,

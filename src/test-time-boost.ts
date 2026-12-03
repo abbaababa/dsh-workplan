@@ -31,11 +31,12 @@ import {
   type CostProfile,
 } from './caps.js'
 import type { CausalOrderAnalysis } from './causal-order-macot.js'
+import { isOpenRouterFreeWeakCandidate } from './openrouter-free.js'
 
 export type ModelCapacityTier = 'weak' | 'standard' | 'unknown'
 
-const SMALL_PARAM_RE = /(?:^|[-_/:.])(?:0\.5|1|1\.5|2|3|4|7|8|9|12|14)b(?:$|[-_/:.])/i
-const LIGHTWEIGHT_TIER_RE = /(?:^|[-_/:.])(?:mini|nano|tiny|lite|small|flash|haiku|instant|phi-?[34]-mini)(?:$|[-_/:.])/i
+const SMALL_PARAM_RE = /(?:^|[-_/:.])(?:0\.5|1|1\.2|1\.5|1\.7|2|2\.5|3|3\.5|4|6|7|8|9|11|12|14)b(?:$|[-_/:.])/i
+const LIGHTWEIGHT_TIER_RE = /(?:^|[-_/:.])(?:mini|nano|tiny|lite|small|flash|haiku|instant|air|phi-?[34]-mini)(?:$|[-_/:.])/i
 
 /**
  * 识别模型能力层级：
@@ -57,7 +58,7 @@ export function classifyModelCapacityTier(
   }
   const id = typeof modelId === 'string' ? modelId.trim() : ''
   if (!id) return 'unknown'
-  if (SMALL_PARAM_RE.test(id) || LIGHTWEIGHT_TIER_RE.test(id)) {
+  if (SMALL_PARAM_RE.test(id) || LIGHTWEIGHT_TIER_RE.test(id) || isOpenRouterFreeWeakCandidate(id)) {
     return 'weak'
   }
   return 'standard'
@@ -114,7 +115,8 @@ export function escalateEffortOnVerifierFailure(input: {
     }
   }
 
-  const isQwen = /^qwen/i.test(String(input.modelId ?? '').trim())
+  const normalizedModel = String(input.modelId ?? '').trim().toLowerCase()
+  const isQwen = normalizedModel.startsWith('qwen') || /(?:^|\/)qwen(?:$|[-_.:/0-9])/i.test(normalizedModel)
   const baseLadder: readonly string[] = isQwen
     ? ['low', 'medium', 'xhigh']
     : ['low', 'high', 'max']
@@ -328,6 +330,8 @@ export function shouldTriggerBestOfNPlanning(input: {
   explicitOption?: boolean
   tripletPromptingOption?: boolean
   willRunTripletPatch?: boolean
+  openRouterFree?: boolean
+  planningComplexity?: 'light' | 'moderate' | 'heavy'
 }): boolean {
   if (input.explicitOption === false) return false
   if (input.explicitOption === true) return true
@@ -335,6 +339,11 @@ export function shouldTriggerBestOfNPlanning(input: {
   if (mode === 'off') return false
   if (mode === 'always') return input.score.score < 92
   if (input.willRunTripletPatch === true) return false
+  if (input.openRouterFree === true) {
+    return input.planningComplexity === 'heavy'
+      && input.tripletPromptingOption !== false
+      && input.score.score < 50
+  }
   return input.capacityTier === 'weak'
     && input.tripletPromptingOption !== false
     && input.score.score < 65

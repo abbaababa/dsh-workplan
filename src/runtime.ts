@@ -74,6 +74,7 @@ import {
   // [2.2.0][T4/O-3b] O-3b 消费接线：缺省协商上限由预估派生（plan.ts 纯函数，T3 已定稿）。
   deriveSubtaskTimeoutMs,
   extractJson,
+  extractJsonWithMeta,
   flattenSubtasks,
   // [T7] 关键进度收敛：单条 500 上限裁剪器＋轮预算重置（C3）。
   capKeyProgressText,
@@ -223,6 +224,7 @@ import {
   autoInheritExpertPreRegisterEnabled,
   bestOfNPlanningMode,
   causalMacotEnabled,
+  compactDirectChildPromptEnabled,
   directBypassEnabled,
   effectiveDepartmentExpertCap,
   effectivePlanExpertCap,
@@ -265,6 +267,26 @@ import {
   orderReadySubtasksByCausalOrder,
   parseTripletPatch,
 } from './causal-order-macot.js'
+import {
+  buildTopLevelPatchPrompt,
+  coerceOpenRouterFreeWireTypes,
+  computeOpenRouterRetryDelayMs,
+  extractTopLevelPatchKeys,
+  getLearnedModelQuirks,
+  isFlagshipFreeModel,
+  isRateLimitOrUpstreamTransientError,
+  isReasoningEffortUnsupportedError,
+  isSystemRoleUnsupportedError,
+  isToolCallingUnsupportedError,
+  mergeSystemIntoUserMessages,
+  mergeTopLevelPlanPatch,
+  paceOpenRouterFreeRequest,
+  recordLearnedModelQuirk,
+  recordOpenRouterCooldown,
+  resolveEffectiveSubtaskConcurrency,
+  resolveOpenRouterFreeProfile,
+  shouldUseNoToolsDirectMode,
+} from './openrouter-free.js'
 import { createProgressWatchdog, describeError } from './watchdog.js'
 import { AUTO_RESUME_DEFAULTS, autoResumeAttemptCap, decideAutoResume, liveResumeCounts } from './auto-resume.js'
 /*
@@ -1096,6 +1118,7 @@ export function settlementCallbackFailureLine(info: {
 
 async function collectStream(stream: any, onChunk?: () => void, sink?: { text: string }) {
   let text = ''
+  let reasoningText = ''
   let textDeltaSeen = false
   let finished = false
   let finishKind = null
@@ -1116,6 +1139,11 @@ async function collectStream(stream: any, onChunk?: () => void, sink?: { text: s
        */
       if (sink) sink.text = text
       textDeltaSeen = true
+    } else if (
+      (chunk.type === 'reasoning-delta' || chunk.type === 'thinking-delta')
+      && typeof chunk.text === 'string'
+    ) {
+      reasoningText += chunk.text
     } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && !textDeltaSeen) {
       text += chunk.block.text ?? ''
       if (sink) sink.text = text
@@ -1138,12 +1166,17 @@ async function collectStream(stream: any, onChunk?: () => void, sink?: { text: s
           failureCode,
         )
       }
-      if (finishKind !== 'stop') {
+      if (finishKind !== 'stop' && finishKind !== 'end_turn' && finishKind !== 'eos') {
         throw new PlanError(`规划器输出未正常结束：${finishKind}`, 'PLANNER_INCOMPLETE')
       }
     }
   }
   if (!finished) throw new PlanError('规划器没有返回终止信号', 'PLANNER_INCOMPLETE')
+  // 部分 OpenRouter 免费推理节点（如 R1/QwQ 上游）偶发把 JSON 写进 reasoning-delta 而正文为空：安全兜底提取
+  if (!text.trim() && reasoningText.includes('{') && reasoningText.includes('}')) {
+    text = reasoningText
+    if (sink) sink.text = text
+  }
   if (!text.trim()) throw new PlanError('规划器返回空内容', 'EMPTY_OUTPUT')
   return text
 }
@@ -1287,7 +1320,10 @@ function salvagePartialPlan(text: any, guardOptions: any) {
   const trimmed = text.trimEnd()
   if (!trimmed.endsWith('}')) return null
   try {
-    const raw = extractJson(trimmed)
+    const extracted = extractJson(trimmed)
+    const raw = guardOptions?.openRouterFree
+      ? coerceOpenRouterFreeWireTypes(extracted, { departmentIds: DEPARTMENT_IDS }).raw
+      : extracted
     const validated = validatePlan(raw)
     if (!validated.ok) return null
     fillOriginalRequestFromTask(validated.plan, guardOptions?.taskText)
@@ -1382,8 +1418,12 @@ export async function runPlanner(ctx: any, options: any) {
     taskText, cwd, sessionId, modelSelection, signal,
     conversationContext = '', budget = {}, sourceMessageIds = [], telemetry, onProgress,
   } = options
+  const openRouterProfile = resolveOpenRouterFreeProfile(modelSelection?.provider, modelSelection?.model)
   const timeoutMs = normalisePlannerWindow(options.plannerTimeoutMs, PLANNER_TIMEOUT_MS)
-  const idleMs = normalisePlannerWindow(options.plannerIdleTimeoutMs, PLANNER_IDLE_TIMEOUT_MS)
+  const baseIdleMs = normalisePlannerWindow(options.plannerIdleTimeoutMs, PLANNER_IDLE_TIMEOUT_MS)
+  const idleMs = openRouterProfile.active && !options.plannerIdleTimeoutMs && !process.env.DSH_WORKPLAN_PLANNER_IDLE_TIMEOUT_MS
+    ? Math.max(baseIdleMs, openRouterProfile.recommendedPlannerIdleTimeoutMs)
+    : baseIdleMs
   const hardMs = timeoutMs * PLANNER_HARD_MULTIPLIER
   /*
    * [2.1.7] 两个可选旋钮：
@@ -1521,14 +1561,26 @@ export async function runPlanner(ctx: any, options: any) {
     modelSelection?.model,
     signal,
   )
+  let plannerMaxOutputTokens: number | null = null
+  if (openRouterProfile.active && ctx.llm && typeof ctx.llm.resolveModelInfo === 'function' && modelSelection?.provider && modelSelection?.model) {
+    try {
+      const mInfo = await ctx.llm.resolveModelInfo(modelSelection.provider, modelSelection.model, signal)
+      const rawMaxOut = Number(mInfo?.defaultMaxTokens ?? mInfo?.maxTokens)
+      if (Number.isFinite(rawMaxOut) && rawMaxOut > 0) plannerMaxOutputTokens = Math.floor(rawMaxOut)
+    } catch {
+      plannerMaxOutputTokens = null
+    }
+  }
   /*
    * [3.2.4][D5] staticRulePlannerEffort 为 ''（模型名未知且无显式旋钮）⇒ 直接
    * 不发送档位字段；'' 绝不进 clampEffortToSupported（其语义对未知档返回最强档）。
    */
-  const effectivePlannerEffort = staticRulePlannerEffort === ''
+  const learnedPlannerQuirks = getLearnedModelQuirks(modelSelection?.provider, modelSelection?.model)
+  const effectivePlannerEffort = (staticRulePlannerEffort === '' || learnedPlannerQuirks?.noReasoningEffort)
     ? ''
     : (plannerEffortSupport === null
-      ? staticRulePlannerEffort
+      // OpenRouter 免费模型常不在宿主静态能力表内：无法确认支持 reasoning 时主动省略字段（除非用户显式设了 env 旋钮），避免 400/UNSUPPORTED_REASONING_EFFORT。
+      ? (openRouterProfile.active && !plannerEffort ? '' : staticRulePlannerEffort)
       : (clampEffortToSupported(staticRulePlannerEffort, plannerEffortSupport) ?? ''))
   if (plannerEffortSupport !== null && effectivePlannerEffort !== staticRulePlannerEffort) {
     console.warn('[dsh-workplan] planner reasoning effort clamped for model compatibility:', JSON.stringify({
@@ -1551,14 +1603,23 @@ export async function runPlanner(ctx: any, options: any) {
    */
   const attemptReports: string[] = []
   let lastText = ''
-  let forceSingleTurnRepair = false
+  let lastWasTruncated = false
+  let lastTruncatedChars = 0
+  let pendingPatchBaseRaw: Record<string, any> | null = null
+  let pendingPatchKeys: string[] = []
+  let forceSingleTurnRepair = openRouterProfile.preferSingleTurnRepair
+  let mergeSystemIntoUser = openRouterProfile.preferMergedSystem
   let tripletPrompted = false
   const plannerCapacityTier = classifyModelCapacityTier(modelSelection?.model)
   let attemptPlannerEffort = effectivePlannerEffort
   const effortEscalations: Array<{ attempt: number; from: string; to: string; code: string }> = []
   let bestOfNUsed = false
   let bestOfNCandidates = 1
-  for (let attempt = 1; attempt <= PLANNER_MAX_ATTEMPTS; attempt += 1) {
+  const maxPlannerAttempts = openRouterProfile.active
+    ? Math.max(PLANNER_MAX_ATTEMPTS, openRouterProfile.plannerMaxRateLimitAttempts)
+    : PLANNER_MAX_ATTEMPTS
+  let validationFailures = 0
+  for (let attempt = 1; attempt <= maxPlannerAttempts; attempt += 1) {
     if (signal.aborted) throw abortError()
     const controller = new AbortController()
     const onAbort = () => controller.abort(signal.reason ?? abortError())
@@ -1631,69 +1692,109 @@ export async function runPlanner(ctx: any, options: any) {
     let terminalFailure = false
     let retryBackoffMs = 0
     const prevRepairErrors = [...repairErrors]
+    const prevPendingPatchBaseRaw: Record<string, any> | null = pendingPatchBaseRaw
+    const prevPendingPatchKeys = [...pendingPatchKeys]
     let usedMultiTurnRepairDraft = false
     try {
-      /*
-       * [3.2.3][省钱 W1/治本] 校验类重试不再整份重发规划器提示词（规则表 +
-       * 部门表 + 对话背景可到 1 万字符）：上一轮正文已在 lastText，第二次起只
-       * 发「待修问题 + 上一轮原文 + 只修点名字段」的短修复请求。三道闸、重试
-       * 上限、CLARIFY/DEVIATION 终态、最终硬失败全部原样执行——省的是重复
-       * 输入，不是判定。
-       *
-       * [3.2.4][省钱 R7] 修复底稿本身也要有上限：校验上限 MAX_PLAN_JSON_CHARS
-       * 是 6 万字，底稿可能正好那么大，原样重发一次就是 6 万输入 + 6 万输出，
-       * 还只是第二次尝试。底稿超过 24,000 字时不再附原文，改为「完整规则 +
-       * 错误清单」重新生成：省掉整份底稿的重复输入，规则与判定一字不少。正常
-       * 大小的底稿仍走短修复（保留结构、避免模型凭空补出不存在的子任务）。
-       */
       const REPAIR_DRAFT_MAX_CHARS = 24_000
-      const hasSmallRepairDraft = repairErrors.length > 0 && lastText.length > 0 && lastText.length <= REPAIR_DRAFT_MAX_CHARS
+      const useTopLevelPatch = !lastWasTruncated
+        && pendingPatchBaseRaw !== null
+        && pendingPatchKeys.length > 0
+        && repairErrors.length > 0
+      const hasSmallRepairDraft = !lastWasTruncated
+        && repairErrors.length > 0
+        && lastText.length > 0
+        && lastText.length <= REPAIR_DRAFT_MAX_CHARS
       const useRepairDraft = !forceSingleTurnRepair && hasSmallRepairDraft
       const useSingleTurnRepairDraft = forceSingleTurnRepair && hasSmallRepairDraft
       usedMultiTurnRepairDraft = useRepairDraft
-      const repairTooLarge = repairErrors.length > 0 && lastText.length > REPAIR_DRAFT_MAX_CHARS
+      const repairTooLarge = !lastWasTruncated && repairErrors.length > 0 && lastText.length > REPAIR_DRAFT_MAX_CHARS
       const repairErrorLines = repairErrors.slice(0, 12).map((error: any) => `- ${error}`)
-      const baseUserPrompt = buildPlannerUserPrompt(taskText, cwd, conversationContext)
-      let prompt = useRepairDraft
+      const baseUserPrompt = buildPlannerUserPrompt(
+        taskText,
+        cwd,
+        conversationContext,
+        openRouterProfile.active ? openRouterProfile.recommendedContextChars : undefined,
+      )
+      const topLevelPatchInstruction = useTopLevelPatch
+        ? buildTopLevelPatchPrompt(pendingPatchKeys, repairErrors)
+        : ''
+      let prompt = lastWasTruncated
         ? [
-            '上一轮输出的计划 JSON 未通过校验。请只修正下面列出的「待修问题」，输出修正后的完整 JSON 对象，不要输出解释或代码围栏，也不要改动未点名字段的值：',
+            baseUserPrompt,
+            '',
+            `上一轮输出的计划 JSON（约 ${lastTruncatedChars || lastText.length} 字符）在末尾被截断，导致尾部字段丢失。` +
+              (planningComplexity === 'heavy'
+                ? '请紧凑化表达（2-3 个阶段、2-4 个子任务，每条字符串 <=60 字），'
+                : '请大幅精简阶段与子任务描述（1-2 个阶段、1-3 个子任务，每条字符串 <=60 字），') +
+              '并严格先输出简短顶层字段（version、title、taskUnderstanding、contradictions、risks、verification、practiceLoop），' +
+              '最后再输出 stages，确保输出完整闭合的 JSON 对象：',
             ...repairErrorLines,
           ].join('\n')
-        : useSingleTurnRepairDraft
-          ? [
-              baseUserPrompt,
-              '',
-              '上一轮输出的计划 JSON 草稿：',
-              lastText,
-              '',
-              '上一轮输出的计划 JSON 未通过校验。请只修正下面列出的「待修问题」，输出修正后的完整 JSON 对象，不要输出解释或代码围栏，也不要改动未点名字段的值：',
-              ...repairErrorLines,
-            ].join('\n')
-          : repairTooLarge
+        : useTopLevelPatch
+          ? (useRepairDraft
+            ? topLevelPatchInstruction
+            : useSingleTurnRepairDraft
+              ? [
+                  baseUserPrompt,
+                  '',
+                  '上一轮输出的计划 JSON 草稿：',
+                  lastText,
+                  '',
+                  topLevelPatchInstruction,
+                ].join('\n')
+              : [
+                  baseUserPrompt,
+                  '',
+                  topLevelPatchInstruction,
+                ].join('\n'))
+          : useRepairDraft
             ? [
-                baseUserPrompt,
-                '',
-                `待修问题（上一轮输出 ${lastText.length} 字超过 ${REPAIR_DRAFT_MAX_CHARS} 字底稿上限，` +
-                  '本轮不附原文；请按上面的完整规则重新生成计划，并逐条修正下列错误）：',
+                '上一轮输出的计划 JSON 未通过校验。请只修正下面列出的「待修问题」，输出修正后的完整 JSON 对象，不要输出解释或代码围栏，也不要改动未点名字段的值：',
                 ...repairErrorLines,
               ].join('\n')
-            : baseUserPrompt
+            : useSingleTurnRepairDraft
+              ? [
+                  baseUserPrompt,
+                  '',
+                  '上一轮输出的计划 JSON 草稿：',
+                  lastText,
+                  '',
+                  '上一轮输出的计划 JSON 未通过校验。请只修正下面列出的「待修问题」，输出修正后的完整 JSON 对象，不要输出解释或代码围栏，也不要改动未点名字段的值：',
+                  ...repairErrorLines,
+                ].join('\n')
+              : repairTooLarge
+                ? [
+                    baseUserPrompt,
+                    '',
+                    `待修问题（上一轮输出 ${lastText.length} 字超过 ${REPAIR_DRAFT_MAX_CHARS} 字底稿上限，` +
+                      '本轮不附原文；请按上面的完整规则重新生成计划，并逐条修正下列错误）：',
+                    ...repairErrorLines,
+                  ].join('\n')
+                : baseUserPrompt
       promptChars = prompt.length
       /*
        * [3.2.4→3.4.0→3.4.2][省钱 B1 + KV Prefix Cache 100% 续命 + DSH 0.2.3 兼容]
-       * 无论首次规划还是定向修复重试，均保持 `system = buildPlannerSystemPrompt(budget)` +
-       * `user = baseUserPrompt` 前缀逐字节一致；useRepairDraft 以多轮接续（assistant=lastText +
-       * user=精简错误清单）提交，并按 DSH 0.2.3-alpha.2 `LlmRuntime.forAdapter` 契约补齐
-       * `source: { kind: 'model', provider, model }`（不伪造 replayState），既不触发
-       * `reading 'replayState'` 崩溃，又 100% 命中 Attempt 1 的 KV 前缀缓存。
+       * 无论首次规划还是定向修复重试，均保持 `system = buildPlannerSystemPrompt(effectiveBudget)` +
+       * `user = baseUserPrompt` 前缀逐字节一致；OpenRouter 免费模型启用复杂度 × 输出窗自适应提示词。
        */
-      const plannerSystemText = buildPlannerSystemPrompt(budget)
+      const effectiveBudget = openRouterProfile.active
+        ? {
+            ...(budget ?? {}),
+            compactFreePrompt: budget?.compactFreePrompt !== false,
+            planningComplexity,
+            maxOutputTokens: plannerMaxOutputTokens,
+            isFlagshipFree: isFlagshipFreeModel(modelSelection?.model),
+            isFreeRouter: openRouterProfile.isFreeRouter,
+          }
+        : budget
+      const plannerSystemText = buildPlannerSystemPrompt(effectiveBudget)
       const assistantSource = {
         kind: 'model' as const,
         provider: String(modelSelection?.provider ?? 'unknown'),
         model: String(modelSelection?.model ?? 'unknown'),
       }
-      const plannerMessages: any[] = useRepairDraft
+      const rawPlannerMessages: any[] = useRepairDraft
         ? [
             { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
             { role: 'user', content: [{ type: 'text', text: baseUserPrompt }] },
@@ -1704,15 +1805,13 @@ export async function runPlanner(ctx: any, options: any) {
             { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
             { role: 'user', content: [{ type: 'text', text: prompt }] },
           ]
-      /*
-       * [2.2.0][T13b/推理等级] 规划器停止继承主 Agent 的档位（用户 2026-11-08
-       * 决策 5，选项 A）：显式传 effectivePlannerEffort（旋钮合法值，否则 max）。
-       *
-       * 旧代码 `plannerEffort || modelSelection.reasoningEffort` 的第二个操作数是
-       * 主 Agent 的档位，等于让主 Agent 决定规划器：主 Agent 用 low 省成本时，
-       * 拆解也降档，复杂任务被拆得更浅，后续部门再努力也补不回来。现在没有任何
-       * 路径读 modelSelection.reasoningEffort 作为规划档位。
-       */
+      const plannerMessages = mergeSystemIntoUser
+        ? mergeSystemIntoUserMessages(rawPlannerMessages)
+        : rawPlannerMessages
+      if (openRouterProfile.active) {
+        await paceOpenRouterFreeRequest(openRouterProfile, controller.signal, { skipIfStreamObserverActive: true })
+        if (signal.aborted) throw abortError()
+      }
       const stream = ctx.llm.stream({
         provider: modelSelection.provider,
         model: modelSelection.model,
@@ -1725,7 +1824,21 @@ export async function runPlanner(ctx: any, options: any) {
       })
       const text = await collectStream(stream, onChunk, sink)
       lastText = text
-      const raw = extractJson(text)
+      const extracted = extractJsonWithMeta(text)
+      let candidateRaw: any = extracted.value
+      const patchNotes: string[] = []
+      if (useTopLevelPatch && pendingPatchBaseRaw && pendingPatchKeys.length > 0 && isRecord(candidateRaw)) {
+        const patched = mergeTopLevelPlanPatch(pendingPatchBaseRaw, candidateRaw, pendingPatchKeys)
+        candidateRaw = patched.merged
+        if (patched.appliedKeys.length > 0) {
+          patchNotes.push(`planner-patch:merged(${patched.appliedKeys.join(',')})`)
+          lastText = JSON.stringify(candidateRaw)
+        }
+      }
+      const wireCoerced = openRouterProfile.active
+        ? coerceOpenRouterFreeWireTypes(candidateRaw, { departmentIds: DEPARTMENT_IDS })
+        : { raw: candidateRaw, notes: [] as string[] }
+      const raw = wireCoerced.raw
       const canonical = causalMacotEnabled(costProfile)
         ? canonicalizePlanCausalOrder(raw)
         : { raw, reordered: false, prunedShortcuts: 0, notes: [] as string[] }
@@ -1756,16 +1869,23 @@ export async function runPlanner(ctx: any, options: any) {
           finalPlan.taskAnchor = guard.audit.anchor
           finalPlan.understandingAudit = compactUnderstandingAudit(guard.audit)
           const allNotes: string[] = [
+            ...patchNotes,
+            ...wireCoerced.notes,
             ...canonical.notes,
             ...(Array.isArray((validated as any).notes) ? (validated as any).notes : []),
           ]
           // [3.5.4] 程序化计划可验证性打分 + 有界 KV 缓存 Best-of-2 单调择优
           const preAnalysis = causalMacotEnabled(costProfile) ? analyzeCausalOrderTriplets(finalPlan) : null
+          const tripletGateOpen = openRouterProfile.active
+            ? (options.tripletPrompting === true
+              || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1'
+              || (planningComplexity === 'heavy' && Number(preAnalysis?.tripletEntropyScore ?? 0) >= 55))
+            : (options.tripletPrompting === true || options.costProfile === 'balanced' || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1')
           const willRunTripletPatch = Boolean(
             preAnalysis
             && tripletPromptingEnabled(costProfile)
             && options.tripletPrompting !== false
-            && (options.tripletPrompting === true || options.costProfile === 'balanced' || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1')
+            && tripletGateOpen
             && !tripletPrompted
             && preAnalysis.needsTripletPrompt,
           )
@@ -1778,6 +1898,7 @@ export async function runPlanner(ctx: any, options: any) {
             testTimeBoostEnabled(costProfile)
             && !usedMultiTurnRepairDraft
             && !useSingleTurnRepairDraft
+            && !useTopLevelPatch
             && shouldTriggerBestOfNPlanning({
               score: planQuality,
               capacityTier: plannerCapacityTier,
@@ -1785,27 +1906,40 @@ export async function runPlanner(ctx: any, options: any) {
               explicitOption: options.bestOfN,
               tripletPromptingOption: options.tripletPrompting,
               willRunTripletPatch,
+              openRouterFree: openRouterProfile.active,
+              planningComplexity,
             })
             && !signal.aborted
           ) {
             bestOfNUsed = true
             try {
+              const rawCand2Messages: any[] = [
+                { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
+                { role: 'user', content: [{ type: 'text', text: baseUserPrompt }] },
+                { role: 'assistant', content: [{ type: 'text', text: lastText }], source: assistantSource },
+                { role: 'user', content: [{ type: 'text', text: buildBestOfNRefinementPrompt(planQuality, plannerCapacityTier) }] },
+              ]
+              const cand2Messages = mergeSystemIntoUser
+                ? mergeSystemIntoUserMessages(rawCand2Messages)
+                : rawCand2Messages
+              if (openRouterProfile.active) {
+                await paceOpenRouterFreeRequest(openRouterProfile, controller.signal, { skipIfStreamObserverActive: true })
+                if (signal.aborted) throw abortError()
+              }
               const cand2Stream = ctx.llm.stream({
                 provider: modelSelection.provider,
                 model: modelSelection.model,
                 ...(attemptPlannerEffort ? { reasoningEffort: attemptPlannerEffort } : {}),
                 ...(plannerMaxTokens > 0 ? { maxTokens: plannerMaxTokens } : {}),
-                messages: [
-                  { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
-                  { role: 'user', content: [{ type: 'text', text: baseUserPrompt }] },
-                  { role: 'assistant', content: [{ type: 'text', text: lastText }], source: assistantSource },
-                  { role: 'user', content: [{ type: 'text', text: buildBestOfNRefinementPrompt(planQuality, plannerCapacityTier) }] },
-                ],
+                messages: cand2Messages,
                 signal: controller.signal,
                 sessionId,
               })
               const cand2Text = await collectStream(cand2Stream, onChunk)
-              const cand2Raw = extractJson(cand2Text)
+              const cand2Extracted = extractJson(cand2Text)
+              const cand2Raw = openRouterProfile.active
+                ? coerceOpenRouterFreeWireTypes(cand2Extracted, { departmentIds: DEPARTMENT_IDS }).raw
+                : cand2Extracted
               const cand2Canonical = causalMacotEnabled(costProfile)
                 ? canonicalizePlanCausalOrder(cand2Raw)
                 : { raw: cand2Raw, reordered: false, prunedShortcuts: 0, notes: [] as string[] }
@@ -1853,7 +1987,11 @@ export async function runPlanner(ctx: any, options: any) {
             let analysis = analyzeCausalOrderTriplets(finalPlan)
             const shouldTripletPrompt = tripletPromptingEnabled(costProfile)
               && options.tripletPrompting !== false
-              && (options.tripletPrompting === true || options.costProfile === 'balanced' || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1')
+              && (openRouterProfile.active
+                ? (options.tripletPrompting === true
+                  || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1'
+                  || (planningComplexity === 'heavy' && Number(analysis?.tripletEntropyScore ?? 0) >= 55))
+                : (options.tripletPrompting === true || options.costProfile === 'balanced' || process.env.DSH_WORKPLAN_TRIPLET_PROMPTING === '1'))
               && !tripletPrompted
               && analysis.needsTripletPrompt
               && !signal.aborted
@@ -1863,22 +2001,30 @@ export async function runPlanner(ctx: any, options: any) {
                 // [3.5.3][省钱] Triplet 微补丁只吐 {"ok":true} 或迷你边补丁，绝不跑 max/high 思考链：
                 // 在 balanced 模式下强制压到 low（并过模型支持清单钳制），省掉整整一次高价推理开销。
                 const rawTripletEffort = costProfile === 'full' ? attemptPlannerEffort : 'low'
-                const tripletEffort = rawTripletEffort === ''
+                const tripletEffort = rawTripletEffort === '' || learnedPlannerQuirks?.noReasoningEffort
                   ? ''
                   : (plannerEffortSupport === null
-                    ? rawTripletEffort
+                    ? (openRouterProfile.active && !plannerEffort ? '' : rawTripletEffort)
                     : (clampEffortToSupported(rawTripletEffort, plannerEffortSupport) ?? ''))
+                const rawTripletMessages: any[] = [
+                  { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
+                  { role: 'user', content: [{ type: 'text', text: baseUserPrompt }] },
+                  { role: 'assistant', content: [{ type: 'text', text: lastText }], source: assistantSource },
+                  { role: 'user', content: [{ type: 'text', text: buildTripletDisambiguationPrompt(analysis) }] },
+                ]
+                const tripletMessages = mergeSystemIntoUser
+                  ? mergeSystemIntoUserMessages(rawTripletMessages)
+                  : rawTripletMessages
+                if (openRouterProfile.active) {
+                  await paceOpenRouterFreeRequest(openRouterProfile, controller.signal, { skipIfStreamObserverActive: true })
+                  if (signal.aborted) throw abortError()
+                }
                 const tripletStream = ctx.llm.stream({
                   provider: modelSelection.provider,
                   model: modelSelection.model,
                   ...(tripletEffort ? { reasoningEffort: tripletEffort } : {}),
                   ...(plannerMaxTokens > 0 ? { maxTokens: plannerMaxTokens } : {}),
-                  messages: [
-                    { role: 'system', content: [{ type: 'text', text: plannerSystemText }] },
-                    { role: 'user', content: [{ type: 'text', text: baseUserPrompt }] },
-                    { role: 'assistant', content: [{ type: 'text', text: lastText }], source: assistantSource },
-                    { role: 'user', content: [{ type: 'text', text: buildTripletDisambiguationPrompt(analysis) }] },
-                  ],
+                  messages: tripletMessages,
                   signal: controller.signal,
                   sessionId,
                 })
@@ -1988,7 +2134,14 @@ export async function runPlanner(ctx: any, options: any) {
           ].filter(Boolean).join('；')
           throw new PlanError(reason, 'CLARIFY_NEEDED', question)
         }
-        if (attempt < PLANNER_MAX_ATTEMPTS && verifierEffortEscalationEnabled(costProfile)) {
+        lastWasTruncated = false
+        pendingPatchBaseRaw = null
+        pendingPatchKeys = []
+        validationFailures += 1
+        if (validationFailures >= PLANNER_MAX_ATTEMPTS) {
+          terminalFailure = true
+        }
+        if (!terminalFailure && attempt < maxPlannerAttempts && verifierEffortEscalationEnabled(costProfile)) {
           const esc = escalateEffortOnVerifierFailure({
             scope: 'planner',
             currentEffort: attemptPlannerEffort,
@@ -2003,12 +2156,39 @@ export async function runPlanner(ctx: any, options: any) {
             attemptPlannerEffort = esc.to
           }
         }
+        if (terminalFailure) break
         continue
       }
-      outcome = 'INVALID_PLAN'
-      lastErrors = validated.errors ?? []
-      repairErrors = [...lastErrors] // [3.2.3 W1] 结构校验失败走短修复
-      if (attempt < PLANNER_MAX_ATTEMPTS && verifierEffortEscalationEnabled(costProfile)) {
+      if (extracted.truncated) {
+        outcome = 'TRUNCATED_PLAN'
+        lastWasTruncated = true
+        lastTruncatedChars = text.length
+        pendingPatchBaseRaw = null
+        pendingPatchKeys = []
+        lastErrors = [
+          ...(validated.errors ?? []),
+          `输出共 ${text.length} 字符，在末尾被截断导致尾部字段丢失`,
+        ]
+        repairErrors = [...lastErrors]
+      } else {
+        outcome = 'INVALID_PLAN'
+        lastWasTruncated = false
+        lastErrors = validated.errors ?? []
+        repairErrors = [...lastErrors] // [3.2.3 W1] 结构校验失败走短修复
+        const patchKeys = isRecord(canonical.raw) ? extractTopLevelPatchKeys(lastErrors) : []
+        if (patchKeys.length > 0 && Array.isArray(canonical.raw.stages) && canonical.raw.stages.length > 0) {
+          pendingPatchBaseRaw = canonical.raw
+          pendingPatchKeys = patchKeys
+        } else {
+          pendingPatchBaseRaw = null
+          pendingPatchKeys = []
+        }
+      }
+      validationFailures += 1
+      if (validationFailures >= PLANNER_MAX_ATTEMPTS) {
+        terminalFailure = true
+      }
+      if (!terminalFailure && !extracted.truncated && attempt < maxPlannerAttempts && verifierEffortEscalationEnabled(costProfile)) {
         const esc = escalateEffortOnVerifierFailure({
           scope: 'planner',
           currentEffort: attemptPlannerEffort,
@@ -2023,6 +2203,7 @@ export async function runPlanner(ctx: any, options: any) {
           attemptPlannerEffort = esc.to
         }
       }
+      if (terminalFailure) break
     } catch (error) {
       /*
        * LLM 层会把 abort 掩码成泛化的 "DeepSeek Messages request aborted"，丢失
@@ -2050,6 +2231,7 @@ export async function runPlanner(ctx: any, options: any) {
           conversationContext,
           sourceMessageIds,
           strict: contextGuardStrict(),
+          openRouterFree: openRouterProfile.active,
         })
         if (salvaged && !signal.aborted) {
           outcome = 'SALVAGED'
@@ -2069,6 +2251,7 @@ export async function runPlanner(ctx: any, options: any) {
           conversationContext,
           sourceMessageIds,
           strict: contextGuardStrict(),
+          openRouterFree: openRouterProfile.active,
         })
         if (salvaged) {
           outcome = 'SALVAGED'
@@ -2094,6 +2277,18 @@ export async function runPlanner(ctx: any, options: any) {
       const message = error instanceof Error ? errorCauseChain(error) : String(error)
       lastErrors = [message]
       repairErrors = [] // [3.2.3 W1] 传输/超时/中止类失败回退完整提示词，不用上一轮残缺底稿
+      lastWasTruncated = false
+      pendingPatchBaseRaw = null
+      pendingPatchKeys = []
+      if (
+        error instanceof PlanError
+        && error.code === 'PLANNER_INCOMPLETE'
+        && /(?:length|max_tokens)/i.test(error.message)
+      ) {
+        lastWasTruncated = true
+        lastTruncatedChars = sink.text.length
+        repairErrors = [message]
+      }
       /*
        * [2.1.6.1] 只回一句「位置 6041」给模型毫无用处：它看不到自己断在哪。
        * 把断点附近的原文与「截断 / 写错」的判据一并回喂，第二次尝试才有靶子；
@@ -2103,6 +2298,10 @@ export async function runPlanner(ctx: any, options: any) {
         const trimmed = lastText.trimEnd()
         const tail = trimmed.slice(-120)
         const closed = trimmed.endsWith('}')
+        if (!closed) {
+          lastWasTruncated = true
+          lastTruncatedChars = lastText.length
+        }
         lastErrors = [
           message,
           `输出共 ${lastText.length} 字符，末尾原文：${JSON.stringify(tail)}`,
@@ -2113,7 +2312,11 @@ export async function runPlanner(ctx: any, options: any) {
             : '末尾未闭合（没有结尾 }）→ 疑似输出被截断，请给出更紧凑的完整 JSON',
         ]
         repairErrors = [...lastErrors] // [3.2.3 W1] INVALID_JSON 的定向语法修复同样走短提示词
-        if (attempt < PLANNER_MAX_ATTEMPTS && verifierEffortEscalationEnabled(costProfile)) {
+        validationFailures += 1
+        if (validationFailures >= PLANNER_MAX_ATTEMPTS) {
+          terminalFailure = true
+        }
+        if (!terminalFailure && closed && attempt < maxPlannerAttempts && verifierEffortEscalationEnabled(costProfile)) {
           const esc = escalateEffortOnVerifierFailure({
             scope: 'planner',
             currentEffort: attemptPlannerEffort,
@@ -2130,19 +2333,32 @@ export async function runPlanner(ctx: any, options: any) {
         }
       }
       /*
-       * [2.2.5][T4] 重试分级 + 退避（T3 根因 P1）：旧实现 catch 后零退避立即
-       * 重试——一次 ~1s 网络连接尖峰 × 0ms 间隔 = 1.2 秒内两连败直接降级。
-       * 现在：可重试类（TRANSPORT/TIMEOUT/SERVER/RATE_LIMIT）按 500ms→1s
-       * 指数退避（±20% 抖动，可被 signal 打断）给抖动尾巴留出恢复窗口；
-       * 其余 LLM 失败类（AUTH/INVALID_REQUEST/配额/上下文溢出等）重试不会
-       * 自愈，置 terminal 标志本轮结束后立即跳出，不烧下一次调用。
+       * [2.2.5][T4] 重试分级 + 退避（T3 根因 P1） + OpenRouter 免费模型故障自学习与冷却
        */
       const llmCode = error instanceof PlanError && error.code === 'PLANNER_LLM_ERROR'
         && typeof error.details === 'string'
         ? error.details
         : ''
+      if (isToolCallingUnsupportedError(error)) {
+        recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, { noToolCalling: true })
+      }
+      if (isReasoningEffortUnsupportedError(error)) {
+        recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, { noReasoningEffort: true })
+      }
+      const systemRoleRejected = !mergeSystemIntoUser
+        && attempt < maxPlannerAttempts
+        && !signal.aborted
+        && isSystemRoleUnsupportedError(error)
+      const reasoningEffortRejected = attemptPlannerEffort !== ''
+        && attempt < maxPlannerAttempts
+        && !signal.aborted
+        && isReasoningEffortUnsupportedError(error)
+      const openRouterTransient = openRouterProfile.active
+        && attempt < maxPlannerAttempts
+        && !signal.aborted
+        && (llmCode === 'RATE_LIMIT' || PLANNER_RETRYABLE_LLM_CODES.includes(llmCode) || isRateLimitOrUpstreamTransientError(error))
       const syntheticAssistantRejected = usedMultiTurnRepairDraft
-        && attempt < PLANNER_MAX_ATTEMPTS
+        && attempt < maxPlannerAttempts
         && !signal.aborted
         && prevRepairErrors.length > 0
         && lastText.length > 0
@@ -2151,12 +2367,34 @@ export async function runPlanner(ctx: any, options: any) {
           || (error instanceof PlanError && error.code === 'PLANNER_LLM_ERROR'
             && (llmCode === '' || ['UNKNOWN', 'INVALID_REQUEST', 'UNSUPPORTED_CONTENT'].includes(llmCode)))
         )
-      if (syntheticAssistantRejected) {
+      if (systemRoleRejected) {
+        recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, {
+          noSystemRole: true,
+          noMultiTurnSyntheticAssistant: true,
+        })
+        mergeSystemIntoUser = true
+        forceSingleTurnRepair = true
+        retryBackoffMs = 100
+      } else if (reasoningEffortRejected) {
+        recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, { noReasoningEffort: true })
+        attemptPlannerEffort = ''
+        retryBackoffMs = 100
+      } else if (syntheticAssistantRejected) {
+        recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, { noMultiTurnSyntheticAssistant: true })
         forceSingleTurnRepair = true
         repairErrors = [...prevRepairErrors]
+        pendingPatchBaseRaw = prevPendingPatchBaseRaw
+        pendingPatchKeys = [...prevPendingPatchKeys]
+      } else if (openRouterTransient) {
+        retryBackoffMs = computeOpenRouterRetryDelayMs({
+          attempt,
+          error,
+          baseMs: openRouterProfile.rateLimitBackoffBaseMs,
+        })
+        recordOpenRouterCooldown(retryBackoffMs)
       } else if (llmCode !== '' && !PLANNER_RETRYABLE_LLM_CODES.includes(llmCode)) {
         terminalFailure = true
-      } else if (attempt < PLANNER_MAX_ATTEMPTS && !signal.aborted) {
+      } else if (!terminalFailure && attempt < maxPlannerAttempts && !signal.aborted) {
         retryBackoffMs = Math.round(
           PLANNER_RETRY_BACKOFF_BASE_MS * 2 ** (attempt - 1) * (0.8 + Math.random() * 0.4),
         )
@@ -3943,6 +4181,9 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
   let phaseZeroOutput = ''
   let interruptedFlag = false
   let interruptedEvidence: { artifacts: any[]; missingArtifacts: string[] } | null = null
+  // [3.5.4+openrouter-free] OpenRouter 免费模型适配档案与限流独立重试计数（不消耗质量重试配额）。
+  const openRouterProfile = resolveOpenRouterFreeProfile(modelSelection?.provider, modelSelection?.model)
+  let rateLimitRetries = 0
   // 仅用于真实错误后的重试策略与日志，不参与 watchdog 或执行截止。
   const idleTimeoutMs = normaliseIdleTimeout(options.idleTimeoutMs)
   try {
@@ -3959,6 +4200,7 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
       interruptedEvidence = null
       if (parentSignal.aborted) throw abortError()
       let activation: any = null
+      let lastDispatchedChildEffort = ''
       // Declared outside the try so the per-attempt finally can always cancel
       // the receipt timers, even when activation itself failed.
       let clearAckTimers: () => void = () => {}
@@ -4053,9 +4295,14 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
         const childEffortSupport = effortQueryable
           ? await resolveSupportedEfforts(ctx.llm, modelSelection.provider, modelSelection.model, parentSignal)
           : null
-        const childEffort = childEffortSupport === null
-          ? staticRuleChildEffort
-          : (clampEffortToSupported(staticRuleChildEffort, childEffortSupport) ?? '')
+        const learnedChildQuirks = getLearnedModelQuirks(modelSelection?.provider, modelSelection?.model)
+        const omitUnknownChildEffort = childEffortSupport === null
+          && (openRouterProfile.active || Boolean(learnedChildQuirks?.noReasoningEffort))
+        const childEffort = omitUnknownChildEffort
+          ? ''
+          : (childEffortSupport === null
+            ? staticRuleChildEffort
+            : (clampEffortToSupported(staticRuleChildEffort, childEffortSupport) ?? ''))
         const explicitNoticeEnv = process.env.DSH_WORKPLAN_SKIP_TIME_NOTICE !== undefined
           || process.env.DSH_WORKPLAN_COST_PROFILE !== undefined
           || process.env.DSH_WORKPLAN_LEAN_MODE !== undefined
@@ -4063,7 +4310,7 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
           ?? (explicitNoticeEnv ? resolveCostProfile() : 'full')
         const childCapacityTier = classifyModelCapacityTier(modelSelection?.model)
         let effectiveChildEffort = childEffort
-        if (!phaseZeroActivation && attempt >= 2 && lastFailure?.code && verifierEffortEscalationEnabled(effectiveBoostProfile)) {
+        if (!phaseZeroActivation && attempt >= 2 && lastFailure?.code && verifierEffortEscalationEnabled(effectiveBoostProfile) && childEffort !== '') {
           const childEsc = escalateEffortOnVerifierFailure({
             scope: 'subtask',
             currentEffort: childEffort,
@@ -4145,6 +4392,9 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
             : '【开工登记证据已在规划阶段由平台预登记（收尾可省略 phases.planning / phases.preparation，平台自动并入）】')
           : ''
         const isDirectSubtask = Boolean(effortRow?.directMode)
+        const useCompactDirectChildPrompt = Boolean(
+          isDirectSubtask && (openRouterProfile.active || compactDirectChildPromptEnabled(effectiveBoostProfile)),
+        )
         const childPhaseLabel = phaseZeroActivation
           ? 'leader-phase-0'
           : (isDirectSubtask ? 'leader-direct' : 'leader-phase-1')
@@ -4152,6 +4402,10 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
         const parentAnchorKey = String(liveAgent?.session?.id ?? options.session?.id ?? record?.plan?.sessionId ?? '').trim()
         if (sharedPlanAnchor && parentAnchorKey) {
           options.childPhaseHooks?.registerPlanAnchor?.(parentAnchorKey, sharedPlanAnchor)
+        }
+        lastDispatchedChildEffort = effectiveChildEffort
+        if (openRouterProfile.active) {
+          await paceOpenRouterFreeRequest(openRouterProfile, parentSignal, { skipIfStreamObserverActive: true })
         }
         try {
           activation = await startActivationQueued(
@@ -4244,17 +4498,20 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
                   : preRegisteredContinuation,
                 skipTimeNotice: skipChildNotice,
                 directMode: isDirectSubtask,
+                compactDirectPrompt: useCompactDirectChildPrompt,
                 testTimeBoostTail,
-                llmRulesBrief: buildLlmRulesBrief({
-                  model: modelSelection?.model ?? null,
-                  effort: effectiveChildEffort || staticRuleChildEffort || null,
-                  requested: childStaticCorrection ? requestedChildEffort : null,
-                  correctionReason: childStaticCorrection?.reason ?? null,
-                  tier: 'department',
-                  taskEffort: effectiveChildEffort || null,
-                  // [3.2.4][省钱 R6] phase-1 接续或预登记直入时简报不再重述开工流程。
-                  phase1: phaseZeroCompleted || Boolean(preRegisteredStartPhases),
-                }),
+                llmRulesBrief: useCompactDirectChildPrompt
+                  ? ''
+                  : buildLlmRulesBrief({
+                      model: modelSelection?.model ?? null,
+                      effort: effectiveChildEffort || staticRuleChildEffort || null,
+                      requested: childStaticCorrection ? requestedChildEffort : null,
+                      correctionReason: childStaticCorrection?.reason ?? null,
+                      tier: 'department',
+                      taskEffort: effectiveChildEffort || null,
+                      // [3.2.4][省钱 R6] phase-1 接续或预登记直入时简报不再重述开工流程。
+                      phase1: phaseZeroCompleted || Boolean(preRegisteredStartPhases),
+                    }),
               }),
             }],
             parent: liveAgent,
@@ -4763,6 +5020,50 @@ async function executeSubtask(ctx: any, record: any, stage: any, subtask: any, o
         lastError = error
         const isAbort = parentSignal.aborted || child.controller.signal.aborted
         const remaining = Number.POSITIVE_INFINITY
+        if (!isAbort) {
+          if (isToolCallingUnsupportedError(error)) {
+            recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, { noToolCalling: true })
+          }
+          if (isSystemRoleUnsupportedError(error)) {
+            recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, { noSystemRole: true })
+          }
+          if (isReasoningEffortUnsupportedError(error)) {
+            recordLearnedModelQuirk(modelSelection?.provider, modelSelection?.model, { noReasoningEffort: true })
+            if (openRouterProfile.active && lastDispatchedChildEffort !== '' && rateLimitRetries < 2) {
+              rateLimitRetries += 1
+              record.errors = [
+                ...(record.errors ?? []),
+                `${subtask.id}: 模型拒绝 reasoningEffort 参数，已自动移除该字段并重试`,
+              ].slice(-20)
+              announceSubtaskInterrupt(record, interruptSession(), subtask.id,
+                `子任务 ${subtask.id}（${subtask.title}）第 ${attempt} 次执行被打断（${truncate(describeError(error), 140)}）；处理：插件已记住该模型不支持 reasoningEffort 参数，自动去掉该字段后自动重试。`)
+              attempt -= 1
+              continue
+            }
+          }
+          if (openRouterProfile.active
+            && isRateLimitOrUpstreamTransientError(error)
+            && rateLimitRetries < openRouterProfile.subtaskMaxRateLimitRetries) {
+            rateLimitRetries += 1
+            const backoffMs = computeOpenRouterRetryDelayMs({
+              attempt: rateLimitRetries,
+              error,
+              baseMs: openRouterProfile.rateLimitBackoffBaseMs,
+            })
+            recordOpenRouterCooldown(backoffMs)
+            const backoffSec = Math.max(1, Math.round(backoffMs / 1000))
+            record.errors = [
+              ...(record.errors ?? []),
+              `${subtask.id}: OpenRouter 免费模型遇到限流/上游瞬时拥堵，已退避 ${backoffSec}s 自动重试（第 ${rateLimitRetries}/${openRouterProfile.subtaskMaxRateLimitRetries} 次）`,
+            ].slice(-20)
+            announceSubtaskInterrupt(record, interruptSession(), subtask.id,
+              `子任务 ${subtask.id}（${subtask.title}）遇到 OpenRouter 免费模型限流/上游拥堵（${truncate(describeError(error), 140)}）；处理：插件已进入冷却 ${backoffSec} 秒并自动重试（第 ${rateLimitRetries}/${openRouterProfile.subtaskMaxRateLimitRetries} 次，不消耗质量重试配额）。`)
+            await sleepAbortable(parentSignal, backoffMs)
+            if (parentSignal.aborted) break
+            attempt -= 1
+            continue
+          }
+        }
         if (!isAbort && testTimeBoostEnabled(record?.plan?.costProfile)) {
           record.sessionAdaptation ??= createSessionAdaptationState()
           recordSessionVerifierSignal(record.sessionAdaptation, {
@@ -6026,7 +6327,12 @@ export async function dispatchPlan(ctx: any, record: any, options: any) {
       if (causalMacotEnabled(record?.plan?.costProfile) && runnable.length > 1) {
         runnable = orderReadySubtasksByCausalOrder(record.plan, runnable)
       }
-      await runWithConcurrency(runnable, MAX_CONCURRENT, async (item: any) => {
+      const effectiveConcurrency = resolveEffectiveSubtaskConcurrency(
+        modelSelection?.provider,
+        modelSelection?.model,
+        MAX_CONCURRENT,
+      )
+      await runWithConcurrency(runnable, effectiveConcurrency, async (item: any) => {
         // readySubtasks() returns subtask objects (they carry `id`, not
         // `subtaskId`); using the status key here silently skipped every task
         // and spun the dispatcher until DISPATCH_LOOP marked all blocked.
@@ -16334,10 +16640,11 @@ function applyBalancedDirectPreRegistration(input: {
   costProfile: CostProfile
   workingCwd: string | undefined
   modelName: string | undefined
+  openRouterFree?: boolean
   at: number
   onlySubtaskIds?: Set<string>
 }) {
-  const { fullPlan, statuses, costProfile, workingCwd, modelName, at, onlySubtaskIds } = input
+  const { fullPlan, statuses, costProfile, workingCwd, modelName, openRouterFree, at, onlySubtaskIds } = input
   if (!Array.isArray(statuses) || statuses.length === 0) return statuses
   const subtaskList = flattenSubtasks(fullPlan)
   const subtaskById = new Map<string, any>()
@@ -16368,7 +16675,7 @@ function applyBalancedDirectPreRegistration(input: {
       taskEffort: resolvedEffort,
       singleStagePlan: Array.isArray(fullPlan?.stages) && fullPlan.stages.length === 1,
     })
-    const directMode = resolvedEffort === 'low' || costProfile === 'ultra-lean' || strategy.lane !== 'split'
+    const directMode = Boolean(openRouterFree) || resolvedEffort === 'low' || costProfile === 'ultra-lean' || strategy.lane !== 'split'
     return {
       ...row,
       effortOverride: resolvedEffort,
@@ -16832,6 +17139,30 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
     return enterDecision(downstream, [message])
   }
 
+  const openRouterProfile = resolveOpenRouterFreeProfile(modelSelection.provider, modelSelection.model)
+  let preCheckModelInfo: any = undefined
+  if (openRouterProfile.active && ctx.llm && typeof ctx.llm.resolveModelInfo === 'function') {
+    try {
+      preCheckModelInfo = await ctx.llm.resolveModelInfo(modelSelection.provider, modelSelection.model)
+    } catch {
+      preCheckModelInfo = undefined
+    }
+  }
+  const noToolsDirect = shouldUseNoToolsDirectMode({
+    provider: modelSelection.provider,
+    model: modelSelection.model,
+    modelInfo: preCheckModelInfo,
+  })
+  if (noToolsDirect.enabled) {
+    return enterDecision(downstream, [makeUserMessage(
+      [
+        `【dsh-workplan·免工具直通模式】检测到当前模型（${modelSelection.provider}/${modelSelection.model}）不支持或已禁用工具调用（判定依据：${noToolsDirect.reason}）。`,
+        '为避免触发上游工具接口报错或强制调用工具死循环，本轮已自动跳过后台规划器与多代理派发。请直接基于当前上下文，完整、清晰、高质量地回答并完成用户任务，不要调用任何 dsh_workplan_* 工具。',
+      ].join('\n'),
+      { kind: 'workplan-no-tools-direct', form: 'notice', summary: '免工具模型直通根会话直接执行' },
+    )])
+  }
+
   let plan
   /*
    * [2.1.6] 规划器遥测的落点：成功写进记录、失败写进降级消息，让「为什么没
@@ -16940,12 +17271,15 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
   state.planningInFlight.set(session.id, planningEntry)
   const runPlanningInBackground = async (): Promise<void> => {
   let plannerAttempt = 1
+  const effectivePlannerMaxAttempts = openRouterProfile.active
+    ? openRouterProfile.plannerMaxRateLimitAttempts
+    : PLANNER_MAX_ATTEMPTS
   const onPlannerProgress = createPlannerProgressReporter({
     signal: planningSignal,
     record: planningRecord,
     setRecord: (record: any) => state.records.set(session.id, record),
     appendNotice: (text: string) => appendUserMessage(session, text, undefined, { deferUntilHead: true }),
-    maxAttempts: PLANNER_MAX_ATTEMPTS,
+    maxAttempts: effectivePlannerMaxAttempts,
   })
   /*
    * [2.5.2] 规划期间心跳（治本：用户 2026-11-11 报告本会话 turn 1 规划 12.5
@@ -16963,7 +17297,7 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
     intervalMs: planningHeartbeatIntervalMs(process.env.DSH_WORKPLAN_PLANNING_HEARTBEAT_MS ?? PLANNING_HEARTBEAT_MS),
     startedAt: planningStartedAt,
     getAttempt: () => plannerAttempt,
-    maxAttempts: PLANNER_MAX_ATTEMPTS,
+    maxAttempts: effectivePlannerMaxAttempts,
     silent: silentChatHeartbeatEnabled(planCostProfile) && !process.env.DSH_WORKPLAN_PLANNING_HEARTBEAT_MS,
   })
   planningHeartbeat.start()
@@ -16993,6 +17327,16 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
       plannerTelemetry.outcome = 'DETERMINISTIC'
       plannerTelemetry.promptChars = 0
     } else {
+      const explicitPlannerIdle = options?.limits?.plannerIdleTimeoutMs ?? options?.plannerIdleTimeoutMs
+      const configuredPlannerIdle = normalisePlannerWindow(explicitPlannerIdle, PLANNER_IDLE_TIMEOUT_MS)
+      const effectivePlannerIdleMs = openRouterProfile.active && !explicitPlannerIdle && !process.env.DSH_WORKPLAN_PLANNER_IDLE_TIMEOUT_MS
+        ? Math.max(configuredPlannerIdle, openRouterProfile.recommendedPlannerIdleTimeoutMs)
+        : configuredPlannerIdle
+      const plannerConcurrencyBudget = resolveEffectiveSubtaskConcurrency(
+        modelSelection.provider,
+        modelSelection.model,
+        envPositiveInt('DSH_WORKPLAN_PLANNER_CONCURRENCY', MAX_CONCURRENT),
+      )
       plan = await runPlanner(ctx, {
       taskText,
       cwd: session.header?.cwd ?? options.cwd,
@@ -17001,15 +17345,15 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
       signal: planningSignal,
       costProfile: planCostProfile,
       plannerTimeoutMs: normalisePlannerWindow(options?.limits?.plannerTimeoutMs ?? options?.plannerTimeoutMs, PLANNER_TIMEOUT_MS),
-      plannerIdleTimeoutMs: normalisePlannerWindow(options?.limits?.plannerIdleTimeoutMs ?? options?.plannerIdleTimeoutMs, PLANNER_IDLE_TIMEOUT_MS),
+      plannerIdleTimeoutMs: effectivePlannerIdleMs,
       telemetry: plannerTelemetry,
       // [2.2.5][T5] 分解期间进度事件（T1 P-6）：只追加观察回调，不改重试语义。
       onProgress: (report: any) => {
         // [2.5.2] 顺带记录当前尝试序号，供心跳文案显示「第 N/M 次尝试」。
         const failedAttempt = Number(report?.attempt) || 0
         if (failedAttempt > 0) {
-          const willRetry = Number(report?.retryBackoffMs) > 0 && failedAttempt < PLANNER_MAX_ATTEMPTS
-          plannerAttempt = Math.min(PLANNER_MAX_ATTEMPTS, willRetry ? failedAttempt + 1 : failedAttempt)
+          const willRetry = Number(report?.retryBackoffMs) > 0 && failedAttempt < effectivePlannerMaxAttempts
+          plannerAttempt = Math.min(effectivePlannerMaxAttempts, willRetry ? failedAttempt + 1 : failedAttempt)
         }
         onPlannerProgress(report)
       },
@@ -17019,10 +17363,8 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
       budget: {
         totalMinutes: 0,
         childMinutes: 0,
-        // [3.1.0] 规划器并发预算环境变量化：宿主不向插件暴露 maxActiveSubagents，
-        // 故以 DSH_WORKPLAN_PLANNER_CONCURRENCY 显式可配（默认不变 = MAX_CONCURRENT）。
-        // 调大宿主 subagent.maxActiveSubagents 后，同步调大此值让规划器按真实并行度排预算。
-        concurrency: envPositiveInt('DSH_WORKPLAN_PLANNER_CONCURRENCY', MAX_CONCURRENT),
+        concurrency: plannerConcurrencyBudget,
+        compactFreePrompt: openRouterProfile.active,
         maxResumes: Number(options?.limits?.maxResumes ?? MAX_PLAN_RESUMES),
       },
     })
@@ -17151,13 +17493,14 @@ async function maybePlan(ctx: any, state: any, payload: any, downstream: any, op
         },
       }
     }
-  } else if (skipLeaderPhaseZeroEnabled(planCostProfile)) {
+  } else if (skipLeaderPhaseZeroEnabled(planCostProfile) || openRouterProfile.active) {
     const preRegistered = applyBalancedDirectPreRegistration({
       fullPlan,
       statuses: initialStatuses,
       costProfile: planCostProfile,
       workingCwd,
       modelName: modelSelection?.model,
+      openRouterFree: openRouterProfile.active,
       at: createdAt,
     })
     initialStatuses.splice(0, initialStatuses.length, ...preRegistered)
