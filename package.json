@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "3.5.5",
-  "description": "Splits tasks for department AIs with strict checks, OpenRouter :free & weak-model boost, 3-tier planning, Causal/MACoT, 90%+ cache savings, and mobile/Mac UI.",
+  "version": "7.3.1",
+  "description": "Single-layer evidence-verified workplans with domain-aware quality gates, unified token/request budgets, clarify-first triggering, and adaptive free-model execution.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -68,12 +68,14 @@
   "scripts": {
     "dev": "node server.mjs",
     "start": "node server.mjs",
-    "lint": "tsc -p tsconfig.json --noEmit",
+    "lint": "node scripts/check-js.mjs",
     "clean": "rm -rf dist dist-tests",
-    "build": "rm -rf dist && tsc -p tsconfig.json && rm -f lib/*.js && cp dist/*.js lib/ && cp dist/client.js client.js",
-    "check": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && rm -rf dist-tests && tsc -p tsconfig.test.json && node scripts/run-tests.mjs",
+    "build": "node scripts/build-js.mjs",
+    "check": "node scripts/check-js.mjs",
+    "test": "npm run build && node --test --test-reporter=spec tests/v7-*.test.mjs",
+    "test:legacy": "node --import ./tests/setup-event-loop-anchor.ts --test --test-reporter=spec tests/event-loop-anchor-global.test.ts tests/release-sha256.test.ts",
     "verify": "npm run check && npm test",
+    "verify:live-catalog": "npm run build && node scripts/verify-live-catalog.mjs",
     "preview": "node scripts/render-preview.ts --emit"
   },
   "devDependencies": {

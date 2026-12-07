@@ -1,0 +1,501 @@
+{
+  "verifiedAt": "2026-12-05T06:19:56.340Z",
+  "evidenceType": "official-metadata-only-not-inference",
+  "catalog": {
+    "source": "network",
+    "fetchedAt": "2026-12-05T06:19:56.330Z",
+    "total": 472,
+    "freeVariants": 16
+  },
+  "models": [
+    {
+      "id": "~recursive/flint-latest:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 235929,
+        "supportedParameters": [
+          "include_reasoning",
+          "logprobs",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "stop",
+          "temperature",
+          "tools",
+          "top_logprobs",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text"
+        ]
+      },
+      "budgets": {
+        "root": 128000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "baidu/ernie-5.5-flash-preview:free",
+      "catalog": {
+        "contextWindow": 1024000,
+        "maxOutputTokens": 921600,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "reasoning_effort",
+          "response_format",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [
+          "high",
+          "medium",
+          "low",
+          "none"
+        ],
+        "inputModalities": [
+          "text"
+        ]
+      },
+      "budgets": {
+        "root": 128000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "google/gemma-4-26b-a4b-it:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 32768,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "image",
+          "text",
+          "video"
+        ]
+      },
+      "budgets": {
+        "root": 32768,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "google/gemma-4-31b-it:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 32768,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "image",
+          "text",
+          "video"
+        ]
+      },
+      "budgets": {
+        "root": 32768,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "google/lyria-3-clip-preview",
+      "catalog": {
+        "contextWindow": 1048576,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "max_tokens",
+          "response_format",
+          "seed",
+          "temperature",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text",
+          "image"
+        ]
+      },
+      "budgets": {
+        "root": 65536,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "google/lyria-3-pro-preview",
+      "catalog": {
+        "contextWindow": 1048576,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "max_tokens",
+          "response_format",
+          "seed",
+          "temperature",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text",
+          "image"
+        ]
+      },
+      "budgets": {
+        "root": 65536,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "liquid/lfm-3-1.7b:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 8192,
+        "supportedParameters": [
+          "frequency_penalty",
+          "include_reasoning",
+          "logprobs",
+          "max_completion_tokens",
+          "max_tokens",
+          "min_p",
+          "presence_penalty",
+          "reasoning",
+          "repetition_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_logprobs",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text"
+        ]
+      },
+      "budgets": {
+        "root": 8192,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+      "catalog": {
+        "contextWindow": 256000,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text",
+          "audio",
+          "image",
+          "video"
+        ]
+      },
+      "budgets": {
+        "root": 65536,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "reasoning_effort",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [
+          "high",
+          "medium",
+          "none"
+        ],
+        "inputModalities": [
+          "text"
+        ]
+      },
+      "budgets": {
+        "root": 65536,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3.5-lightning:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text"
+        ]
+      },
+      "budgets": {
+        "root": 65536,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3.5-super-vl:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 131072,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text",
+          "image",
+          "video"
+        ]
+      },
+      "budgets": {
+        "root": 128000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "openrouter/free",
+      "catalog": {
+        "contextWindow": 200000,
+        "maxOutputTokens": 0,
+        "supportedParameters": [
+          "frequency_penalty",
+          "include_reasoning",
+          "logprobs",
+          "max_completion_tokens",
+          "max_tokens",
+          "min_p",
+          "presence_penalty",
+          "reasoning",
+          "reasoning_effort",
+          "repetition_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_logprobs",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text",
+          "image"
+        ]
+      },
+      "budgets": {
+        "root": 100000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "particle-ai/particle-1:free",
+      "catalog": {
+        "contextWindow": 1048576,
+        "maxOutputTokens": 943718,
+        "supportedParameters": [
+          "frequency_penalty",
+          "include_reasoning",
+          "logprobs",
+          "max_tokens",
+          "min_p",
+          "presence_penalty",
+          "reasoning",
+          "reasoning_effort",
+          "repetition_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_logprobs",
+          "top_p"
+        ],
+        "reasoningEfforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low",
+          "minimal",
+          "none"
+        ],
+        "inputModalities": [
+          "text",
+          "image"
+        ]
+      },
+      "budgets": {
+        "root": 128000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "recursive/flint-v1.1:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 235929,
+        "supportedParameters": [
+          "include_reasoning",
+          "logprobs",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "stop",
+          "temperature",
+          "tools",
+          "top_logprobs",
+          "top_p"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text"
+        ]
+      },
+      "budgets": {
+        "root": 128000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "scaledown/toolcall:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 900000,
+        "supportedParameters": [
+          "tool_choice",
+          "tools"
+        ],
+        "reasoningEfforts": [],
+        "inputModalities": [
+          "text"
+        ]
+      },
+      "budgets": {
+        "root": 128000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    },
+    {
+      "id": "stealth/tinsel-alpha",
+      "catalog": {
+        "contextWindow": 1048576,
+        "maxOutputTokens": 943718,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "reasoning_effort",
+          "response_format",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ],
+        "reasoningEfforts": [
+          "max"
+        ],
+        "inputModalities": [
+          "text",
+          "image",
+          "video",
+          "file",
+          "audio"
+        ]
+      },
+      "budgets": {
+        "root": 128000,
+        "planner": 2048,
+        "executor": 4096
+      }
+    }
+  ]
+}

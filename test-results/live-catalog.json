@@ -1,0 +1,1145 @@
+{
+  "verifiedAt": "2026-12-04T14:47:22.314Z",
+  "evidenceType": "official-metadata-only-not-inference",
+  "catalog": {
+    "total": 470,
+    "freeVariants": 13
+  },
+  "models": [
+    {
+      "id": "~recursive/flint-latest:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 235929,
+        "supportedParameters": [
+          "include_reasoning",
+          "logprobs",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "stop",
+          "temperature",
+          "tools",
+          "top_logprobs",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "alias",
+        "count": 0,
+        "contextWindow": 262144,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 235929,
+        "supportedParameters": [
+          "include_reasoning",
+          "logprobs",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "stop",
+          "temperature",
+          "tools",
+          "top_logprobs",
+          "top_p"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:235929",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 257792,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:235929",
+            "context-window:262144",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:235929",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "baidu/ernie-5.5-flash-preview:free",
+      "catalog": {
+        "contextWindow": 1024000,
+        "maxOutputTokens": 921600,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "reasoning_effort",
+          "response_format",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 1024000,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 921600,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "temperature",
+          "top_p",
+          "max_tokens",
+          "response_format",
+          "structured_outputs",
+          "tools",
+          "tool_choice",
+          "reasoning_effort"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 1015552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:921600",
+            "context-window:1024000",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 1019648,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:921600",
+            "context-window:1024000",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 1015552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:921600",
+            "context-window:1024000",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "google/gemma-4-26b-a4b-it:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 32768,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 262144,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 32768,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "max_tokens",
+          "temperature",
+          "top_p",
+          "seed",
+          "response_format",
+          "tools",
+          "tool_choice"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:32768",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 257792,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:32768",
+            "context-window:262144",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:32768",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "google/gemma-4-31b-it:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 32768,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 262144,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 32768,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "max_tokens",
+          "temperature",
+          "top_p",
+          "seed",
+          "response_format",
+          "tools",
+          "tool_choice"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:32768",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 257792,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:32768",
+            "context-window:262144",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:32768",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "liquid/lfm-3-1.7b:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 8192,
+        "supportedParameters": [
+          "frequency_penalty",
+          "include_reasoning",
+          "logprobs",
+          "max_completion_tokens",
+          "max_tokens",
+          "min_p",
+          "presence_penalty",
+          "reasoning",
+          "repetition_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_logprobs",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 262144,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 8192,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "max_tokens",
+          "temperature",
+          "top_p",
+          "stop",
+          "frequency_penalty",
+          "presence_penalty",
+          "seed",
+          "top_k",
+          "min_p",
+          "repetition_penalty",
+          "tools",
+          "tool_choice",
+          "response_format",
+          "structured_outputs",
+          "logprobs",
+          "top_logprobs",
+          "max_completion_tokens"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:8192",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 257792,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:8192",
+            "context-window:262144",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:8192",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+      "catalog": {
+        "contextWindow": 256000,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 256000,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "temperature",
+          "max_tokens",
+          "seed",
+          "top_p",
+          "tool_choice",
+          "tools"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 247552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:65536",
+            "context-window:256000",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 251648,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:65536",
+            "context-window:256000",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 247552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:65536",
+            "context-window:256000",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "reasoning_effort",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 1000000,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "temperature",
+          "max_tokens",
+          "seed",
+          "top_p",
+          "tools",
+          "tool_choice",
+          "reasoning_effort"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 991552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:65536",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 995648,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:65536",
+            "context-window:1000000",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 991552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:65536",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3.5-lightning:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "seed",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 1000000,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 65536,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "temperature",
+          "max_tokens",
+          "seed",
+          "top_p",
+          "tools",
+          "tool_choice"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 991552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:65536",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 995648,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:65536",
+            "context-window:1000000",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 991552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:65536",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3.5-super-vl:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 131072,
+        "supportedParameters": [
+          "include_reasoning",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 1000000,
+        "maxPromptTokens": 868928,
+        "maxOutputTokens": 131072,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "temperature",
+          "max_tokens",
+          "seed",
+          "top_p",
+          "tools",
+          "tool_choice",
+          "response_format",
+          "structured_outputs"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 868928,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:131072",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 868928,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:131072",
+            "context-window:1000000",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 868928,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:131072",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "openrouter/free",
+      "catalog": {
+        "contextWindow": 200000,
+        "maxOutputTokens": 0,
+        "supportedParameters": [
+          "frequency_penalty",
+          "include_reasoning",
+          "logprobs",
+          "max_completion_tokens",
+          "max_tokens",
+          "min_p",
+          "presence_penalty",
+          "reasoning",
+          "reasoning_effort",
+          "repetition_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_logprobs",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "not-loaded",
+        "count": 0,
+        "contextWindow": 200000,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 0,
+        "supportedParameters": [
+          "frequency_penalty",
+          "include_reasoning",
+          "logprobs",
+          "max_completion_tokens",
+          "max_tokens",
+          "min_p",
+          "presence_penalty",
+          "reasoning",
+          "reasoning_effort",
+          "repetition_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_logprobs",
+          "top_p"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 191552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:unknown",
+            "context-window:200000",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 195648,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:unknown",
+            "context-window:200000",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 191552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:unknown",
+            "context-window:200000",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "particle-ai/particle-1:free",
+      "catalog": {
+        "contextWindow": 1048576,
+        "maxOutputTokens": 943718,
+        "supportedParameters": [
+          "frequency_penalty",
+          "include_reasoning",
+          "logprobs",
+          "max_tokens",
+          "min_p",
+          "presence_penalty",
+          "reasoning",
+          "reasoning_effort",
+          "repetition_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "structured_outputs",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_logprobs",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 1048576,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 943718,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "temperature",
+          "top_p",
+          "top_k",
+          "min_p",
+          "max_tokens",
+          "stop",
+          "seed",
+          "frequency_penalty",
+          "presence_penalty",
+          "repetition_penalty",
+          "response_format",
+          "structured_outputs",
+          "tools",
+          "tool_choice",
+          "logprobs",
+          "top_logprobs",
+          "reasoning_effort"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 1040128,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:943718",
+            "context-window:1048576",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 1044224,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:943718",
+            "context-window:1048576",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 1040128,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:943718",
+            "context-window:1048576",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "recursive/flint-v1.1:free",
+      "catalog": {
+        "contextWindow": 262144,
+        "maxOutputTokens": 235929,
+        "supportedParameters": [
+          "include_reasoning",
+          "logprobs",
+          "max_tokens",
+          "reasoning",
+          "response_format",
+          "seed",
+          "stop",
+          "temperature",
+          "tools",
+          "top_logprobs",
+          "top_p"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 262144,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 235929,
+        "supportedParameters": [
+          "reasoning",
+          "include_reasoning",
+          "max_tokens",
+          "temperature",
+          "top_p",
+          "stop",
+          "seed",
+          "tools",
+          "response_format",
+          "logprobs",
+          "top_logprobs"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:235929",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 257792,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:235929",
+            "context-window:262144",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 253696,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:235929",
+            "context-window:262144",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    },
+    {
+      "id": "scaledown/toolcall:free",
+      "catalog": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 900000,
+        "supportedParameters": [
+          "tool_choice",
+          "tools"
+        ]
+      },
+      "endpoints": {
+        "source": "live",
+        "count": 1,
+        "contextWindow": 1000000,
+        "maxPromptTokens": 0,
+        "maxOutputTokens": 900000,
+        "supportedParameters": [
+          "tools",
+          "tool_choice"
+        ]
+      },
+      "budgets": {
+        "root": {
+          "role": "root",
+          "maxTokens": 8192,
+          "maxInputTokens": 991552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:900000",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        },
+        "planner": {
+          "role": "planner",
+          "maxTokens": 4096,
+          "maxInputTokens": 995648,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:4096",
+            "model-output-ceiling:900000",
+            "context-window:1000000",
+            "output-clamped:128000->4096"
+          ]
+        },
+        "executor": {
+          "role": "executor",
+          "maxTokens": 8192,
+          "maxInputTokens": 991552,
+          "maxContextChars": 16000,
+          "estimatedInputTokens": 0,
+          "estimatedCostUsd": 0,
+          "catalogSource": "official-catalog",
+          "reasons": [
+            "role-ceiling:8192",
+            "model-output-ceiling:900000",
+            "context-window:1000000",
+            "output-clamped:128000->8192"
+          ]
+        }
+      }
+    }
+  ]
+}

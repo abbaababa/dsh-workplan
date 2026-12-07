@@ -2,9 +2,9 @@
   "algorithm": "sha256",
   "files": [
     {
-      "file": "dsh-workplan-1.12.0.tgz",
-      "bytes": 1002570,
-      "sha256": "38ec24cac205e55b6212e66463dcd7b4ad40bf20811169888a37ee956c131ec4"
+      "file": "dsh-workplan-7.3.1.tgz",
+      "bytes": 1072077,
+      "sha256": "cfc106c7d0f03fd831740c0c2ca2cebe04fb310d398242fbb9bac85d73b9f228"
     }
   ]
 }

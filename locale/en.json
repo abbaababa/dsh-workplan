@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task progress",
-    "description": "Splits tasks for department AIs with strict checks, OpenRouter :free & weak-model boost, 3-tier planning, Causal/MACoT, 90%+ cache savings, and mobile/Mac UI."
+    "description": "v7.3.1 clarify-gate hardening: no plan before a real user answer, one-time final-answer allowance, salvaged partial results on blocked rows, settled vs in-flight token display, artifact freshness checks and an honest dashboard."
   }
 }

@@ -1,0 +1,921 @@
+[
+  {
+    "id": "dsh-workplan@6.1.1",
+    "name": "dsh-workplan",
+    "version": "6.1.1",
+    "size": 1816309,
+    "unpackedSize": 5163499,
+    "shasum": "e581183a06714a810ea94365516b9f0dc28f7625",
+    "integrity": "sha512-kMtTyhNDcj7Wrb2G9+4fNheEAvwszMj3ALeMtfI+P1ctZnKWwDHMkH58KGXm0juaOhXOWp4FOIYE+sF+8i7rXg==",
+    "filename": "dsh-workplan-6.1.1.tgz",
+    "files": [
+      {
+        "path": "CHANGELOG.md",
+        "size": 459169,
+        "mode": 420
+      },
+      {
+        "path": "LICENSE",
+        "size": 1082,
+        "mode": 420
+      },
+      {
+        "path": "README.en.md",
+        "size": 25789,
+        "mode": 420
+      },
+      {
+        "path": "README.md",
+        "size": 33136,
+        "mode": 420
+      },
+      {
+        "path": "README.zh.md",
+        "size": 24412,
+        "mode": 420
+      },
+      {
+        "path": "SECURITY.md",
+        "size": 8751,
+        "mode": 420
+      },
+      {
+        "path": "client.js",
+        "size": 226408,
+        "mode": 420
+      },
+      {
+        "path": "cordis.patch.yml",
+        "size": 85,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/ADV-FSP-FUNCTIONAL-SPEC.md",
+        "size": 9183,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/ADV-TDS-TOE-DESIGN.md",
+        "size": 3710,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/AGD-OPS-SECURE-OPERATION.md",
+        "size": 4533,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/AVA-VULNERABILITY-ANALYSIS.md",
+        "size": 19930,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/CC-2026-ASSESSMENT.md",
+        "size": 20846,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/CM-PLAN.md",
+        "size": 2713,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/SECURITY-TARGET.md",
+        "size": 21764,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/T6-RECHECK-REPORT.md",
+        "size": 8996,
+        "mode": 420
+      },
+      {
+        "path": "docs/cc/TEST-COVERAGE-MATRIX.md",
+        "size": 3192,
+        "mode": 420
+      },
+      {
+        "path": "docs/collaboration.md",
+        "size": 36751,
+        "mode": 420
+      },
+      {
+        "path": "docs/collapse-interaction-spec.md",
+        "size": 23540,
+        "mode": 420
+      },
+      {
+        "path": "docs/context-optimization-3.2.9.md",
+        "size": 10832,
+        "mode": 420
+      },
+      {
+        "path": "docs/decision-1.12.0-cc1-keep-20261104.md",
+        "size": 2260,
+        "mode": 420
+      },
+      {
+        "path": "docs/decision-clarify-gate-20261104.md",
+        "size": 2557,
+        "mode": 420
+      },
+      {
+        "path": "docs/defect-report-count-inconsistency.md",
+        "size": 20659,
+        "mode": 420
+      },
+      {
+        "path": "docs/departments.md",
+        "size": 13972,
+        "mode": 420
+      },
+      {
+        "path": "docs/design-proposals/state-machine.reference.ts",
+        "size": 32522,
+        "mode": 420
+      },
+      {
+        "path": "docs/design-proposals/state-machine.test.reference.ts",
+        "size": 27190,
+        "mode": 420
+      },
+      {
+        "path": "docs/dsh-workplan_T4_runtime.patch",
+        "size": 29027,
+        "mode": 420
+      },
+      {
+        "path": "docs/fix-report-derived-counts-1.4.3.md",
+        "size": 12684,
+        "mode": 420
+      },
+      {
+        "path": "docs/fix-report-phase-percent-1.5.2.md",
+        "size": 13971,
+        "mode": 420
+      },
+      {
+        "path": "docs/handle-policy-fix-20261110-T2.md",
+        "size": 5356,
+        "mode": 420
+      },
+      {
+        "path": "docs/handle-policy-fix-20261110-T2.patch",
+        "size": 67151,
+        "mode": 420
+      },
+      {
+        "path": "docs/literal-kv-astc-kernel-design.md",
+        "size": 9842,
+        "mode": 420
+      },
+      {
+        "path": "docs/postmortem-1.8.4-20261030.md",
+        "size": 3638,
+        "mode": 420
+      },
+      {
+        "path": "docs/postmortem-1.8.7-20261031.md",
+        "size": 32621,
+        "mode": 420
+      },
+      {
+        "path": "docs/preview/progress-visual-1.5.0.html",
+        "size": 80875,
+        "mode": 420
+      },
+      {
+        "path": "docs/progress-visualization-clarify-20261028.md",
+        "size": 14094,
+        "mode": 420
+      },
+      {
+        "path": "docs/progress-visualization-design-20261028.md",
+        "size": 38483,
+        "mode": 420
+      },
+      {
+        "path": "docs/progress-visualization-locate-20261028.md",
+        "size": 11689,
+        "mode": 420
+      },
+      {
+        "path": "docs/progress-visualization-report-1.5.0.md",
+        "size": 9721,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.7.0.md",
+        "size": 3106,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.7.1.md",
+        "size": 1857,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.8.0.md",
+        "size": 5222,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.8.1.md",
+        "size": 4823,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.8.2.md",
+        "size": 1231,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.8.3.md",
+        "size": 938,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.8.4.md",
+        "size": 3898,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.9.1.md",
+        "size": 4316,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-1.12.0.md",
+        "size": 5444,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-2.0.1.md",
+        "size": 3631,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-2.0.2.md",
+        "size": 2964,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-2.3.0.md",
+        "size": 330,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-2.3.2.md",
+        "size": 314,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.0.3.md",
+        "size": 150,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.0.9.md",
+        "size": 644,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.1.0.md",
+        "size": 488,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.1.7.md",
+        "size": 21555,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.1.8.md",
+        "size": 1913,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.1.9.md",
+        "size": 4303,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.0.md",
+        "size": 4405,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.1.md",
+        "size": 6709,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.2.md",
+        "size": 3907,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.5.md",
+        "size": 6609,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.6.md",
+        "size": 4019,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.7.md",
+        "size": 2051,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.8.md",
+        "size": 1773,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.2.9.md",
+        "size": 6288,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.3.0.md",
+        "size": 2742,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.3.1.md",
+        "size": 2490,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.3.2.md",
+        "size": 6931,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.4.0.md",
+        "size": 2920,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.4.2.md",
+        "size": 4827,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.4.3.md",
+        "size": 2799,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.5.2.md",
+        "size": 1390,
+        "mode": 384
+      },
+      {
+        "path": "docs/release-notes-3.5.3.md",
+        "size": 2389,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.5.4.md",
+        "size": 2036,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-notes-3.5.5.md",
+        "size": 2521,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.5.1-20261028.md",
+        "size": 19830,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.5.2-20261029.md",
+        "size": 7497,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.7.0-20261030.md",
+        "size": 2312,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.7.1-20261030.md",
+        "size": 2824,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.8.4-20261030.md",
+        "size": 3006,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.10.6-20261101.md",
+        "size": 3416,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.11.0-20261102.md",
+        "size": 3356,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.11.1-20261102.md",
+        "size": 2276,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-1.12.0-20261103.md",
+        "size": 4994,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.0.1-20261105.md",
+        "size": 7561,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.0.2-20261105.md",
+        "size": 5892,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.0.3-20261105.md",
+        "size": 2287,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.1.0-20261106.md",
+        "size": 6983,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.1.1-20261106.md",
+        "size": 6778,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.2.6-20261109-T5.md",
+        "size": 7662,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.2.8-20261110.md",
+        "size": 5092,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.2.9-20261110.md",
+        "size": 3547,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.3.0-20261110.md",
+        "size": 3094,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-2.3.2-20261110.md",
+        "size": 3163,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.1.0-20261119.md",
+        "size": 4795,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.1.1-20261119.md",
+        "size": 5048,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.1.2-20261119.md",
+        "size": 5138,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.1.7-20261122.md",
+        "size": 2009,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.2.1-20261122.md",
+        "size": 3792,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.2.2-20261122.md",
+        "size": 4420,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.2.5-20261124.md",
+        "size": 5011,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.2.9-20261125.md",
+        "size": 8448,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.3.0-20261125.md",
+        "size": 3315,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.3.1-20261126.md",
+        "size": 4075,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.3.2-20261127.md",
+        "size": 7999,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.4.2-2026-11-28.md",
+        "size": 3668,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.4.3-2026-11-29.md",
+        "size": 3539,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-record-3.5.3-2026-12-02.md",
+        "size": 2625,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/_release_notes_2.1.2_20261106.md",
+        "size": 2863,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/_t2_version_determination_20261106.md",
+        "size": 2217,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/_t5_external_reverify_20261106.md",
+        "size": 979,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/release-dryrun-report-20261106.md",
+        "size": 4796,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/release-notes-2.2.6-T3.md",
+        "size": 10706,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/release-record-2.1.3-20261106.md",
+        "size": 4369,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/release-steps-20261106.md",
+        "size": 8161,
+        "mode": 420
+      },
+      {
+        "path": "docs/release-records/version-freeze-20261109-T2.md",
+        "size": 3627,
+        "mode": 420
+      },
+      {
+        "path": "docs/repro-count-inconsistency.md",
+        "size": 16793,
+        "mode": 420
+      },
+      {
+        "path": "docs/review-collaboration-20261030.md",
+        "size": 20048,
+        "mode": 420
+      },
+      {
+        "path": "docs/root-cause-phase-percent.md",
+        "size": 48141,
+        "mode": 420
+      },
+      {
+        "path": "docs/rootcause-red-x-recurrence-20261110-T1.md",
+        "size": 13954,
+        "mode": 420
+      },
+      {
+        "path": "docs/SBOM.md",
+        "size": 5588,
+        "mode": 420
+      },
+      {
+        "path": "docs/screenshots/task-progress-cards.png",
+        "size": 71239,
+        "mode": 420
+      },
+      {
+        "path": "docs/screenshots/task-progress-overview.png",
+        "size": 76602,
+        "mode": 420
+      },
+      {
+        "path": "docs/state-progress-matrix.md",
+        "size": 40427,
+        "mode": 420
+      },
+      {
+        "path": "docs/status-grouping-ia.md",
+        "size": 68456,
+        "mode": 420
+      },
+      {
+        "path": "docs/stuck-review-1.3.0.md",
+        "size": 46245,
+        "mode": 420
+      },
+      {
+        "path": "docs/t4-contrast-measurement.json",
+        "size": 15127,
+        "mode": 420
+      },
+      {
+        "path": "docs/t4-contrast-measurement.md",
+        "size": 14911,
+        "mode": 420
+      },
+      {
+        "path": "docs/t8-fix-prioritization.md",
+        "size": 9834,
+        "mode": 420
+      },
+      {
+        "path": "docs/token-optimization-audit-3.2.2-20261122.md",
+        "size": 19204,
+        "mode": 420
+      },
+      {
+        "path": "docs/version-upgrade-rollback-1.5.0-20261028.md",
+        "size": 37047,
+        "mode": 420
+      },
+      {
+        "path": "docs/visual-refinement-spec.md",
+        "size": 16521,
+        "mode": 420
+      },
+      {
+        "path": "icon.svg",
+        "size": 489,
+        "mode": 420
+      },
+      {
+        "path": "lib/adaptive-probe.js",
+        "size": 13114,
+        "mode": 420
+      },
+      {
+        "path": "lib/adaptive-request.js",
+        "size": 3621,
+        "mode": 420
+      },
+      {
+        "path": "lib/adaptive-router.js",
+        "size": 10521,
+        "mode": 420
+      },
+      {
+        "path": "lib/approval-gate.js",
+        "size": 11075,
+        "mode": 420
+      },
+      {
+        "path": "lib/auto-resume.js",
+        "size": 9906,
+        "mode": 420
+      },
+      {
+        "path": "lib/cache-meter.js",
+        "size": 6381,
+        "mode": 420
+      },
+      {
+        "path": "lib/caps.js",
+        "size": 18499,
+        "mode": 420
+      },
+      {
+        "path": "lib/causal-order-macot.js",
+        "size": 56123,
+        "mode": 420
+      },
+      {
+        "path": "lib/client.js",
+        "size": 226408,
+        "mode": 420
+      },
+      {
+        "path": "lib/comm-format.js",
+        "size": 16398,
+        "mode": 420
+      },
+      {
+        "path": "lib/context-brief.js",
+        "size": 14890,
+        "mode": 420
+      },
+      {
+        "path": "lib/context-packets.js",
+        "size": 17099,
+        "mode": 420
+      },
+      {
+        "path": "lib/context-router.js",
+        "size": 6309,
+        "mode": 420
+      },
+      {
+        "path": "lib/context-strategy.js",
+        "size": 9691,
+        "mode": 420
+      },
+      {
+        "path": "lib/criterion.js",
+        "size": 10925,
+        "mode": 420
+      },
+      {
+        "path": "lib/departments.js",
+        "size": 13417,
+        "mode": 420
+      },
+      {
+        "path": "lib/dept-journal.js",
+        "size": 22665,
+        "mode": 420
+      },
+      {
+        "path": "lib/five-step.js",
+        "size": 49373,
+        "mode": 420
+      },
+      {
+        "path": "lib/host.js",
+        "size": 123776,
+        "mode": 420
+      },
+      {
+        "path": "lib/lessons.js",
+        "size": 24493,
+        "mode": 420
+      },
+      {
+        "path": "lib/llm-rules.js",
+        "size": 42749,
+        "mode": 420
+      },
+      {
+        "path": "lib/model-adapter.js",
+        "size": 5681,
+        "mode": 420
+      },
+      {
+        "path": "lib/model-catalog.js",
+        "size": 25817,
+        "mode": 420
+      },
+      {
+        "path": "lib/notice-channel.js",
+        "size": 15576,
+        "mode": 420
+      },
+      {
+        "path": "lib/notice-ledger.js",
+        "size": 14812,
+        "mode": 420
+      },
+      {
+        "path": "lib/openrouter-free.js",
+        "size": 62068,
+        "mode": 420
+      },
+      {
+        "path": "lib/plan-policy.js",
+        "size": 20776,
+        "mode": 420
+      },
+      {
+        "path": "lib/plan.js",
+        "size": 503661,
+        "mode": 420
+      },
+      {
+        "path": "lib/replan.js",
+        "size": 39320,
+        "mode": 420
+      },
+      {
+        "path": "lib/request-policy.js",
+        "size": 6332,
+        "mode": 420
+      },
+      {
+        "path": "lib/runtime.js",
+        "size": 1067949,
+        "mode": 420
+      },
+      {
+        "path": "lib/step-budget.js",
+        "size": 22242,
+        "mode": 420
+      },
+      {
+        "path": "lib/supersede-digest.js",
+        "size": 5830,
+        "mode": 420
+      },
+      {
+        "path": "lib/supersede.js",
+        "size": 19617,
+        "mode": 420
+      },
+      {
+        "path": "lib/test-time-boost.js",
+        "size": 26893,
+        "mode": 420
+      },
+      {
+        "path": "lib/text-harness.js",
+        "size": 12657,
+        "mode": 420
+      },
+      {
+        "path": "lib/token-saver.js",
+        "size": 14507,
+        "mode": 420
+      },
+      {
+        "path": "lib/understanding.js",
+        "size": 71617,
+        "mode": 420
+      },
+      {
+        "path": "lib/v3-contract.js",
+        "size": 28613,
+        "mode": 420
+      },
+      {
+        "path": "lib/verifier.js",
+        "size": 24349,
+        "mode": 420
+      },
+      {
+        "path": "lib/watchdog.js",
+        "size": 10233,
+        "mode": 420
+      },
+      {
+        "path": "locale/en.json",
+        "size": 256,
+        "mode": 420
+      },
+      {
+        "path": "locale/zh.json",
+        "size": 299,
+        "mode": 420
+      },
+      {
+        "path": "package.json",
+        "size": 2233,
+        "mode": 420
+      },
+      {
+        "path": "scripts/repair-malformed-user-messages.mjs",
+        "size": 13064,
+        "mode": 420
+      },
+      {
+        "path": "tsconfig.json",
+        "size": 723,
+        "mode": 420
+      },
+      {
+        "path": "vendor/chart.umd.js",
+        "size": 210078,
+        "mode": 420
+      }
+    ],
+    "entryCount": 181,
+    "bundled": []
+  }
+]

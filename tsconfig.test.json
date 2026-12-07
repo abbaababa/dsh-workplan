@@ -3,8 +3,9 @@
   "compilerOptions": {
     "rootDir": ".",
     "outDir": "dist-tests",
-    "noEmit": false
+    "noEmit": false,
+    "noCheck": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"],
-  "exclude": ["node_modules", "dist", "dist-tests", "lib", "scripts"]
+  "include": ["lib/**/*.js", "tests/**/*.ts", "tests/**/*.mjs"],
+  "exclude": ["node_modules", "dist", "dist-tests", "scripts"]
 }

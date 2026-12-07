@@ -13,6 +13,9 @@
     ],
     "rootDir": "src",
     "outDir": "dist",
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
     "strict": true,
     "noImplicitAny": true,
     "noUnusedLocals": false,
@@ -25,12 +28,11 @@
     "moduleDetection": "legacy"
   },
   "include": [
-    "src/**/*.ts"
+    "src/**/*.js"
   ],
   "exclude": [
     "node_modules",
     "dist",
-    "lib",
     "tests"
   ]
 }

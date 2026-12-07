@@ -4,8 +4,8 @@
 # ============================================================================
 # 做什么：把「最新源码 → 可复用构建产物」这一步封装成一条命令。
 #   ① 校验 node >= 22（package.json engines.node 要求）
-#   ② 依赖缺失时 npm install（node_modules 或 tsc 不存在才装，避免重复安装）
-#   ③ npm run build（tsc 编译 src → dist，并同步 lib/*.js 与 client.js）
+#   ② 校验 JavaScript 源码与必要入口（构建不需要安装依赖）
+#   ③ npm run build（检查 lib/*.js，并同步客户端入口 client.js）
 #   ④ npm pack（产出可分发 tgz）
 #   ⑤ 逐项校验产物真实存在，并把每个产物的绝对路径打印到标准输出
 #
@@ -13,9 +13,8 @@
 #   scripts/build.sh
 #
 # 产出（全部位于仓库根 plugins/dsh-workplan/ 下）：
-#   dist/                        tsc 编译产物（src → dist）
-#   lib/*.js                     宿主运行时加载的构建产物（由 dist 复制）
-#   client.js                    客户端构建产物（由 dist/client.js 复制）
+#   lib/*.js                     全部重写后的宿主 JavaScript 源码
+#   client.js                    由 lib/client.js 复制的客户端入口
 #   dsh-workplan-<version>.tgz   npm pack 分发制品（可复用发布产物）
 #
 # 已知环境坑（已内置规避，无需人工处理）：
@@ -52,15 +51,12 @@ if [[ "${NODE_MAJOR}" -lt 22 ]]; then
 fi
 log "node $(node -v) 满足 >=22"
 
-# ---------- ② 依赖缺失时安装 ----------
-if [[ ! -d node_modules ]] || [[ ! -x node_modules/.bin/tsc ]]; then
-  log "node_modules 或 tsc 缺失，执行 npm install"
-  npm install
-else
-  log "node_modules 与 tsc 齐全，跳过安装（tsc $(node_modules/.bin/tsc --version)）"
-fi
+# ---------- ② JavaScript 源码与必要入口 ----------
+[[ -f lib/host.js && -f lib/runtime.js && -f lib/client.js ]] \
+  || die "lib/host.js、lib/runtime.js 或 lib/client.js 缺失"
+log "JavaScript 源码入口齐全，无需安装构建依赖"
 
-# ---------- ③ 构建（tsc 编译 → 同步 lib 与 client.js）----------
+# ---------- ③ 构建（语法检查 → 同步 client.js）----------
 log "执行 npm run build"
 npm run build
 
@@ -76,7 +72,7 @@ fi
 
 # ---------- ⑤ 逐项校验产物真实存在并打印绝对路径 ----------
 TGZ_ABS="${REPO_DIR}/${PACKED_NAME}"
-ARTIFACTS=("${TGZ_ABS}" "${REPO_DIR}/dist" "${REPO_DIR}/lib" "${REPO_DIR}/client.js")
+ARTIFACTS=("${TGZ_ABS}" "${REPO_DIR}/lib" "${REPO_DIR}/client.js")
 for a in "${ARTIFACTS[@]}"; do
   [[ -e "${a}" ]] || die "产物缺失：${a}"
 done
@@ -87,7 +83,6 @@ SHA256="$({ command -v sha256sum >/dev/null 2>&1 && sha256sum "${TGZ_ABS}" || sh
 
 log "── 构建产物（绝对路径）──"
 log "tgz 制品:  ${TGZ_ABS}"
-log "dist 目录: ${REPO_DIR}/dist"
 log "lib 目录:  ${REPO_DIR}/lib"
 log "client.js: ${REPO_DIR}/client.js"
 log "制品 sha256: ${SHA256}"

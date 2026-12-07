@@ -1,3 +1,157 @@
+## 7.3.1-auditfix1 — 2026-12-07（全面排查后的修复轮次：预算口径统一、最后交付真收尾、复盘预留回收、澄清状态落盘）
+
+排查背景：对 7.3.1 做了一次全方位只读排查，得到 19 项问题；随后按结论修底层源码。本轮**未发布 npm、未做任何对外公开动作**，只在本机提交并打本地标签 `v7.3.1-auditfix1`。
+
+- **P1 记账口径统一：估算与实耗用同一把尺子（`src/usage.js`）**
+  - 事故根因：闸门用「全价估算的下一次输入」去和「按缓存 0.15 折算的实耗」相加，334,506 + 99,654 = 434,160 > 400,000，于是在远未超限时把子代理掐死。
+  - 现在按 **provider / model 分开统计缓存命中比例**，下一次输入估算按同一比例折算（`cacheFactor` / `estimateInputCost` / `estimateNextInputCost`）；实际计费公式一字未改。
+  - 闸门判定抽成纯函数 `#evaluate()`，`begin()` 与新增的 `preflight()` 共用同一份算术；报错文案同时给出「输入估算 / 折算后成本 / 输出预留 / 执行上限 / 总上限」。
+- **P2 最后一次交付必须真的收尾（`src/usage.js` + `src/engine.js`）**
+  - 被放行的那一次请求，会在**请求末尾**追加「立即停止取数与调用工具、只写最终结论与证据块」的指令；追加在末尾不动前缀，宿主的提示缓存不失效，也不会破坏「工具调用 → 工具结果」配对。
+  - 这次请求若没产出任何可见正文，机会会被归还（`refundFinalAnswer`），子代理还能再交一次卷；总硬上限永不放松、仍只放行一次。
+  - `buildChildPrompt` 增加常驻「预算规则」提示：额度将尽立即收尾。
+- **P3 复盘预留可回收（`src/engine.js` + `src/usage.js`）**
+  - 复盘行因上游失败而**从未启动**时，它那份 100,000 的预留对谁都没有意义 → 归还执行者（`budget.activeReviewReserveTokens`）；复盘真要跑时仍保留独立额度。
+  - 依赖受阻的行单独标记 `blockedKind: 'dependency'`，统计里新增「因上游未完成从未启动」计数，完成通知如实写明。
+- **P4 子代理上下文膨胀的安全子集（`src/engine.js`）**
+  - 只裁剪超大的工具输出（> 12,000 字符，保留头尾并标注截断），不做整体压缩——整体压缩会让每次请求的前缀都变，直接毁掉宿主的提示缓存。
+  - 裁剪是确定性的，且**估算与实际发送用的是同一份内容**，账本不会因为「估大了」而提前掐死子代理。
+- **P5 「还剩多少额度」单一来源（`src/usage.js` + `src/engine.js`）**
+  - 新增 `remainingFor(record, role)`：引擎算输出上限、账本算闸门、看板算可用额度全部走它。
+  - 执行者取「计划剩余」与「角色份额」的更紧者；输出上限还要先给本次输入成本留位置，否则每一次请求必然超限。
+- **P6 预算不足的报错自带原因（`src/usage.js` + `src/errors.js`）**
+  - 只改插件一侧：报错文案明确写清是「预算不足 / 执行份额不足 / 硬上限」，并注明「未发送新请求」，不再让宿主界面只显示 UNKNOWN。
+- **P7 版本与入口治理（运维动作）**：把 v7 线真正提交进 git 并打本地标签；headless 档案改指同一份 7.3.1 源码；旧的 3.3.2 拷贝移入归档（不删除）。
+- **P8 澄清状态落盘（`src/engine.js` + `src/store.js`）**：待澄清项以 `workplan-clarify-v2` 事件写入会话，取消 / 消费分别落盘；`SessionStore.readClarificationState()` 可在插件重载或会话回放后重建待澄清项，不再「重启即失效」。
+- **P9 追问文案与读不到答复的兜底（`src/engine.js`）**：控制词表**不变**（「重试 / 继续 / ok / 好的」仍不算实质答复，保留 7.3.1 的意图）；改的是追问文案（要求提出具体问题）与「读不到答复」时明确请用户再答一次。
+- **P10 计划失败一律上报（`src/engine.js`）**：`#reportPlanFailure` 泛化为统一出口，消息路径建计划失败、续跑派发失败都会如实通知，不再「说在执行、实际没执行」。
+- **P11 续跑额度单一来源（`src/plan.js` + `src/engine.js`）**：新增 `RESUME_LIMIT` / `canResume()`，看板、派发闸门、执行器三处共用同一常量（语义不变：`resumeCount < 1` 可续跑）。
+- **P12 `recheckWithModel` 配置化（`src/host.js`）**：由 host 透传，默认 false → 现有行为完全不变，死代码变成可用开关。
+- **P13 删除 `record.pendingWake`（`src/engine.js`）**：字段与「会补发」的注释一起删掉，完成通知改为直接持久化进会话，绝不丢弃。
+- **P14 计划模式锚点只登记一次（`src/engine.js`）**：后续的「好，执行吧」不再把用户最初的要求顶掉。
+- **P15 产物线索（弱化版，`src/engine.js` + `src/runtime.js`）**：从子代理真实工具调用里提取并核验它写下的文件，放进 `row.partial.artifactRefs` 并在看板上显示；**只作线索展示，不参与质量门禁**，避免误判产物造成回归。
+- **P16 / P17 / P18 保留现状（见下方「有意保留现状」）**。
+- **P19 测试与文档（`tests/v7-audit-fix-regression.test.mjs`、`sha256-manifest.json`、`CHANGELOG.md`）**
+  - 新增 `tests/v7-audit-fix-regression.test.mjs`：P1 记账口径、P2 最后交付与归还、P3 预留回收、P4 工具输出裁剪、P5 额度单一来源，共 **5 条**新回归用例（其中 P1 / P2 / P3 / P5 是按 D7/A 约定必须补的 4 条，P4 为本轮附加）。
+  - `sha256-manifest.json` 从 1.12.0 更新为 7.3.1（用仓库自带脚本对本地 `npm pack` 产物计算，**未发布**；发布物存放在 `~/.dsh/workplan/archived-versions/release-artifacts/`）。
+  - 本节之前 7.3.1 条目里的「全量 v7 回归 135/135 通过」是笔误，实测为 **134/134**；本轮修复后为 **139/139**（134 条既有 + 5 条新增）。
+  - 既有断言一条未改（`ENGINE_REVISION` 常量仍被测试钉死，故版本号字符串不动），遗留测试的隔离情况沿用 7.3.1 的说明。
+
+### 有意保留现状 / 风险
+
+- **P16 自动续跑**：7.3.1 的代码里**已经没有**自动续跑机制（`requestPolicy.autoResume: 0`），历史上的「auto-resume 停止（PHASE_NOT_PAUSED）」来自 7.1.x 架构。本轮只做「依赖未启动的行单独标记 + 如实计数」，新增自动续跑属于新功能，不在本轮范围内。
+- **P17 主代理接管**：宿主本就允许主代理在子代理受阻后接管（这是逃生口），本轮不新增拦截，避免在真实场景里把主代理也锁死。P1 / P2 / P3 修好后，子代理被误杀且无正文的触发条件已经消失。
+- **P18 预算上限**：经核实自洽——`MAX_TOTAL_TOKENS_CEILING` 取 complex / 6 子任务预算，`validatePlan` 限制子任务 1–6，`budgetFor` 的放大系数上限 2.0，上限与校验互不冲突，**不需要改**。
+- **P4 全面压缩上下文**：会破坏宿主提示缓存，只做了「裁剪超大工具输出」这一安全子集。
+- **P19 发布链路**：本轮只做本地提交 + 本地标签 + 入口归一；**没有发布 npm、没有推送远端、没有创建任何对外可见的资源**。`sha256-manifest.json` 记录的是本地打包产物的凭据，正式发布前需按发布流程重新生成。
+
+## 7.3.1 — 2026-12-07（澄清闸门收口、最终答复放行、成果抢救与看板如实显示）
+
+事故背景：2026-12-07 一次真实任务中，用户明确要求「有不清楚的地方先询问用户再开始」，插件却在没有提问的情况下直接建计划并派发子代理；用户回「重试」被当成答复；随后子代理在第 24 步被「执行阶段 Token 份额不足」闸拦下，24 步 / 40 次工具调用的成果全部丢失，看板只显示「子代理没有返回可见结果」，主代理不得不重做整件事。本版逐条修复。
+
+- **澄清闸门收口到唯一入口（`src/plan.js` + `src/engine.js`）**
+  - `createPlan()` 顶部新增唯一硬闸：原始请求要求先澄清时，除非 `clarified === true`（真实 `ask_user_question` 取得非兜底答复）或 `approved === true`，任何入口（消息、续跑、release、工具）都返回 `CLARIFICATION_REQUIRED`，不再静默建计划。
+  - `needsClarificationFirst(text, { ignoreAnsweredMarker })`：插件自己拼接的「用户确认答复：」前缀不再抵消闸门。
+  - 新增导出 `isClarificationCancelText` / `isClarificationControlText` / `isSubstantiveClarificationAnswer`：「重试 / 继续 / 好的 / ok」判为控制词，保留待澄清项并注入 `workplan-notice-v2` 提醒模型先提问；只有实质答复才启动计划；取消词删除待澄清项。
+  - 待澄清项 30 分钟 TTL + 轮次差 > 2 过期；`onToolResult` 只在拿到真实答复时置 `answered`；续跑分支同样受闸门约束；新增 `clarificationFor(session)`。
+- **最终答复一次性放行（`src/usage.js`）**
+  - executor 执行份额用完但「总硬上限仍够 + 已有既往工作 + 尚未用过机会」时，恰好放行一次，让子代理把已收集的成果写成最终答复；放行后继续拒绝；被放行的请求若完全没产生用量则归还机会；**总硬上限永不放松**。
+  - 去掉恒为 0 的 `roleBilledTokens.coordinator` 死项。
+- **成果抢救、真实错误与依赖级联（`src/engine.js`）**
+  - 累积子代理流文本与真实流错误；受阻行写入 `row.partial`（步数 / 工具证据 / 最后可见正文）与如实 summary，报告以 `[已抢救的部分成果]` 开头。
+  - `parseEvidence(result, { failureText })` 用真实失败文本兜底，不再一律显示「子代理没有返回可见结果」。
+  - 依赖受阻消息带上游真实原因；从未启动的行不写 `finishedAt`、不消耗续跑额度；`resumeCount > 1` 的行标注「续跑额度已用完，未再尝试」。
+  - `onStream` 绝不把 `maxTokens ≤ 0` 的请求发给上游；完成通知在主代理忙时持久化为 `workplan-notice-v2` 而非丢弃；`workplan-dispatch-v2` 载荷新增 `partials`。
+- **状态行与工具契约（`src/runtime.js`）**
+  - Token 显示条件化：有在途预留时拆成「实测 X · 在途预留 Y / 上限 Z」，无在途预留时保持原格式；新增「预算已耗尽（未发送新请求）」「已抢救：N 条工具证据」「另有 N 个产物未核验」。
+  - `maxRequests` 硬上限由 120 收紧到 96；`maxTotalTokens` 上限取 complex / 6 子任务预算；schema 与 handler 双重钳制。
+  - `update` 新增 `reopen` 与状态枚举校验；`replan` 保护 `stages[0]`；`boundedWait` 超时返回 `ok: false` + `STILL_RUNNING`；`dsh_workplan_verify` 要求 `subtaskId` 且 `acceptance`/`artifacts` 至少一个；删除被忽略的 `planId` / `subtaskId` 参数；`route()` 异常兜底 500。
+- **持久化与产物核验（`src/store.js`）**
+  - 待发队列超限时先按子任务合并状态事件再丢最旧非关键事件，并累计 `droppedEvents`（看板可见）。
+  - 回放 `workplan-plan-v2` / `workplan-repair-v2` 增加结构守卫，损坏记录不再让看板整页报错；超长会话向前回溯计划锚点（上限 20,000 条），计划不再从看板消失。
+  - `verifyArtifacts` 新增 `notBefore`（产物必须是本次子任务期间写出或更新的文件）、`outsideCwd` 标记与超过 20 条的 `truncated` / `omitted`；`buildPlansPayload` 统一过滤子代理会话；`trimPlansPayload` 永不丢弃用户正在查看的会话并返回 `omittedPlanIds`。
+- **看板如实显示（`src/client.js`）**
+  - 显示实测 / 在途预留拆分、预算已耗尽、被合并或丢弃的事件数、被裁剪的计划数、已保留的工具证据徽章、未核验产物数量与「工作目录之外」标记。
+- **提示与文案（`src/host.js` + `src/errors.js` + `src/plan.js`）**
+  - 系统提示补充澄清闸门说明；`unknown` 失败文案补充「已抢救的部分成果可在任务进度面板查看」；子代理提示补充产物要求。
+- **版本与测试**
+  - 版本号对齐 7.3.1：`package.json`、`package-lock.json`（两处）、`src/host.js` `PLUGIN_VERSION`、`src/runtime.js` `ENGINE_REVISION = 7.3.1-clarify-hardening`、`locale/zh.json`、`locale/en.json`、三个 README 首行。
+  - 新增 `tests/v7-clarify-hardening.test.mjs`（18 个用例）；全量 v7 回归 **134/134 通过**（原文写的 135 为笔误，以 `npm test` 实测为准）。
+  - 唯一改动的既有断言：`tests/v7-engine.test.mjs` 中 `engineRevision` 的版本号常量（由 `7.3.0-anti-truncation` 同步为 `7.3.1-clarify-hardening`）。
+  - 遗留测试分流：214 个遗留测试中 2 个原样可运行（`npm run test:legacy`，5 个用例全绿），其余 212 个移入 `tests/legacy-quarantine/` 并附 `MANIFEST.md`；修复前后逐文件比对确认没有任何遗留测试由通过变为失败。
+
+### 有意偏离原方案之处
+
+- 产物校验**不要求**绝对路径必须落在 `plan.cwd` 内（那会把「用户明确要求写到桌面等目录」的合法交付判为无效），改为要求「本次子任务期间真实写出或更新」；只读 / 复盘子任务豁免新鲜度要求。
+- 方案第 3.2 节第 20 条（子代理证据重新归属）**未实施**：在不确认宿主 `startActivation` 时序的前提下无法安全实现，误归属会污染质量门禁。
+- 方案第 3.6 节第 8 条（回放缓存按 revision 失效）**未实施**：缓存以 seq 为键且每次持久化变更都会 append，属无实际收益的改动。
+## 7.2.0 — 2026-12-06（全模块全新重写：自然提问与先问后干闭环、领域感知质量门禁、分层推理档位、防失控熔断与看板修复）
+
+- **全新从零重写 `src/` 全部 13 个模块 + `scripts/{check,build}-js.mjs`**：移除 7.1.1 补丁残留，统一架构、版本与契约。
+- **自然中文提问与「先问清楚再自动开工」闭环（`src/plan.js` + `src/engine.js`）**：
+  - `shouldPlanTask` / `hasWorkIntent` 同时识别动词与深度分析提问（逐日行情、财报对比、通俗解释等），过滤 `<system-reminder>`、`[model changed: ...]`、寒暄与纯情绪抱怨；`isPureEmotionalFeedback` 剔除否定抱怨与规则引用后判定。
+  - 新增 `needsClarificationFirst`：用户要求先问清楚再开始时，Step 1 暂缓建计划；主代理调用 `ask_user_question` 取得答复后，自动合并原任务与用户确认答复并在后台生成与派发计划。
+- **领域感知规划与只读红线保护（`src/plan.js` + `src/quality.js`）**：
+  - `detectTaskDomain` 先剥离股票/证券/基金代码再匹配软件关键词，精准区分 `engineering` / `deliverable` / `research` 及 `readOnly: true`。
+  - `research` 任务不再强求 `npm test`；`readOnly` 任务在 `evaluateQuality` 中强制拦截任何写文件工具调用；`recordToolEvidence` 扩展至 100 条并永久置顶测试/写文件证据，防止被后续读文件记录挤掉；`isTestCommand` 拒收 `echo` / `|| true` 伪测试，支持 `vitest` / `jest` / `ctest` / `make test`。
+- **零调用 `/plan` 拆解 & 分层推理档位（`src/plan.js` + `src/engine.js`）**：
+  - `extractApprovedPlanSubtasks` 零模型请求把 2–5 步 Markdown 计划拆解为子任务并按 `collect(low)` / `execute(max/high/low)` / `format(high)` / `review(high)` / `repair(max)` / `recheck(low)` 合理配档。
+  - 修复 `buildChildPrompt` 的 Static-Prefix-First 结构，且返修 `repair` 同时获得执行者工具记录与复盘问题列表。
+- **宿主循环兼容 & 进度感知防失控（`src/engine.js` + `src/runtime.js` + `src/host.js`）**：
+  - 若 `agent.model.select()` 可用，则在 `onPreStep` 合法同步免费模型 `low` 档，避免 `onRequest` 修改 `reasoningEffort` 引发 `dsh-agent-loop` 校验异常；主代理 `role === 'root'` 不受子代理剩余预算拦截。
+  - 废除 `12/3/4` 固定步数截断，改为连续 3 次重复报错止损（`WORKPLAN_CHILD_STALL`）与 36 步安全上限；平滑更新进行中百分比，`blocked` 永不设为 `100%`；`dispatchWaitCapMs` 默认提升至 4 分钟，并在异步结束时主动唤醒空闲主代理。
+  - 子代理 3 个专属工具设为热加载（`eager`）；`replan` 保留未改子任务状态；`cancel` 等待活跃子代理安全退出；透传用户图片块并按 1,200 Token/图估算。
+- **长会话向后扫描 & 看板全量修复（`src/store.js` + `src/client.js`）**：
+  - `SessionStore` 从尾部向后扫描最近 20,000 事件并带 `(id, seq)` 缓存；`defer` 改为引用计数且队列保护计划头事件不被挤掉。
+  - `buildPlansPayload` 始终优先包含内存活跃会话；`TurnCard` 修复多轮重复渲染与完成后瞬时消失；全中文展示核验徽章、领域/只读标记与推理档位。
+
+## 7.1.1+approved-trigger — 2026-12-05（批准计划被情绪词静默 veto 的根因修复）
+
+- 根因：`startApprovedPlan` 把"原始请求＋计划全文"交给 `shouldPlanTask`，其中的情绪词子串黑名单（笨/蠢/白痴/垃圾/逻辑混乱）命中即整体否决。真实请求"……用户是相关领域白痴！"因此在用户批准 `/plan` 计划后被静默跳过，既不建计划也无日志。
+- 修复一：`isPureEmotionalFeedback` 只在"含情绪词且没有可执行工作动词"时成立；先剔除"没有修复/没修好"等否定抱怨再判定，愤怒但带明确指令的消息（"太笨了，必须修复并验证"）不再被误伤。
+- 修复二：新增 `hasWorkIntent`，批准链路改用它判定。用户批准本身就是授权，原始请求里引用的情绪词不能再否决已批准计划；仍无工作意图时记录 info 日志，成功启动也记录 planId，杜绝静默。
+- 回归：`tests/v7-approved-plan-work-intent.test.mjs` 覆盖真实股票任务原文、两类纯抱怨、愤怒但含指令的消息，以及"含白痴的原始请求经 exit_plan_mode 批准后自动建计划并派发"的端到端路径。全套 v7 实测 **100/100 通过**。
+
+## 7.1.1 — 2026-12-05（全部底层重写、输出预算与安全执行根因修复）
+
+- 重写 `src/` 全部 13 个 JavaScript 模块并重新生成 `lib/`；修复显式 16384 被工作计划默认 2048 压低的问题。无预算绑定的普通请求不干预，显式额度只受官方能力、上下文和任务总预算限制。
+- 只有内部思考、没有正文和任何工具副作用的输出截断允许一次提高额度；已有正文或副作用绝不重复执行。续跑次数、计划替换和放行状态均可持久化回放。
+- 修复缓存读写 Token 漏记、非 OpenRouter 上下文回退误压、DSH 默认输出值误当硬上限、旧简单任务预算污染新计划、调度取消队列泄漏和免费价格畸形字段误判。
+- 普通界面使用人话故障说明；精简重写看板并保留共享轮询、真实进度、证据状态、工具行和错误边界。
+- 官方目录全部 16 个免费模型完成离线能力矩阵；完整离线回归实测 **85/85 通过、0 失败、0 取消**，同源复杂任务估算 Token 基线降低 **64.0%**。真实模型可用性仍以单独探针为准。
+
+## 7.1.0 — 2026-12-05（全链路质量证据与统一 Token 硬预算）
+
+- 深入改造任务分级、执行、调度、预算、持久化、工具事件和看板链路；简单任务不再自动创建子代理，复杂任务改为一次执行＋一次独立复盘，最多追加一次修复。
+- 主代理、子代理和宿主自动重试共用请求数与 Token 硬上限；按 DSH `usage` 实测，缺少用量时保守估算，并在下一次请求发送前拦截超额。
+- 新增真实工具结果与测试退出码质量门禁；缺少逐项验收、真实测试或有效产物时不能交付，人工 `done` 标记不能绕过验证。
+- 子任务提示与交接去重，不常用工具延迟加载；复杂任务离线同源基线估算 Token 由 13,242 降至 4,792，减少 63.8%。
+- 修复等待现有执行链、子会话验证身份、一次修复的持久化回放；保留 15 个工具、单层子代理和免费模型有界降级。
+
+## 7.0.0 — 2026-12-04（底层全部重写：单层、串行、有界、可回放）
+
+- 删除旧的模型规划器、三层子代理、强制自配推理档、多阶段材料门禁、Best-of-N、第二模型裁判和自动无限续跑执行链。
+- 新增确定性本地规划，默认规划器模型调用为 0；免费模型同一模型默认至少间隔 5 秒，子任务最多 12 步。
+- 新增官方目录 + DSH 实配 + 运行错误的统一能力判定；只从官方免费且当前已配置的候选中选路，不按模型名猜能力。
+- 新增输出与上下文预算、单模型冷却、错误分类、空响应最多一次备用模型切换；已有工具活动后不换模型重跑。
+- 保留现有看板与主要工具名，计划和状态更新仍写入会话日志并可回放。
+- 新架构离线回归实测 **32/32 通过、0 失败、0 取消**（`npm run verify`）。真实端到端最小任务已跑通；首次工具结果先于任务通知返回。两个免费模型实测返回 `OK`，另一个样本中止且不计成功。这不是所有免费模型的实机通过声明；上游限流、额度、地区限制和空正文必须按真实结果披露。
+
+## 5.0.0 — 2026-12-03（自适应免费模型池编排引擎：全量 OpenRouter `:free` 强弱协同 + T1 工具实证 + 跨模型交叉审计 + 极致省 Token）
+
+- **OpenRouter 全量免费模型池发现与角色化强弱协同（[src/openrouter-free.ts](src/openrouter-free.ts)）**：
+  - 通过宿主 `ctx.llm.listProviders()` / `listModels()` / `resolveModelInfo()` 动态发现当前及未来全部 `:free` 与 `openrouter/free` 模型，严格零付费红线（绝不误选付费模型）；
+  - 按模型粒度独立健康熔断（429 / 5xx / 404 / 402 仅隔离单模型，不拖死全池），持久化自学习怪癖库（`~/.dsh/workplan/openrouter-model-quirks.json`）；
+  - 角色化智能路由（Planner 用最强免费旗舰、Executor 按难度与视觉需求选支持工具节点并毫秒级故障转移、Verifier 优先跨家族独立模型），无可用工具模型时自动切入纯文本 AI4AI 多阶段增强工作流（[src/text-harness.ts](src/text-harness.ts)）。
+- **自适应 4 档混合工作流 + T1 工具轨迹实证 + 独立跨模型交叉审计（[src/adaptive-router.ts](src/adaptive-router.ts) + [src/verifier.ts](src/verifier.ts)）**：
+  - 4 档自适应路由（`tier0-direct` 直通 / `tier1-fast-single` 0 规划 Token / `tier2-hybrid-lite` / `tier3-hybrid-deep`）+ ICML 2026 EAGer 不确定性门控；
+  - T1 确定性工具轨迹核验（0 LLM Token 扫描子会话 `tool-call` / `tool/result`，拦截编造测试通过或零工具空跑）+ 深度物理产物结构核验（JSON/HTML/JS/TS/PY/CSV/MD）；
+  - Stage 6/7 干净上下文跨模型独立审计 + 最多 1 轮 2 个高危缺陷子任务的定点手术式自修。
+- **极致省 Token 默认 `economy` 模式（[src/caps.ts](src/caps.ts) + [src/step-budget.ts](src/step-budget.ts) + [src/plan.ts](src/plan.ts) + [src/host.ts](src/host.ts) + [src/runtime.ts](src/runtime.ts)）**：
+  - 根提示词 `PROMPT_SECTION` 压缩 ~73%（1,550 → ~420 字），v5 极简线协议规划提示词压缩 ~67% 并由 `hydrateCompactWirePlan` 确定性水合，直执子任务紧凑证据信封省 65%+ 输出；
+  - 新增 `tools/post-execute` 超大工具返回智能裁剪（>14,000 字）与 `tools/result` + `onPreStep` 连续失败死循环熔断器（3 次提醒、5 次中止）。
+- **面板 v5.0.0 遥测升级（[src/client.ts](src/client.ts)）**：新增自适应档位、免费池零费用徽章、交叉审计评分、子任务路由模型与 T1 实证徽章。
+
 ## 3.5.5 — 2026-12-03（OpenRouter 全量免费模型深度适配 + 复杂任务自适应规划 + 直执紧凑提示词极省 Token）
 
 - **OpenRouter 全量 `:free` 与 `openrouter/free` 深度适配（[src/openrouter-free.ts](src/openrouter-free.ts) + [src/host.ts](src/host.ts) + [src/runtime.ts](src/runtime.ts)）**：

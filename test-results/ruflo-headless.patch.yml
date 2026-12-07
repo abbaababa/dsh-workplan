@@ -1,0 +1,7 @@
+- insert:
+    - id: ruflo-model-fixture
+      name: '/Users/open/Documents/Stocks/dsh-workplan/test-results/ruflo-model-fixture.mjs'
+      config: {}
+    - id: dsh-workplan-plugin
+      name: '/Users/open/Documents/Stocks/dsh-workplan/lib/host.js'
+      config: {}

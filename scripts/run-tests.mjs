@@ -9,12 +9,21 @@
  *  ③ 汇总行显式打印 pass/fail/cancelled/exit，供本地与 CI 日志直接取证。
  */
 import { spawn } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, symlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const root = resolve(process.cwd())
 const testsDir = join(root, 'dist-tests', 'tests')
+// The production source now lives in lib/*.js. Keep the historical ../src/*
+// test imports pointed at that exact emitted code instead of deleting the old
+// regression suite or testing a second, stale source tree.
+const sourceLink = join(root, 'dist-tests', 'src')
+if (!existsSync(sourceLink)) {
+  symlinkSync(join(root, 'dist-tests', 'lib'), sourceLink, 'dir')
+} else if (!lstatSync(sourceLink).isSymbolicLink()) {
+  throw new Error('[run-tests] dist-tests/src must be a symlink to dist-tests/lib')
+}
 const anchor = join(testsDir, 'setup-event-loop-anchor.js')
 const files = readdirSync(testsDir).filter((f) => f.endsWith('.test.js')).sort().map((f) => join(testsDir, f))
 if (files.length === 0) {
