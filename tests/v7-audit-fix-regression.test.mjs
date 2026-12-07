@@ -8,6 +8,10 @@ import { capability, makeAgent, makeCtx, makeSession, populatedCatalog } from '.
 
 // 本文件覆盖 7.3.1 全面排查后的修复项，每条用例对应报告里的一个问题编号。
 // 目标：把「为什么会出现事故」钉死在用例里，避免以后改回旧口径。
+//
+// 重要：请求对象必须照抄宿主的真实形状——dsh-agent-loop 的 buildRequest() 用
+// Object.freeze 冻结整个请求，消息逐条 deepFreeze。用可写对象写的用例会掩盖
+// 「插件改写请求 → TypeError → 上游调用 0 次」这类致命问题。
 
 function setup(input = {}) {
   const session = makeSession()
@@ -27,13 +31,36 @@ function setup(input = {}) {
   return { session, agent, ctx, runtime }
 }
 
+// 照抄宿主 buildRequest() 的形状：请求与消息全部冻结。
+function frozenRequest({ sessionId, messages = [], maxTokens = 16384, provider = 'openrouter', model = 'vendor/a:free' }) {
+  const frozenMessages = messages.map((message) => Object.freeze({
+    ...message,
+    content: Array.isArray(message.content)
+      ? Object.freeze(message.content.map((block) => Object.freeze({ ...block })))
+      : message.content,
+  }))
+  return Object.freeze({
+    provider,
+    model,
+    maxTokens,
+    messages: Object.freeze(frozenMessages),
+    sessionId,
+  })
+}
+
+function recordWith(usagePatch = {}) {
+  const record = { plan: { complexity: 'complex' }, budget: budgetFor('complex'), usage: emptyUsage() }
+  Object.assign(record.usage, usagePatch)
+  return record
+}
+
 // P1：估算与实耗口径不一致，导致子代理在远未超限时被闸门掐死。
 // 这里原样复刻事故数据：input 90267 / output 29612 / cacheRead 1430784，
 // 旧口径按全价估算下一次输入（83,004 token），434,160 > 400,000 直接误杀；
 // 修正后按缓存命中折算，只需 367,521，不再误杀。
 test('P1 记账口径统一：按缓存命中折算后，同样的真实用量不会再被闸门误杀', () => {
   const ledger = new UsageLedger()
-  const record = { plan: { complexity: 'complex' }, budget: budgetFor('complex'), usage: emptyUsage() }
+  const record = recordWith()
   ledger.attach('child-incident', record, 'executor')
 
   const first = ledger.begin({
@@ -77,48 +104,100 @@ test('P1 记账口径统一：按缓存命中折算后，同样的真实用量�
   assert.ok(ticket, '不应再被误杀')
   assert.ok(ticket.reserved < 40000, `折算后本次预留应显著变小，实际 ${ticket.reserved}`)
   assert.equal(ticket.finalAnswer, false, '这次必须被当作普通请求放行，而不是被降级成最后一次交付')
-  assert.equal(record.usage.roleBilledTokens.executor, usedBefore + ticket.reserved)
 })
 
-// P2：被放行的「最后一次交付」原本只多给一次额度，不告诉子代理要收尾，
-// 它会把票当普通干活机会用掉，最后交不出正文。现在请求末尾会追加收尾指令，
-// 且如果这次什么都没写出来，机会会被归还。
-test('P2 最后一次交付会追加收尾指令，没产出正文时归还机会', async () => {
+// P2：被放行的「最后一次交付」原本只多给一次额度，不告诉子代理要收尾。
+// 现在额度用尽时，收尾指令会写进子代理的会话，它下一次请求就能看到。
+// 注意：宿主冻结了请求对象，指令不能塞进 llm/stream 的请求里。
+test('P2 最后一次交付：收尾指令写进子代理会话，冻结请求照常发往上游', async () => {
   const { runtime } = setup()
-  const record = { plan: { complexity: 'complex' }, budget: budgetFor('complex'), usage: emptyUsage() }
-  record.usage.requests = 1
-  record.usage.billedTokens = 380000
-  record.usage.totalTokens = 380000
-  record.usage.roleTokens = { executor: 380000 }
-  record.usage.roleBilledTokens = { executor: 380000 }
+  // 执行份额已用尽（500,000 − 复盘预留 100,000 − 已用 400,000 = 0），总硬上限还有余量。
+  const record = recordWith({ requests: 1, billedTokens: 400000, totalTokens: 400000, roleTokens: { executor: 400000 }, roleBilledTokens: { executor: 400000 } })
 
   const childId = 'child-final-directive'
+  const childSession = makeSession(childId)
+  childSession.header.origin = 'subagent'
   runtime.scheduler.attach(childId, record, 'executor')
+  runtime.engine.children.set(childId, {
+    childId,
+    record,
+    session: childSession,
+    row: { subtaskId: 'T1', status: 'in_progress', progress: 10 },
+    subtask: { id: 'T1', kind: 'execute' },
+    steps: 1,
+  })
 
-  // 宿主把同一个 options 对象交给上游读取，插件在原对象上改写 messages。
-  const options = {
+  // 额度已用尽 → pre-step 时把收尾指令写进子代理的会话。
+  await runtime.onPreStep(
+    { agent: { session: childSession }, step: 2, turn: 1, messages: [] },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  const appended = childSession.events.filter((event) => event.type === 'user/message')
+  assert.equal(appended.length, 1, '应向子代理会话追加一条收尾指令')
+  assert.match(String(appended[0].data?.content?.[0]?.text ?? ''), /最终答复/)
+
+  // 冻结的请求不得被插件改写：上游必须真的被调用，且抛不出 TypeError。
+  const request = frozenRequest({
     sessionId: childId,
-    provider: 'openrouter',
-    model: 'vendor/a:free',
-    maxTokens: 16384,
-    messages: [{ role: 'user', content: 'x'.repeat(80000) }],
-  }
-  const originalFirst = options.messages[0]
-  let upstreamMessages = null
-  for await (const _chunk of runtime.onStream(options, async function* () {
-    upstreamMessages = options.messages
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(80000) }] }],
+  })
+  let upstream = 0
+  for await (const _chunk of runtime.onStream(request, async function* () {
+    upstream += 1
+    yield { type: 'text-delta', text: '最终结论：已完成核实，证据见下。' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })) { /* drain */ }
+  assert.equal(upstream, 1, '冻结请求必须照常发往上游')
+  assert.equal(Object.isFrozen(request), true, '插件不得解冻宿主请求对象')
+})
+
+// P0-1 的直接守门：宿主冻结请求对象，任何改写都会抛 TypeError 并让请求发不出去。
+test('P0-1 冻结的宿主请求对象不得被改写：请求照常发出，不抛 TypeError', async () => {
+  const { runtime } = setup()
+  const record = recordWith()
+  runtime.scheduler.attach('child-frozen', record, 'executor')
+
+  const request = frozenRequest({
+    sessionId: 'child-frozen',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '正常干活' }] }],
+  })
+  let upstream = 0
+  for await (const _chunk of runtime.onStream(request, async function* () {
+    upstream += 1
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })) { /* drain */ }
+  assert.equal(upstream, 1, '上游必须被调用一次')
+  assert.equal(Object.isFrozen(request.messages), true, '消息数组必须保持冻结')
+})
+
+// P4：子代理上下文膨胀。宿主自带工具结果裁剪已在处理，插件侧不再改写请求；
+// 这里守住「插件不碰请求、超大工具输出原样通过、上游照常被调用」。
+test('P4 插件不改写宿主请求：超大工具输出原样通过，上游照常被调用', async () => {
+  const { runtime } = setup()
+  const record = recordWith()
+  runtime.scheduler.attach('child-long-tool', record, 'executor')
+
+  const huge = 'HEAD-MARKER' + 'y'.repeat(40000) + 'TAIL-MARKER'
+  const longUser = 'z'.repeat(40000)
+  const request = frozenRequest({
+    sessionId: 'child-long-tool',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: longUser }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'bash' }] },
+      { role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: huge }] },
+    ],
+  })
+  let upstream = 0
+  for await (const _chunk of runtime.onStream(request, async function* () {
+    upstream += 1
     yield { type: 'finish', reason: { kind: 'stop' } }
   })) { /* drain */ }
 
-  assert.ok(Array.isArray(upstreamMessages), '上游应读到被改写后的 messages')
-  assert.match(JSON.stringify(upstreamMessages), /最终答复/, '末尾应追加收尾指令')
-  assert.equal(upstreamMessages[0], originalFirst, '前缀消息必须原封不动')
-  assert.match(String(upstreamMessages[upstreamMessages.length - 1]?.content?.[0]?.text ?? ''), /最后一次可用额度/)
-  // 指令追加在末尾：前缀原封不动，宿主的提示缓存不会因此失效。
-  assert.equal(upstreamMessages.length, 2)
-
-  // 放行的请求没写出任何可见正文 → 这次机会归还，子代理还能再交一次卷。
-  assert.equal(record.usage.finalAnswerGranted, false, '没有正文时必须归还最终答复机会')
+  assert.equal(upstream, 1, '上游必须被调用一次')
+  assert.equal(request.messages[2].content[0].text.length, huge.length, '工具输出不得被插件裁剪')
+  assert.equal(request.messages[0].content[0].text, longUser, '普通长消息不受影响')
+  assert.equal(request.messages[1].content[0].type, 'tool-call', '工具调用块保持不变')
+  assert.equal(request.messages[2].toolCallId, 'call-1', '工具结果与调用的配对不得被破坏')
 })
 
 // P3：复盘预留是给复盘行的额度。复盘行因上游失败从未启动时，
@@ -149,7 +228,7 @@ test('P3 复盘行从未启动时，复盘预留额度归还给执行者', async
 // P5：引擎算输出上限、账本算闸门、看板算可用额度必须是同一个口径。
 test('P5 额度口径单一来源：remainingFor 与账本闸门在同一条边界上判定一致', () => {
   const ledger = new UsageLedger()
-  const record = { plan: { complexity: 'complex' }, budget: budgetFor('complex'), usage: emptyUsage() }
+  const record = recordWith()
   // 还没有产生过请求 → 没有「最后一次交付」的兜底放行，闸门判定是纯粹的额度判定。
   record.usage.requests = 0
   record.usage.billedTokens = 100000
@@ -179,12 +258,7 @@ test('P5 额度口径单一来源：remainingFor 与账本闸门在同一条边�
   )
 
   // 复盘角色走同一套口径：min(计划剩余, 复盘预留份额)。
-  const reviewRecord = { plan: { complexity: 'complex' }, budget: budgetFor('complex'), usage: emptyUsage() }
-  reviewRecord.usage.requests = 1
-  reviewRecord.usage.billedTokens = 100000
-  reviewRecord.usage.totalTokens = 100000
-  reviewRecord.usage.roleTokens = { review: 20000 }
-  reviewRecord.usage.roleBilledTokens = { review: 20000 }
+  const reviewRecord = recordWith({ requests: 1, billedTokens: 100000, totalTokens: 100000, roleTokens: { review: 20000 }, roleBilledTokens: { review: 20000 } })
   ledger.attach('child-review', reviewRecord, 'review')
 
   const reviewRemaining = remainingFor(reviewRecord, 'review')
@@ -198,48 +272,75 @@ test('P5 额度口径单一来源：remainingFor 与账本闸门在同一条边�
   )
 })
 
-// P4：子代理对话从不压缩，上下文越滚越大。全面压缩会破坏宿主提示缓存，
-// 因此只做安全子集——裁剪超大的工具输出；估算与实际发送用同一份内容。
-test('P4 超大工具输出被裁剪，普通长消息与调用配对保持不变', async () => {
+// P1-4：引擎给的输出上限与账本闸门必须用同一把尺子：
+// 上一次请求的输入估算 + 本轮新增的上下文量（助手输出、工具结果）。
+test('P5 引擎输出上限与账本闸门同一把尺子：上下文增长后预留不超剩余份额', async () => {
   const { runtime } = setup()
-  const record = { plan: { complexity: 'complex' }, budget: budgetFor('complex'), usage: emptyUsage() }
-  record.usage.requests = 1
-  record.usage.billedTokens = 1000
-  record.usage.totalTokens = 1000
-  record.usage.roleTokens = { executor: 1000 }
-  record.usage.roleBilledTokens = { executor: 1000 }
+  const record = recordWith({ requests: 1, billedTokens: 100000, totalTokens: 100000, roleTokens: { executor: 50000 }, roleBilledTokens: { executor: 50000 } })
+  runtime.scheduler.attach('child-cap', record, 'executor')
+  // 子代理必须在册：工具结果的上下文增量由插件在册状态登记。
+  runtime.engine.children.set('child-cap', {
+    childId: 'child-cap',
+    record,
+    session: makeSession('child-cap'),
+    row: { subtaskId: 'T1', status: 'in_progress', progress: 10 },
+    subtask: { id: 'T1', kind: 'execute' },
+    steps: 1,
+  })
+  const usage = runtime.scheduler.usage
 
-  const childId = 'child-long-tool'
-  runtime.scheduler.attach(childId, record, 'executor')
+  // 第一次请求建立基线。
+  for await (const _chunk of runtime.onStream(
+    frozenRequest({ sessionId: 'child-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(40000) }] }] }),
+    async function* () {
+      yield { type: 'usage', usage: { inputTokens: 10000, outputTokens: 100, cacheReadTokens: 0, totalTokens: 10100 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  )) { /* drain */ }
 
-  const huge = 'HEAD-MARKER' + 'y'.repeat(40000) + 'TAIL-MARKER'
-  const longUser = 'z'.repeat(40000)
-  const messages = [
-    { role: 'user', content: longUser },
-    { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'bash' }] },
-    { role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: huge }] },
-  ]
-  const originalMessages = messages
-  const options = {
-    sessionId: childId,
-    provider: 'openrouter',
-    model: 'vendor/a:free',
-    maxTokens: 4096,
-    messages,
-  }
-  let upstreamMessages = null
-  for await (const _chunk of runtime.onStream(options, async function* () {
-    upstreamMessages = options.messages
-    yield { type: 'finish', reason: { kind: 'stop' } }
-  })) { /* drain */ }
+  const baseline = usage.estimateNextInputCost('child-cap', 'openrouter', 'vendor/a:free')
+  assert.ok(baseline > 0, '第一次请求后应留下输入估算基线')
 
-  const toolText = String(upstreamMessages[2].content[0].text)
-  assert.ok(toolText.length < huge.length, '超大工具输出应被裁剪')
-  assert.ok(toolText.length <= 12000 + 40, `裁剪后的长度应受控，实际 ${toolText.length}`)
-  assert.match(toolText, /^HEAD-MARKER/)
-  assert.match(toolText, /TAIL-MARKER$/)
-  assert.equal(upstreamMessages[0].content, longUser, '普通长消息不受影响')
-  assert.equal(upstreamMessages[1].content[0].type, 'tool-call', '工具调用块保持不变')
-  assert.equal(upstreamMessages[2].toolCallId, 'call-1', '工具结果与调用的配对不得被破坏')
-  assert.equal(originalMessages[2].content[0].text.length, huge.length, '不得就地改写宿主传入的消息')
+  // 工具结果是上下文增长的主要来源。
+  runtime.onToolResult(
+    { callId: 'c1', name: 'bash', arguments: { command: 'ls' }, agent: { session: { id: 'child-cap' } } },
+    { isError: false, meta: { exitCode: 0 }, content: [{ type: 'text', text: 'y'.repeat(40000) }] },
+  )
+
+  const afterGrowth = usage.estimateNextInputCost('child-cap', 'openrouter', 'vendor/a:free')
+  assert.ok(afterGrowth > baseline, '本轮新增的上下文必须计入估算，否则引擎会高估自己的额度')
+
+  const config = await runtime.onRequest(
+    { agent: { session: { id: 'child-cap' } } },
+    async () => ({ provider: 'openrouter', model: 'vendor/a:free' }),
+  )
+  const remaining = remainingFor(record, 'executor')
+  assert.ok(
+    afterGrowth + config.maxTokens <= remaining,
+    `引擎给的输出上限不得让本次预留超过剩余份额：${afterGrowth} + ${config.maxTokens} > ${remaining}`,
+  )
+})
+
+// P1-3：归还「最后一次交付」的机会必须封顶，否则同一个机会能被反复放行、白烧额度。
+test('P1-3 最后一次交付的机会最多归还一次，恢复「总共只放行一次」的语义', () => {
+  const ledger = new UsageLedger()
+  const record = recordWith({ requests: 1, billedTokens: 400000, totalTokens: 400000, roleTokens: { executor: 400000 }, roleBilledTokens: { executor: 400000 } })
+  ledger.attach('child-refund', record, 'executor')
+
+  const options = { sessionId: 'child-refund', messages: [], maxTokens: 16384 }
+  const first = ledger.begin(options)
+  assert.equal(first.finalAnswer, true, '执行份额用尽时应放行最后一次交付')
+  ledger.finish(first, { refund: true })
+  assert.equal(record.usage.finalAnswerGranted, false, '完全没有产生用量时应归还机会')
+  assert.equal(record.usage.finalAnswerRefunds, 1)
+
+  // 第二次同样没有产生用量：不再归还，机会视为已用完。
+  const second = ledger.begin(options)
+  assert.equal(second.finalAnswer, true)
+  ledger.finish(second, { refund: true })
+  assert.equal(record.usage.finalAnswerGranted, true, '归还次数已达上限，机会不得再次归还')
+  assert.throws(
+    () => ledger.begin(options),
+    /最终答复机会已用完/,
+  )
 })

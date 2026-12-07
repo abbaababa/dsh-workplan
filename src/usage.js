@@ -7,6 +7,8 @@ export const TASK_BUDGETS = Object.freeze({
 })
 
 const CACHE_READ_BILLING_WEIGHT = 0.15
+// 「最后一次交付」的机会最多归还一次：保证「总共只放行一次」的语义不被绕过。
+const MAX_FINAL_ANSWER_REFUNDS = 1
 
 // 复盘预留的动态值：复盘行确实跑不起来时（依赖失败、从未启动），
 // 这部分额度对谁都没有意义，应当还给执行者；引擎用 activeReviewReserveTokens 控制。
@@ -104,6 +106,7 @@ export function emptyUsage() {
     source: 'none',
     budgetExhausted: false,
     finalAnswerGranted: false,
+    finalAnswerRefunds: 0,
   }
 }
 
@@ -142,6 +145,22 @@ export class UsageLedger {
     this.tickets = new Set()
     // 每个模型各自统计缓存命中比例：不同模型的缓存表现差别很大，混在一起会把估算算错。
     this.priceStats = new Map()
+    // 每个会话上一次请求的输入估算：引擎算输出上限时用它当基线。
+    this.sessionInputs = new Map()
+    // 每个会话自上一次请求以来新增的上下文量（助手输出 + 工具结果）：
+    // 「上次实际成本 + 本轮增量」才能和账本的判定用同一把尺子。
+    this.sessionGrowth = new Map()
+  }
+
+  // 记录一次上下文增长（助手正文、工具调用参数、工具结果）。
+  noteContextGrowth(sessionId, tokens) {
+    const key = String(sessionId ?? '')
+    if (!key) return 0
+    const delta = Math.max(0, Math.floor(Number(tokens) || 0))
+    if (!delta) return this.sessionGrowth.get(key) ?? 0
+    const total = (this.sessionGrowth.get(key) ?? 0) + delta
+    this.sessionGrowth.set(key, total)
+    return total
   }
 
   attach(sessionId, record, role = 'root') {
@@ -228,10 +247,18 @@ export class UsageLedger {
   }
 
   // 在拿不到 messages 的地方（宿主 agent/request 事件只带 agent/turn/step）估算下一次输入成本。
-  estimateNextInputCost(provider, model) {
-    const stats = this.priceStats.get(this.#priceKey(provider, model))
-    if (!stats || !stats.contextTokens) return 0
-    return this.estimateInputCost(stats.contextTokens, provider, model)
+  // 口径必须与账本一致：上一次请求的输入估算 + 本轮新增的上下文量，
+  // 再按同一套缓存折算系数换算成成本；否则引擎给出的输出上限会把请求顶出剩余份额。
+  estimateNextInputCost(sessionId, provider, model) {
+    const last = this.sessionInputs.get(String(sessionId ?? ''))
+    const base = Number(last?.inputTokens) || 0
+    if (base <= 0) return 0
+    const growth = this.sessionGrowth.get(String(sessionId ?? '')) ?? 0
+    return this.estimateInputCost(
+      base + Math.max(0, Number(growth) || 0),
+      provider ?? last?.provider,
+      model ?? last?.model,
+    )
   }
 
   // 闸门判定的唯一实现：纯计算，不改任何状态。
@@ -350,6 +377,15 @@ export class UsageLedger {
     }
 
     const { reserved, finalAnswer } = decision
+    // 记下这次请求的输入估算，作为下一次请求的基线（与账本判定同一把尺子）。
+    this.sessionInputs.set(String(options?.sessionId ?? ''), {
+      inputTokens: Number(decision.inputTokens) || 0,
+      provider: options?.provider,
+      model: options?.model,
+      at: Date.now(),
+    })
+    // 基线已更新：自此刻起的新增上下文属于下一次请求。
+    this.sessionGrowth.set(String(options?.sessionId ?? ''), 0)
     usage.requests += 1
     usage.totalTokens += reserved
     usage.billedTokens += reserved
@@ -372,17 +408,6 @@ export class UsageLedger {
     }
     this.tickets.add(ticket)
     return ticket
-  }
-
-  // 放行的「最终答复」请求若没有产出可见正文（模型又去干活了而不是收尾），
-  // 归还这次机会，让子代理还能再交一次卷；否则正文会随子任务一起丢失。
-  refundFinalAnswer(sessionId) {
-    const entry = this.binding(sessionId)
-    const usage = entry?.record?.usage
-    if (!usage) return false
-    if (usage.finalAnswerGranted !== true) return false
-    usage.finalAnswerGranted = false
-    return true
   }
 
   observe(ticket, value) {
@@ -422,7 +447,14 @@ export class UsageLedger {
       usage.budgetExhausted = Boolean(budget && usage.billedTokens >= budget.maxTotalTokens)
       // 被放行的「最终答复」请求若完全没有产生用量（如上游直接报错），归还这次机会，
       // 让子代理还能再尝试一次交付；一旦产生真实用量就不再归还。
-      if (ticket.finalAnswer === true) usage.finalAnswerGranted = false
+      // 归还次数有上限：否则「上游一直失败」会让同一个机会被无限次放行，白烧额度。
+      if (ticket.finalAnswer === true) {
+        const refunds = Number(usage.finalAnswerRefunds ?? 0)
+        if (refunds < MAX_FINAL_ANSWER_REFUNDS) {
+          usage.finalAnswerRefunds = refunds + 1
+          usage.finalAnswerGranted = false
+        }
+      }
       return
     }
 
