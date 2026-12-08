@@ -574,3 +574,42 @@ test('T-24 空 sessionId 不串键，且会话级估算表会随绑定清理', (
     assert.ok(ledger.bindings.has(key), `会话级增长表必须随绑定一起清理：残留 ${key}`)
   }
 })
+
+test('T-25 网页抓取必须放行：宿主 web_fetch 只接受 url，拦它等于把子代理永久卡死', async () => {
+  const { runtime } = setup()
+  registerChild(runtime, 'child-fetch', exhaustedRecord())
+  const allowed = await runtime.onToolPreExecute(
+    { name: 'web_fetch', arguments: { url: 'https://example.com' }, agent: { session: { id: 'child-fetch' } } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(allowed.kind, 'allow', 'web_fetch 没有长度参数可填，必须放行')
+})
+
+test('T-26 无界搜索按宿主真实参数拦截，且拒绝理由给出的补救条件是可满足的', async () => {
+  const { runtime } = setup()
+  registerChild(runtime, 'child-search', exhaustedRecord())
+  const next = async () => ({ kind: 'allow' })
+  const call = (name, args) => runtime.onToolPreExecute(
+    { name, arguments: args, agent: { session: { id: 'child-search' } } },
+    next,
+  )
+
+  const bareGrep = await call('grep', { pattern: 'TODO' })
+  assert.equal(bareGrep.kind, 'deny', '不带 path 的全工作区 grep 必须拦')
+  assert.match(String(bareGrep.reason), /path/, '拒绝理由必须点名真实存在的参数 path')
+  assert.equal((await call('grep', { pattern: 'TODO', path: 'src' })).kind, 'allow', '带 path 的 grep 必须放行')
+
+  const bareGlob = await call('glob', { pattern: '*.ts' })
+  assert.equal(bareGlob.kind, 'deny', '不带 path 且 pattern 不限定深度的 glob 必须拦')
+  assert.equal((await call('glob', { pattern: 'src/**/*.ts' })).kind, 'allow', 'pattern 带 / 即为限定深度，必须放行')
+  assert.equal((await call('glob', { pattern: '*.ts', path: 'src' })).kind, 'allow', '带 path 的 glob 必须放行')
+  assert.equal((await call('read', { file_path: 'a.md' })).kind, 'allow', '普通 read 不在拦截范围')
+})
+
+test('T-27 主代理执行期间不能驱动终端（terminal_send 是宿主真名）', async () => {
+  const { session, agent, runtime } = setup()
+  await runtime.engine.createPlan(session, agent, '全方位重构插件并验证真实根因', 0, { autoDispatch: false })
+  runtime.engine.record(session).running = true
+  const denied = await runtime.onToolPreExecute({ name: 'terminal_send', agent }, async () => ({ kind: 'allow' }))
+  assert.equal(denied.kind, 'deny')
+})

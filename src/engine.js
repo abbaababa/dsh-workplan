@@ -67,7 +67,9 @@ const ROOT_DENIED_TOOLS_WHILE_RUNNING = new Set([
   'write', 'write_file', 'edit', 'edit_file', 'multi_edit',
   'apply_patch', 'str_replace_editor', 'create_file', 'delete_file', 'notebook_edit',
   'subagent', 'subagent_fork', 'workflow',
-  'enter_worktree', 'exit_worktree', 'terminal_open', 'terminal_write',
+  // 宿主真实工具名核对（dsh-tool-terminal）：写终端的是 terminal_send，不是 terminal_write；
+  // 两个都留着，兼容旧名单，同时堵住真实名字这个口子。
+  'enter_worktree', 'exit_worktree', 'terminal_open', 'terminal_write', 'terminal_send',
 ])
 
 const INLINE_SYNTHETIC_BLOCKS = /<system-reminder\b[\s\S]*?<\/system-reminder>|<skill_content\b[\s\S]*?<\/skill_content>|\[model changed:[^\]]*\]/gi
@@ -1945,22 +1947,29 @@ export class WorkplanEngine {
   }
 
   // 拦截「无界」取数（只禁无界，允许带范围的定向读取）：
-  // 无范围的全局搜索与整页抓取会让子代理每一步都重读海量上下文，是省 token 的最大漏斗之一。
-  // 注意：普通的 read 不在此列——带范围的读取是合法工作方式。
+  // 无范围的全工作区搜索会让子代理每一步都重读海量上下文，是省 token 的最大漏斗之一。
+  //
+  // 名单与参数名按宿主真实工具定义逐个核对过（dsh-tool-fs-search / dsh-tool-web）：
+  //   grep: pattern(必填) / path / include —— path 缺省时等于扫整个工作区，include 只过滤文件名、不缩小目录范围
+  //   glob: pattern(必填) / path          —— pattern 里带 "/" 才是限定深度，否则按文件名全树匹配
+  // 所以：grep 必须给 path；glob 给 path，或 pattern 带 "/"，就算有界。
+  //
+  // 普通 read 不在此列——带 offset/limit 的读取是合法工作方式。
+  // 网页抓取也不在此列：宿主 web_fetch 只接受 url 一个参数，并且自带输出字符上限与截断标记，
+  // 要求它「带长度限制参数」是永远无法满足的条件——那会把子代理的每一次抓取都拒掉并卡死。
   #unboundedToolReason(toolName, rawArguments) {
     const name = String(toolName ?? '').trim().toLowerCase()
     const args = parseToolArgs(rawArguments)
-    if (/^(?:grep|search|ripgrep|glob|find|list_files)$/.test(name)) {
-      const scoped = args.path ?? args.glob ?? args.include ?? args.directory ?? args.dir ?? args.cwd ?? args.pattern_glob
-      if (!scoped) {
-        return '为节省额度，禁止不带范围（path/glob/include）的全局搜索；请指定目录或文件范围后重试。'
+    if (name === 'grep') {
+      if (!args.path) {
+        return '为节省额度，禁止不带 path 的全工作区搜索；请在 path 里指定要搜索的目录或文件后重试。'
       }
       return null
     }
-    if (/^(?:web_fetch|fetch|fetch_url|http_get|browse)$/.test(name)) {
-      const limited = args.maxLength ?? args.limit ?? args.maxChars ?? args.range ?? args.selector ?? args.maxBytes
-      if (!limited) {
-        return '为节省额度，禁止不带长度或范围限制的整页抓取；请指定 maxLength/limit 或只取需要的片段后重试。'
+    if (name === 'glob') {
+      const pattern = String(args.pattern ?? '').trim()
+      if (!args.path && !pattern.includes('/')) {
+        return '为节省额度，禁止不带 path 的全树文件匹配；请在 path 里指定目录，或在 pattern 里带上 "/" 限定深度后重试。'
       }
       return null
     }
