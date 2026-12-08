@@ -6,7 +6,7 @@ import { applyHardeningHeaders, SessionStore, trimPlansPayload, verifyArtifacts 
 import { isReadOnlyContext } from './quality.js'
 import { budgetFor } from './usage.js'
 
-export const ENGINE_REVISION = '7.3.1-clarify-hardening'
+export const ENGINE_REVISION = '7.3.2-delivery-salvage'
 
 // 工具可调预算的硬上限：防止模型把闸门整个关掉。
 const MAX_REQUESTS_CEILING = 96

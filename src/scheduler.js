@@ -187,10 +187,16 @@ export class RequestScheduler {
     let finishedCleanly = false
     let streamFailed = false
     try {
-      ticket = this.usage.begin(options)
+      // 宿主的请求对象是冻结的：这里只做浅拷贝附加子任务维度，绝不改写原对象。
+      const beginOptions = settings.subtaskId ? { ...options, subtaskId: settings.subtaskId } : options
+      ticket = this.usage.begin(beginOptions) ?? this.usage.beginRootShadow(beginOptions)
+      settings.onTicket?.(ticket)
       for await (const chunk of next()) {
         if (chunk?.type === 'usage') {
           this.usage.observe(ticket, chunk.usage)
+        } else if (chunk?.type !== 'finish' && ticket) {
+          // 已经吐出过任何内容：这次请求真的花了钱，结算时不得再按「没发生过」归还。
+          ticket.sawContent = true
         }
         if (chunk?.type === 'finish') {
           const finishKind = chunk.reason?.kind
@@ -227,7 +233,9 @@ export class RequestScheduler {
       }
       throw error
     } finally {
-      this.usage.finish(ticket, { refund: streamFailed && !ticket?.usage })
+      const refund = streamFailed && !ticket?.usage
+      this.usage.finish(ticket, { refund })
+      settings.onSettle?.(ticket, { streamFailed, refund })
       release()
     }
   }
@@ -244,6 +252,25 @@ export class RequestScheduler {
         detail: failureMessage(item.detail),
       })),
       activeBudgetBindings: this.usage.bindings.size,
+      // 7.3.2：在途预留与根侧用量可观测（泄漏看得见，才能证明没有泄漏）。
+      pendingReservations: this.usage.pendingSummary(),
+      rootUsage: (() => {
+        let requests = 0
+        let billedTokens = 0
+        for (const stats of this.usage.rootStats.values()) {
+          requests += Number(stats.requests) || 0
+          billedTokens += Number(stats.billedTokens) || 0
+        }
+        return { requests, billedTokens }
+      })(),
     }
+  }
+
+  // 兜底结算：宿主丢弃迭代器时 stream() 的 finally 不会跑，这里把在途票据一次性结清。
+  dispose() {
+    const settled = this.usage.settleAll({ refund: true })
+    this.queues.clear()
+    this.lastStarted.clear()
+    return settled
   }
 }

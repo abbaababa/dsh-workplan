@@ -61,7 +61,7 @@ test('single-layer dispatch completes with one child and no planner request', as
   assert.equal(ctx.activations[0].agentOptions.reasoningEffort, 'low')
   assert.ok(ctx.activations[0].agentOptions.maxTokens <= 4096)
   assert.ok(!ctx.activations[0].prompt[0].text.includes('phase-0'))
-  assert.equal(runtime.status(session).engineRevision, '7.3.1-clarify-hardening')
+  assert.equal(runtime.status(session).engineRevision, '7.3.2-delivery-salvage')
 })
 
 test('a text-only current model routes tool work to a configured tools-capable free model', async () => {

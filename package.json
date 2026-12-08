@@ -1,6 +1,6 @@
 {
   "name": "dsh-workplan",
-  "version": "7.3.1",
+  "version": "7.3.2",
   "description": "Single-layer evidence-verified workplans with domain-aware quality gates, unified token/request budgets, clarify-first triggering, and adaptive free-model execution.",
   "type": "module",
   "license": "MIT",

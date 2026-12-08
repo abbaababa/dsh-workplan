@@ -1,6 +1,6 @@
-# dsh-workplan 7.3.1
+# dsh-workplan 7.3.2
 
-> **本机唯一可信源码**：`/Users/open/Documents/Stocks/dsh-workplan`（本地标签 `v7.3.1-auditfix2`）。
+> **本机唯一可信源码**：`/Users/open/Documents/Stocks/dsh-workplan`（本地标签 `v7.3.2`）。
 > DSH 的 `web` 与 `headless` 档案都以软链接指向这一份源码；其它位置的同名目录都是历史拷贝，旧的 3.3.2 已移入 `~/.dsh/workplan/archived-versions/`（只移动、未删除）。
 
 面向中文用户的精简说明；完整架构、配置与验证方法见 [README.md](README.md)。

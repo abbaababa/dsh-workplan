@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task progress",
-    "description": "v7.3.1 clarify-gate hardening: no plan before a real user answer, one-time final-answer allowance, salvaged partial results on blocked rows, settled vs in-flight token display, artifact freshness checks and an honest dashboard."
+    "description": "v7.3.2 delivery-channel fix: the last delivery gets a real output budget with tools disabled, per-subtask delivery allowance with one bounded re-arm, salvaged work pushed to the parent agent, no leaked reservations and recoverable usage."
   }
 }

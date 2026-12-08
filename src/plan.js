@@ -780,7 +780,9 @@ export function buildChildPrompt(record, subtask) {
     `交卷格式：请直接在最终回复正文中写出完整详细成果，在末尾输出严格 JSON 证据块：\n${EVIDENCE_MARKER_BEGIN}\n{"status":"done","summary":"实际结果简述","artifacts":[],"acceptance":[{"criterion":"逐项验收原文","result":"pass","evidence":"真实工具结果、退出码或文件依据"}]}\n${EVIDENCE_MARKER_END}`,
     '产物要求：artifacts 只填本次子任务真实写出或更新过的文件路径；只读核对类任务没有新产物就留空数组。',
     '预算规则：一旦系统提示你的执行额度即将用尽，立即停止继续取数与调用工具，只用已收集的真实证据写出最终结论与证据块——中途被掐断等于全部成果丢失。',
-    `用户原始要求（只读锚点）：\n${truncateStringIdempotent(String(record.plan?.originalRequest ?? ''), 6000)}`,
+    `用户原始要求（只读锚点）：\n${truncateStringIdempotent(String(record.plan?.originalRequest ?? ''), 1500)}`,
+    // 证据外置：原始输出写进文件，正文只引用路径与关键行号（只读子任务不写文件，故不提示）。
+    ...(readOnly ? [] : [`证据外置：工具原始输出请写入 ${record.plan?.cwd || '.'}/.wp-evidence/${subtask.id}.md，最终答复只引用该文件路径与关键行号，不要把整段原始输出贴进正文。`]),
   ].join('\n\n')
 
   const dependencies = (subtask.dependsOn ?? [])
@@ -788,6 +790,8 @@ export function buildChildPrompt(record, subtask) {
     .filter(Boolean)
     .map((row) => {
       const body = row.report || row.summary || row.error || row.status
+      // 上游报告必须完整传给下游（既有断言钉死「3500 字报告要能交接」）：
+      // 这里保持 4500 字上限，不再压缩；省 token 改由原始要求与证据块承担。
       return `${row.subtaskId}: ${truncateStringIdempotent(body, 4500)}`
     })
     .join('\n\n')
@@ -803,7 +807,7 @@ export function buildChildPrompt(record, subtask) {
         const def = allRows.find((item) => item.id === row.subtaskId)
         return def?.kind === 'review' || row.subtaskId === subtask.reviewSubtaskId
       })
-      .map((row) => `${row.subtaskId} 复盘结论：${truncateStringIdempotent([row.summary, row.error].filter(Boolean).join('｜'), 1800)}`)
+      .map((row) => `${row.subtaskId} 复盘结论：${truncateStringIdempotent([row.summary, row.error].filter(Boolean).join('｜'), 900)}`)
       .filter(Boolean)
       .join('\n')
     : ''
@@ -836,6 +840,35 @@ export function buildChildPrompt(record, subtask) {
   ].filter(Boolean).join('\n\n')
 
   return `${staticPrefix}\n\n${dynamicTail}`
+}
+
+// 截断后的「续写」提示词：不再从零重跑整个子任务（那会把全部上下文再付一次费），
+// 只让同一个子任务把结论与证据块补完。
+export function buildContinuationPrompt(record, subtask) {
+  const review = subtask.kind === 'review' || subtask.kind === 'recheck'
+  const readOnly = record.plan?.readOnly === true || subtask.readOnly === true || review
+  const allRows = allSubtasks(record.plan)
+  const evidenceIds = review
+    ? allRows
+      .filter((item) => item.id !== subtask.id && item.kind !== 'review' && item.kind !== 'recheck')
+      .map((item) => item.id)
+    : (subtask.dependsOn ?? [])
+  const evidenceBlock = evidenceIds.length ? compactEvidence(record, evidenceIds) : ''
+
+  return [
+    `工作目录：${record.plan?.cwd || '未知'}`,
+    '续写模式：上一次回复在输出长度上限处被截断。本次只补写「最终结论 + 证据块」，不要重述已经写过的内容，也不要重新执行已经完成的取数或命令。',
+    `交卷格式：请在本条回复正文里写出最终结论，并在末尾输出严格 JSON 证据块：\n${EVIDENCE_MARKER_BEGIN}\n{"status":"done","summary":"实际结果简述","artifacts":[],"acceptance":[{"criterion":"逐项验收原文","result":"pass","evidence":"真实工具结果、退出码或文件依据"}]}\n${EVIDENCE_MARKER_END}`,
+    review
+      ? '当前角色：独立复盘子代理。只读核对原始要求、实际结果与真实工具证据；发现遗漏或错误明确列出，不得修改文件。'
+      : readOnly
+        ? '当前角色：只读调研分析子代理。全程只读核实真实数据与证据，严禁创建或修改任何文件。'
+        : '当前角色：直接执行子代理。直接完成下述子任务并核验真实结果。',
+    `子任务：${subtask.id} ${subtask.title}`,
+    `目标：${subtask.objective}`,
+    `验收：${(subtask.acceptance ?? []).join('；')}`,
+    evidenceBlock ? `真实工具证据：\n${evidenceBlock}` : '',
+  ].filter(Boolean).join('\n\n')
 }
 
 export function outputText(output) {

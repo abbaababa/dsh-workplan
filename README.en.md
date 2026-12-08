@@ -1,6 +1,6 @@
-# dsh-workplan 7.3.1
+# dsh-workplan 7.3.2
 
-> **Single source of truth on this machine**: `/Users/open/Documents/Stocks/dsh-workplan` (local tag `v7.3.1-auditfix2`).
+> **Single source of truth on this machine**: `/Users/open/Documents/Stocks/dsh-workplan` (local tag `v7.3.2`).
 > Both the `web` and `headless` DSH profiles symlink to this checkout; the older 3.3.2 copy was moved (not deleted) into `~/.dsh/workplan/archived-versions/`.
 
 A single-layer, evidence-verified workplan planner and executor for DeepSeek Harness (DSH), with domain-aware quality gates, unified request/token budgets, and a live Task progress dashboard.

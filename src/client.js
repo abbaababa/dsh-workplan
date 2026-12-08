@@ -49,6 +49,7 @@ window.__ModuleLoader__.load({
                 truncatedCount: '另有 {n} 个更早的任务计划未展示。',
                 droppedEvents: '为保持响应速度，已合并或丢弃 {n} 条历史进度事件；最新状态不受影响。',
                 salvaged: '已保留 {n} 条工具证据',
+                salvagedFiles: '已抢救产物线索 {n} 个',
                 artifactsOmitted: '另有 {n} 个产物未核验（超出单次核验上限）',
                 artifactOutside: '工作目录之外',
                 budgetExhausted: '预算已耗尽',
@@ -165,6 +166,7 @@ window.__ModuleLoader__.load({
                 truncatedCount: '{n} earlier workplans are not shown.',
                 droppedEvents: '{n} history events were merged or dropped to keep responses fast; the latest state is unaffected.',
                 salvaged: '{n} tool evidence items preserved',
+                salvagedFiles: '{n} salvaged file hints',
                 artifactsOmitted: '{n} more artifacts were not verified (per-run cap)',
                 artifactOutside: 'outside working directory',
                 budgetExhausted: 'budget exhausted',
@@ -943,7 +945,10 @@ window.__ModuleLoader__.load({
                     status?.routedModel ? h('span', { className: 'dsh-wp-pill dsh-wp-pill--model', title: status.routedModel }, status.routedModel) : null,
                     verify ? h('span', { className: `dsh-wp-pill${verify.verified ? ' dsh-wp-pill--verified' : ''}` }, verify.text) : null,
                     safeNumber(status?.outputRetryCount) > 0 ? h('span', { className: 'dsh-wp-pill dsh-wp-pill--warn' }, t('outputRetry')) : null,
-                    safeNumber(status?.partial?.evidenceCount) > 0 ? h('span', { className: 'dsh-wp-pill dsh-wp-pill--warn' }, t('salvaged', { n: formatCount(status.partial.evidenceCount) })) : null),
+                    safeNumber(status?.partial?.evidenceCount) > 0 ? h('span', { className: 'dsh-wp-pill dsh-wp-pill--warn' }, t('salvaged', { n: formatCount(status.partial.evidenceCount) })) : null,
+                    Array.isArray(status?.partial?.artifactRefs) && status.partial.artifactRefs.length > 0
+                        ? h('span', { className: 'dsh-wp-pill dsh-wp-pill--warn' }, t('salvagedFiles', { n: formatCount(status.partial.artifactRefs.length) }))
+                        : null),
                 activePct !== null ? h('div', { className: 'dsh-wp-task-progress', 'aria-hidden': 'true' },
                     h('i', { style: { width: `${activePct}%` } })) : null,
                 !status?.summary && subtask?.objective && (phase === 'pending' || phase === 'in_progress')

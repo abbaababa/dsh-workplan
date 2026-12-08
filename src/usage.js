@@ -9,6 +9,37 @@ export const TASK_BUDGETS = Object.freeze({
 const CACHE_READ_BILLING_WEIGHT = 0.15
 // 「最后一次交付」的机会最多归还一次：保证「总共只放行一次」的语义不被绕过。
 const MAX_FINAL_ANSWER_REFUNDS = 1
+// 7.3.2：「被放行、产生了用量、但没写出任何可见正文」时允许有界补发一次。
+// 这是独立于上面归还通道的新旁路（finalAnswerRearms），封顶 1 次，绝不放松总硬上限。
+const MAX_FINAL_ANSWER_REARMS = 1
+// 在途票据超过这个时长仍未结算（宿主丢弃了迭代器、finally 没跑）：按「已花掉」保守结算，
+// 只清零在途登记、绝不归还额度，避免插件重载后超发。
+const TICKET_TTL_MS = 10 * 60 * 1000
+// 交付请求的输出额度区间：给模型足够的纸笔把结论写完，又不让它把最后一次机会拿去长篇取数。
+export const DELIVERY_OUTPUT_MIN = 1024
+export const DELIVERY_OUTPUT_MAX = 4096
+// 普通请求至少要有这么多输出额度才值得发；不足时改走交付通道，交付也付不起就直接拒绝。
+export const MIN_NORMAL_OUTPUT = 512
+// 缓存/估算统计的时间窗：超过它就重新累计，避免很久以前的一次异常把系数永久带偏。
+const PRICE_WINDOW_MS = 30 * 60 * 1000
+
+// 执行份额按子任务分配：单个子任务有独立份额与下限，避免一个子代理吃光全计划的执行池。
+// 口径：执行池 / 执行类子任务数，且任何单个子任务都不得被压到执行池的一半以下（避免切得过碎）。
+// 只在带 subtaskId 时生效；不带时保持原有的计划级语义（既有断言依赖它）。
+export function subtaskShareFor(record, subtaskId) {
+  const budget = record?.budget
+  if (!budget || !subtaskId) return { limit: 0, used: 0, remaining: 0, count: 1 }
+  const pool = Math.max(0, (Number(budget.maxTotalTokens) || 0)
+    - (Number(budget.rootReserveTokens) || 0)
+    - activeReviewReserve(budget))
+  const subtasks = record?.plan?.stages?.[0]?.subtasks
+  const count = Array.isArray(subtasks)
+    ? Math.max(1, subtasks.filter((item) => item?.kind !== 'review' && item?.kind !== 'recheck').length)
+    : 1
+  const limit = Math.max(Math.floor(pool / count), Math.floor(pool * 0.5))
+  const used = Number(record?.usage?.subtaskUsage?.[subtaskId]?.billedTokens ?? 0) || 0
+  return { limit, used, remaining: Math.max(0, limit - used), count }
+}
 
 // 复盘预留的动态值：复盘行确实跑不起来时（依赖失败、从未启动），
 // 这部分额度对谁都没有意义，应当还给执行者；引擎用 activeReviewReserveTokens 控制。
@@ -61,6 +92,19 @@ function normalizeRole(role) {
   return raw || 'root'
 }
 
+// 交付预留：从「执行份额」里先留出「够交一次卷」的钱，让普通请求永远侵占不到它。
+// 口径（待真实任务校准）：2 ×（下一次输入成本估算 + 交付输出下限）与执行份额 5% 取大者。
+// 注意：账本闸门（#evaluate）不因预留而收紧——既有断言钉死「份额恰好用尽必须放行」；
+// 预留只用于引擎提前进入收尾模式与限制普通请求的输出上限。
+export function deliveryReserveTokens(record, nextInputCost = 0) {
+  const budget = record?.budget
+  if (!budget) return 0
+  const total = Number(budget.maxTotalTokens) || 0
+  const executionShare = Math.max(0, total - (Number(budget.rootReserveTokens) || 0) - activeReviewReserve(budget))
+  const base = Math.max(0, Number(nextInputCost) || 0) + DELIVERY_OUTPUT_MIN
+  return Math.max(Math.ceil(base * 2), Math.floor(executionShare * 0.05))
+}
+
 export function budgetFor(complexity = 'standard', overrides = {}) {
   const tier = TASK_BUDGETS[complexity] ? complexity : 'standard'
   const base = TASK_BUDGETS[tier]
@@ -107,6 +151,14 @@ export function emptyUsage() {
     budgetExhausted: false,
     finalAnswerGranted: false,
     finalAnswerRefunds: 0,
+    // 7.3.2：交付机会按子任务隔离（避免一个子代理吃掉全计划唯一的机会），
+    // 并允许「有用量但零可见正文」时有界补发一次。
+    finalAnswerRearms: 0,
+    subtaskUsage: {},
+    subtaskFinalAnswer: {},
+    // 在途预留（尚未结算的票据）总额：泄漏可观测、重载可对账。
+    pendingReservations: 0,
+    reconciledReservations: 0,
   }
 }
 
@@ -150,6 +202,11 @@ export class UsageLedger {
     // 每个会话自上一次请求以来新增的上下文量（助手输出 + 工具结果）：
     // 「上次实际成本 + 本轮增量」才能和账本的判定用同一把尺子。
     this.sessionGrowth = new Map()
+    // 根/协调角色的用量只统计、不占额度：用于解释「宿主显示的用量 vs 插件账本」的差口。
+    this.rootStats = new Map()
+    // 统计分桶按「计划记录 + provider/model」隔离：不同计划的缓存表现互不污染。
+    this.recordIds = new WeakMap()
+    this.recordSeq = 0
   }
 
   // 记录一次上下文增长（助手正文、工具调用参数、工具结果）。
@@ -169,6 +226,8 @@ export class UsageLedger {
     const normalizedRole = normalizeRole(role)
     this.bindings.delete(key)
     this.bindings.set(key, { record, role: normalizedRole, attachedAt: Date.now() })
+    // 重载对账：本地已无票据却仍挂着在途预留时，按「已花掉」保守清零（不归还、不超发）。
+    this.reconcilePending(record)
     if (this.bindings.size > 500) this.prune(200)
   }
 
@@ -201,6 +260,13 @@ export class UsageLedger {
       removed += 1
     }
 
+    // 会话级估算表跟着绑定一起清理，避免无界增长。
+    for (const map of [this.sessionInputs, this.sessionGrowth]) {
+      for (const key of [...map.keys()]) {
+        if (!this.bindings.has(key)) map.delete(key)
+      }
+    }
+
     return removed
   }
 
@@ -214,14 +280,25 @@ export class UsageLedger {
     return entry.record.budget ?? budgetFor(entry.record.plan?.complexity)
   }
 
-  #priceKey(provider, model) {
-    return `${String(provider ?? '').toLowerCase()}/${String(model ?? '').toLowerCase()}`
+  #priceKey(provider, model, record) {
+    const scope = record ? this.#recordScope(record) : 'global'
+    return `${scope}|${String(provider ?? '').toLowerCase()}/${String(model ?? '').toLowerCase()}`
+  }
+
+  #recordScope(record) {
+    let id = this.recordIds.get(record)
+    if (!id) {
+      this.recordSeq += 1
+      id = `r${this.recordSeq}`
+      this.recordIds.set(record, id)
+    }
+    return id
   }
 
   // 命中缓存的上下文按 0.15 计费：估算必须与实际结算（finish 里的公式）用同一把尺子，
   // 否则会把「已经打过折的历史」和「按全价估算的下一次」相加，提前掐死子代理。
-  cacheFactor(provider, model) {
-    const stats = this.priceStats.get(this.#priceKey(provider, model))
+  cacheFactor(provider, model, record) {
+    const stats = this.priceStats.get(this.#priceKey(provider, model, record))
     if (!stats) return 1
     const context = stats.inputTokens + stats.cacheReadTokens
     if (context <= 0) return 1
@@ -229,36 +306,61 @@ export class UsageLedger {
     return ratio * CACHE_READ_BILLING_WEIGHT + (1 - ratio)
   }
 
-  estimateInputCost(inputTokens, provider, model) {
+  estimateInputCost(inputTokens, provider, model, record) {
     const tokens = Math.max(0, Number(inputTokens) || 0)
-    return Math.max(0, Math.ceil(tokens * this.cacheFactor(provider, model)))
+    const stats = this.priceStats.get(this.#priceKey(provider, model, record))
+    const inflation = stats && Number.isFinite(stats.inflation) ? stats.inflation : 1
+    return Math.max(0, Math.ceil(tokens * this.cacheFactor(provider, model, record) * inflation))
   }
 
-  #recordPrice(provider, model, usage) {
+  #recordPrice(provider, model, usage, estimatedInputTokens = 0, record = null) {
     if (!usage) return
-    const key = this.#priceKey(provider, model)
-    const stats = this.priceStats.get(key) ?? { inputTokens: 0, cacheReadTokens: 0, contextTokens: 0, requests: 0 }
+    const key = this.#priceKey(provider, model, record)
+    const now = Date.now()
+    let stats = this.priceStats.get(key)
+    // 超出时间窗就重新累计：旧数据不再影响当前估算。
+    if (stats && Number.isFinite(stats.windowStart) && now - stats.windowStart > PRICE_WINDOW_MS) stats = null
+    stats ??= { inputTokens: 0, cacheReadTokens: 0, requests: 0, inflation: 1, windowStart: now }
+    stats.windowStart ??= now
     stats.inputTokens += nonNegativeInt(usage.inputTokens)
     stats.cacheReadTokens += nonNegativeInt(usage.cacheReadTokens)
     stats.requests += 1
-    // 最近一次请求的上下文规模：下一次请求的输入成本按它估算。
-    stats.contextTokens = nonNegativeInt(usage.inputTokens) + nonNegativeInt(usage.cacheReadTokens)
+    // 估算校准系数：实际上下文 / 估算上下文，只上浮、封顶 1.6。
+    // 估算为 0（拿不到 messages）时不更新：否则一次「估算 0、实际百万」就把系数永久顶到上限。
+    const estimated = Math.floor(Number(estimatedInputTokens) || 0)
+    if (estimated > 0) {
+      const actualContext = nonNegativeInt(usage.inputTokens)
+        + nonNegativeInt(usage.cacheReadTokens)
+        + nonNegativeInt(usage.cacheWriteTokens)
+      if (actualContext > 0) {
+        const ratio = Math.min(1.6, Math.max(1, actualContext / estimated))
+        stats.inflation = Math.max(Number(stats.inflation) || 1, ratio)
+      }
+    }
     this.priceStats.set(key, stats)
   }
 
   // 在拿不到 messages 的地方（宿主 agent/request 事件只带 agent/turn/step）估算下一次输入成本。
   // 口径必须与账本一致：上一次请求的输入估算 + 本轮新增的上下文量，
   // 再按同一套缓存折算系数换算成成本；否则引擎给出的输出上限会把请求顶出剩余份额。
-  estimateNextInputCost(sessionId, provider, model) {
-    const last = this.sessionInputs.get(String(sessionId ?? ''))
+  // 下一次请求的输入规模（未折算）：上一次请求的输入估算 + 本轮新增的上下文量。
+  estimateNextInputTokens(sessionId) {
+    const key = String(sessionId ?? '')
+    if (!key) return 0
+    const last = this.sessionInputs.get(key)
     const base = Number(last?.inputTokens) || 0
-    if (base <= 0) return 0
-    const growth = this.sessionGrowth.get(String(sessionId ?? '')) ?? 0
-    return this.estimateInputCost(
-      base + Math.max(0, Number(growth) || 0),
-      provider ?? last?.provider,
-      model ?? last?.model,
-    )
+    const growth = this.sessionGrowth.get(key) ?? 0
+    return Math.max(0, base + Math.max(0, Number(growth) || 0))
+  }
+
+  estimateNextInputCost(sessionId, provider, model) {
+    const key = String(sessionId ?? '')
+    if (!key) return 0
+    const last = this.sessionInputs.get(key)
+    const tokens = this.estimateNextInputTokens(key)
+    if (tokens <= 0) return 0
+    const record = this.binding(key)?.record ?? null
+    return this.estimateInputCost(tokens, provider ?? last?.provider, model ?? last?.model, record)
   }
 
   // 闸门判定的唯一实现：纯计算，不改任何状态。
@@ -278,9 +380,22 @@ export class UsageLedger {
     const roleTokens = usage.roleTokens ?? {}
     const roleBilledTokens = usage.roleBilledTokens ?? {}
 
-    const inputTokens = estimateMessagesTokens(options?.messages, options?.tools, options?.system)
-    const output = Math.max(1, Math.floor(Number(options?.maxTokens) || budget.maxOutputTokens))
-    const inputCost = this.estimateInputCost(inputTokens, options?.provider, options?.model)
+    const subtaskId = typeof options?.subtaskId === 'string' && options.subtaskId.trim()
+      ? options.subtaskId.trim()
+      : null
+    // 调用方（引擎在 agent/pre-step 预判时）拿不到真实 messages，可显式给出输入估算。
+    const explicitInput = Number(options?.inputTokens)
+    const inputTokens = Number.isFinite(explicitInput) && explicitInput >= 0
+      ? Math.floor(explicitInput)
+      : estimateMessagesTokens(options?.messages, options?.tools, options?.system)
+    // 显式传入的 0 必须按 0 语义处理，而不是当成「没指定」：
+    // 否则引擎给 0、账本按 maxOutputTokens 预留，同一笔账在两处算出两个数字。
+    const hasExplicitOutput = options?.maxTokens !== undefined && options?.maxTokens !== null
+      && Number.isFinite(Number(options.maxTokens))
+    const output = hasExplicitOutput
+      ? Math.max(1, Math.floor(Number(options.maxTokens)))
+      : Math.max(1, Math.floor(Number(budget.maxOutputTokens) || 1))
+    const inputCost = this.estimateInputCost(inputTokens, options?.provider, options?.model, record)
     const reserved = inputCost + output
 
     if (usage.requests + 1 > budget.maxRequests) {
@@ -321,16 +436,27 @@ export class UsageLedger {
       const executionLimit = budget.maxTotalTokens
         - (budget.rootReserveTokens ?? 0)
         - activeReviewReserve(budget)
-      if (executionUsed + reserved > executionLimit) {
+      // 子任务自己的份额（仅在带 subtaskId 时生效）：一个子代理超额不影响其他子任务。
+      const subtaskShare = subtaskId ? subtaskShareFor(record, subtaskId) : null
+      const subtaskExceeded = Boolean(subtaskShare && subtaskShare.limit > 0 && subtaskShare.used + reserved > subtaskShare.limit)
+      if (executionUsed + reserved > executionLimit || subtaskExceeded) {
         // 「最后一次交付」放行：执行份额已用完、但总硬上限仍够，且子代理已经产出过真实工作
         // （usage.requests > 0）时，恰好放行一次，让它把已收集的成果写成最终答复；
         // 否则这些成果会被整段丢弃。放行后继续拒绝，杜绝循环；总硬上限永不放松。
         const withinHardCap = currentBilled + reserved <= budget.maxTotalTokens
-        const hasPriorWork = usage.requests > 0
-        if (withinHardCap && hasPriorWork && usage.finalAnswerGranted !== true) {
+        // 机会下沉到子任务维度：带 subtaskId 时只看这个子任务自己有没有既往工作、
+        // 它自己的机会有没有被用掉；不带时保持原有的计划级语义（既有断言依赖它）。
+        const subtaskState = subtaskId ? usage.subtaskUsage?.[subtaskId] : null
+        const hasPriorWork = subtaskId
+          ? (subtaskState ? Number(subtaskState.requests) > 0 : Number(usage.requests) > 0)
+          : Number(usage.requests) > 0
+        const alreadyGranted = subtaskId
+          ? usage.subtaskFinalAnswer?.[subtaskId]?.granted === true
+          : usage.finalAnswerGranted === true
+        if (withinHardCap && hasPriorWork && !alreadyGranted) {
           finalAnswer = true
         } else {
-          const exhaustedNote = usage.finalAnswerGranted === true ? '最终答复机会已用完；' : ''
+          const exhaustedNote = alreadyGranted ? '最终答复机会已用完；' : ''
           return {
             allowed: false,
             code: 'EXECUTION_SHARE',
@@ -340,7 +466,7 @@ export class UsageLedger {
       }
     }
 
-    return { allowed: true, role, reserved, inputTokens, inputCost, output, finalAnswer }
+    return { allowed: true, role, reserved, inputTokens, inputCost, output, finalAnswer, subtaskId }
   }
 
   // 预检：不改变任何状态地复算一次闸门判定。
@@ -350,6 +476,7 @@ export class UsageLedger {
   }
 
   begin(options) {
+    this.#sweepStaleTickets()
     const entry = this.binding(options?.sessionId)
     if (!entry) return null
 
@@ -376,16 +503,20 @@ export class UsageLedger {
       throw createBudgetError(decision.message, usage, budget)
     }
 
-    const { reserved, finalAnswer } = decision
-    // 记下这次请求的输入估算，作为下一次请求的基线（与账本判定同一把尺子）。
-    this.sessionInputs.set(String(options?.sessionId ?? ''), {
-      inputTokens: Number(decision.inputTokens) || 0,
-      provider: options?.provider,
-      model: options?.model,
-      at: Date.now(),
-    })
-    // 基线已更新：自此刻起的新增上下文属于下一次请求。
-    this.sessionGrowth.set(String(options?.sessionId ?? ''), 0)
+    const { reserved, finalAnswer, subtaskId } = decision
+    const sessionKey = String(options?.sessionId ?? '')
+    // 空 sessionId 不再与其它缺键请求共用同一个 '' 桶（那会让所有无会话请求共用一条基线）。
+    if (sessionKey) {
+      // 记下这次请求的输入估算，作为下一次请求的基线（与账本判定同一把尺子）。
+      this.sessionInputs.set(sessionKey, {
+        inputTokens: Number(decision.inputTokens) || 0,
+        provider: options?.provider,
+        model: options?.model,
+        at: Date.now(),
+      })
+      // 基线已更新：自此刻起的新增上下文属于下一次请求。
+      this.sessionGrowth.set(sessionKey, 0)
+    }
     usage.requests += 1
     usage.totalTokens += reserved
     usage.billedTokens += reserved
@@ -395,6 +526,17 @@ export class UsageLedger {
     usage.roleBilledTokens[role] = roleBilled + reserved
     usage.source = usage.actualUsageRequests ? 'mixed' : 'estimated'
     if (finalAnswer) usage.finalAnswerGranted = true
+    // 在途预留显式登记：泄漏可观测、重载可对账（结算时在 finish 里扣减）。
+    usage.pendingReservations = (Number(usage.pendingReservations) || 0) + reserved
+
+    let subtaskEntry = null
+    if (subtaskId) {
+      subtaskEntry = this.#subtaskUsage(usage, subtaskId)
+      subtaskEntry.requests += 1
+      subtaskEntry.reservedTokens += reserved
+      subtaskEntry.billedTokens += reserved
+      if (finalAnswer) this.#subtaskFinalAnswer(usage, subtaskId).granted = true
+    }
 
     const ticket = {
       record,
@@ -403,11 +545,150 @@ export class UsageLedger {
       usage: null,
       settled: false,
       finalAnswer,
+      subtaskId: subtaskId ?? null,
+      estimatedInputTokens: Number(decision.inputTokens) || 0,
+      createdAt: Date.now(),
+      sawContent: false,
+      shadow: false,
       provider: options?.provider,
       model: options?.model,
     }
     this.tickets.add(ticket)
     return ticket
+  }
+
+  // 根/协调角色：只统计、不占额度（绝不写入 record.usage），返回一张「影子票据」。
+  beginRootShadow(options) {
+    const entry = this.binding(options?.sessionId)
+    if (!entry) return null
+    const ticket = {
+      record: entry.record,
+      role: normalizeRole(entry.role),
+      reserved: 0,
+      usage: null,
+      settled: false,
+      finalAnswer: false,
+      subtaskId: null,
+      estimatedInputTokens: 0,
+      createdAt: Date.now(),
+      sawContent: false,
+      shadow: true,
+      provider: options?.provider,
+      model: options?.model,
+    }
+    this.tickets.add(ticket)
+    return ticket
+  }
+
+  #recordRootUsage(ticket) {
+    const actual = ticket.usage
+    if (!actual) return
+    const stats = this.rootStats.get(ticket.record) ?? {
+      requests: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0,
+      cacheReadTokens: 0, cacheWriteTokens: 0, billedTokens: 0,
+    }
+    stats.requests += 1
+    stats.inputTokens += nonNegativeInt(actual.inputTokens)
+    stats.outputTokens += nonNegativeInt(actual.outputTokens)
+    stats.reasoningTokens += nonNegativeInt(actual.reasoningTokens)
+    stats.cacheReadTokens += nonNegativeInt(actual.cacheReadTokens)
+    stats.cacheWriteTokens += nonNegativeInt(actual.cacheWriteTokens)
+    stats.billedTokens += nonNegativeInt(actual.inputTokens)
+      + Math.max(nonNegativeInt(actual.outputTokens), nonNegativeInt(actual.reasoningTokens))
+      + nonNegativeInt(actual.cacheWriteTokens)
+      + Math.ceil(nonNegativeInt(actual.cacheReadTokens) * CACHE_READ_BILLING_WEIGHT)
+    this.rootStats.set(ticket.record, stats)
+  }
+
+  rootUsageFor(record) {
+    const stats = this.rootStats.get(record)
+    return stats ? { ...stats } : null
+  }
+
+  #subtaskUsage(usage, subtaskId) {
+    usage.subtaskUsage ??= {}
+    const entry = usage.subtaskUsage[subtaskId] ?? { requests: 0, reservedTokens: 0, billedTokens: 0 }
+    usage.subtaskUsage[subtaskId] = entry
+    return entry
+  }
+
+  #subtaskFinalAnswer(usage, subtaskId) {
+    usage.subtaskFinalAnswer ??= {}
+    const entry = usage.subtaskFinalAnswer[subtaskId] ?? { granted: false, refunds: 0, rearms: 0 }
+    usage.subtaskFinalAnswer[subtaskId] = entry
+    return entry
+  }
+
+  // 「被放行、有用量、但零可见正文」时的有界补发：独立计数（finalAnswerRearms），封顶 1 次。
+  // 不触碰既有的归还通道（MAX_FINAL_ANSWER_REFUNDS / 零用量才归还 / finalAnswerGranted 置位清除）。
+  rearmFinalAnswer(record, subtaskId = null) {
+    const usage = record?.usage
+    if (!usage) return { ok: false, reason: 'NO_USAGE' }
+    const planRearms = Number(usage.finalAnswerRearms ?? 0)
+    if (planRearms >= MAX_FINAL_ANSWER_REARMS) return { ok: false, reason: 'REARM_LIMIT' }
+    if (subtaskId) {
+      const entry = this.#subtaskFinalAnswer(usage, subtaskId)
+      if (Number(entry.rearms ?? 0) >= MAX_FINAL_ANSWER_REARMS) return { ok: false, reason: 'REARM_LIMIT' }
+      entry.rearms = Number(entry.rearms ?? 0) + 1
+      entry.granted = false
+    }
+    usage.finalAnswerRearms = planRearms + 1
+    return { ok: true, rearms: usage.finalAnswerRearms }
+  }
+
+  // 兜底结算：宿主丢弃迭代器时 finally 不会跑，这里把在途票据一次性结清。
+  // 有实测用量 → 保留；没有 → 归还（且必须没产出过任何内容）。
+  settleAll(options = {}) {
+    const refund = options.refund !== false
+    let settled = 0
+    let refunded = 0
+    let tokens = 0
+    for (const ticket of [...this.tickets]) {
+      if (!ticket || ticket.settled) continue
+      const canRefund = refund && !ticket.usage && ticket.sawContent !== true && ticket.shadow !== true
+      this.finish(ticket, { refund: canRefund })
+      settled += 1
+      tokens += Number(ticket.reserved) || 0
+      if (canRefund) refunded += 1
+    }
+    return { settled, refunded, tokens }
+  }
+
+  // 重载对账：账本重建后，本地已没有任何票据，却还挂着在途预留 →
+  // 按「已经花掉」保守处理（只清零登记、绝不归还），宁可额度偏紧也不超发。
+  reconcilePending(record) {
+    const usage = record?.usage
+    if (!usage) return { reconciled: 0 }
+    const pending = Number(usage.pendingReservations) || 0
+    if (pending <= 0) return { reconciled: 0 }
+    for (const ticket of this.tickets) {
+      if (ticket?.record === record && ticket.settled !== true) return { reconciled: 0 }
+    }
+    usage.pendingReservations = 0
+    usage.reconciledReservations = (Number(usage.reconciledReservations) || 0) + pending
+    return { reconciled: pending }
+  }
+
+  pendingSummary() {
+    let count = 0
+    let tokens = 0
+    for (const ticket of this.tickets) {
+      if (ticket?.shadow === true || ticket?.settled === true) continue
+      count += 1
+      tokens += Number(ticket.reserved) || 0
+    }
+    return { count, tokens }
+  }
+
+  // 陈旧票据清扫：超过 TTL 仍未结算的票据按「已花掉」保守结算，避免无限期占着在途预留。
+  #sweepStaleTickets() {
+    const now = Date.now()
+    for (const ticket of [...this.tickets]) {
+      if (!ticket || ticket.settled) continue
+      const createdAt = Number(ticket.createdAt) || now
+      if (now - createdAt <= TICKET_TTL_MS) continue
+      this.finish(ticket, { refund: false })
+    }
   }
 
   observe(ticket, value) {
@@ -427,14 +708,27 @@ export class UsageLedger {
     ticket.settled = true
     this.tickets.delete(ticket)
 
+    // 根/协调角色只统计、不占额度（绝不写入 record.usage）。
+    if (ticket.shadow === true) {
+      this.#recordRootUsage(ticket)
+      return
+    }
+
     const usage = ticket.record?.usage
     const budget = ticket.record?.budget
+    if (usage) {
+      usage.pendingReservations = Math.max(0, (Number(usage.pendingReservations) || 0) - (Number(ticket.reserved) || 0))
+    }
     if (!usage) return
 
     usage.roleTokens ??= {}
     usage.roleBilledTokens ??= { ...usage.roleTokens }
+    const subtaskId = ticket.subtaskId ?? null
+    const subtask = subtaskId ? this.#subtaskUsage(usage, subtaskId) : null
 
-    if (!ticket.usage && options?.refund === true) {
+    // 归还条件收紧：必须「没有任何 usage 块」且「流在产出任何内容之前就结束」。
+    // 只要已经吐出过正文或工具调用，就说明这次请求真的花了钱，不能再当没发生过。
+    if (!ticket.usage && options?.refund === true && ticket.sawContent !== true) {
       usage.requests = Math.max(0, usage.requests - 1)
       usage.totalTokens = Math.max(0, usage.totalTokens - ticket.reserved)
       usage.billedTokens = Math.max(0, (usage.billedTokens ?? usage.totalTokens) - ticket.reserved)
@@ -448,11 +742,24 @@ export class UsageLedger {
       // 被放行的「最终答复」请求若完全没有产生用量（如上游直接报错），归还这次机会，
       // 让子代理还能再尝试一次交付；一旦产生真实用量就不再归还。
       // 归还次数有上限：否则「上游一直失败」会让同一个机会被无限次放行，白烧额度。
+      if (subtask) {
+        subtask.requests = Math.max(0, subtask.requests - 1)
+        subtask.reservedTokens = Math.max(0, subtask.reservedTokens - ticket.reserved)
+        subtask.billedTokens = Math.max(0, subtask.billedTokens - ticket.reserved)
+      }
       if (ticket.finalAnswer === true) {
         const refunds = Number(usage.finalAnswerRefunds ?? 0)
         if (refunds < MAX_FINAL_ANSWER_REFUNDS) {
           usage.finalAnswerRefunds = refunds + 1
           usage.finalAnswerGranted = false
+        }
+        if (subtaskId) {
+          const entry = this.#subtaskFinalAnswer(usage, subtaskId)
+          const subRefunds = Number(entry.refunds ?? 0)
+          if (subRefunds < MAX_FINAL_ANSWER_REFUNDS) {
+            entry.refunds = subRefunds + 1
+            entry.granted = false
+          }
         }
       }
       return
@@ -462,8 +769,11 @@ export class UsageLedger {
       const actual = ticket.usage
       const componentTotal = actual.inputTokens + actual.outputTokens + actual.cacheReadTokens + actual.cacheWriteTokens
       const exactTotal = actual.totalTokens || componentTotal
+      // 推理 token 不得被漏算：多数供应商把它算在 output 里（取较大者即可，不重复计）；
+      // 若供应商把它单列且大于 output，也不会低估。系数待真实任务校准。
+      const billedOutput = Math.max(actual.outputTokens, actual.reasoningTokens)
       const billedTotal = componentTotal > 0
-        ? actual.inputTokens + actual.outputTokens + actual.cacheWriteTokens + Math.ceil(actual.cacheReadTokens * CACHE_READ_BILLING_WEIGHT)
+        ? actual.inputTokens + billedOutput + actual.cacheWriteTokens + Math.ceil(actual.cacheReadTokens * CACHE_READ_BILLING_WEIGHT)
         : exactTotal
 
       usage.totalTokens = Math.max(0, usage.totalTokens - ticket.reserved + exactTotal)
@@ -480,8 +790,12 @@ export class UsageLedger {
       usage.actualUsageRequests += 1
       usage.source = usage.estimatedTokens ? 'mixed' : 'actual'
 
-      // 记下这个模型真实的缓存命中比例：下一次估算必须用同一把尺子。
-      this.#recordPrice(ticket.provider, ticket.model, actual)
+      // 记下这个模型真实的缓存命中比例与估算校准系数：下一次估算必须用同一把尺子。
+      this.#recordPrice(ticket.provider, ticket.model, actual, ticket.estimatedInputTokens, ticket.record)
+      if (subtask) {
+        subtask.reservedTokens = Math.max(0, subtask.reservedTokens - ticket.reserved)
+        subtask.billedTokens = Math.max(0, subtask.billedTokens - ticket.reserved + billedTotal)
+      }
     }
 
     if (budget) {

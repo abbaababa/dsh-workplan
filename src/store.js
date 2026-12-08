@@ -288,6 +288,11 @@ export class SessionStore {
         record.plan = data.plan
         record.revision = data.revision ?? (record.revision ?? 0) + 1
         record.updatedAt = data.at ?? Date.now()
+      } else if (data.kind === 'workplan-usage-v2') {
+        // 用量增量落盘后，重放时据此恢复额度，避免崩溃或重载后额度归零。
+        record.usage = data.usage ?? record.usage
+        record.budget = data.budget ?? record.budget
+        record.updatedAt = data.at ?? record.updatedAt
       } else if (data.kind === 'workplan-cancel-v2') {
         record.cancelled = true
         record.updatedAt = data.at ?? Date.now()

@@ -446,7 +446,7 @@ test('看板与系统提示如实声明本轮新增行为', () => {
   for (const label of ['在途预留', '预算已耗尽', '已保留', '未核验（超出单次核验上限）', '工作目录之外', 'droppedEvents', 'artifactsTruncated']) {
     assert.ok(clientSrc.includes(label), `client.js 必须包含 ${label}`)
   }
-  assert.equal(PLUGIN_VERSION, '7.3.1')
+  assert.equal(PLUGIN_VERSION, '7.3.2')
   assert.match(PROMPT_SECTION, /澄清闸门/)
   assert.match(PROMPT_SECTION, /ask_user_question/)
 })
