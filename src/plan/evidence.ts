@@ -1,16 +1,21 @@
-// 证据协议（9.1.0 第二次全量重写）：容错解析 + 严格核验。
+// 证据协议（9.1.0 第三次全量重写）：容错解析 + 严格核验。
 //
-// 9.0.0 的三处致命问题：
-//   1) 任务书里自带一份完整证据示例，子代理把示例原样抄回来，解析器就认为"有证据"。
-//   2) pass 只要求证据字符串非空，"已核对""见上文""无"都能过。
-//   3) 命令退出码完全采信子代理自报，插件从不真跑（真跑在 exec/verify.ts，本模块只负责解析）。
+// 这个模块只做两件事：**把交卷文本解析成结构化报告**、**判断这份交卷合不合规**。
+// 真执行命令、真核文件是 exec/verify.ts 的事；这里绝不采信"我跑过了"这种自述。
 //
-// 9.1.0 的做法：
-//   - 每个子任务一枚随机暗号（nonce）：证据块必须原样带回，抄模板不可能命中。
-//   - 逐行格式（不是 JSON）：解析容错，但校验严格；格式不对就明确报"哪里不对"。
-//   - 空话（已核对/见上文/无）与抄模板 → 直接判不合规；真文件不因"路径后面带说明"被误杀。
-//   - 命令支持两种写法：单行 `cmd | exit | output`，或多行 `cmd` / `exit` / `output`。
-//   - 交卷原文由调度器保存在 record.evidenceText；resume 时用本模块**重新解析**旧证据重放核验。
+// 9.0.0 的三处致命问题，这里是设计上的解法：
+//   1) 任务书自带完整证据示例 → 子代理抄示例就算"有证据"。
+//      解法：每个子任务一枚随机暗号（nonce），必须原样带回；模板里只有占位符，
+//            抄模板会命中"回显"判定，直接不合规。
+//   2) pass 只要求证据字符串非空 → "已核对""见上文""无"都能过。
+//      解法：空话词表 + 模板句式两条闸门，命中即判不合规。
+//   3) 真实交卷常把说明写在路径后面 → 整段被当路径，真文件被判"不存在"。
+//      解法：cleanPathRef 固定顺序清洗（先砍 `|` 字段，再从括号/逗号/分号/句号处截断注释）。
+//
+// 格式容错、核验严格——这是本模块唯一的态度：
+//   - 分节段头可以写英文或中文；段头写漏了也尽量兜底认；
+//   - 命令支持单行 `cmd | exit | output` 与多行 `cmd` / `exit` / `output`；
+//   - 产物支持目录、中文路径、空字节、可空指纹；散文行绝不当产物。
 
 import type { Artifact, Check, CommandProof, Subtask, SubtaskReport } from '../core/types.js'
 
@@ -18,10 +23,10 @@ export const EVIDENCE_START = '<<<WP-EVIDENCE'
 export const EVIDENCE_END = '<<<END-WP-EVIDENCE>>>'
 
 /**
- * 证据块：暗号可有可无（这里是"能否解析"，不是"是否合规"），
- * 只认最后一个完整块；没有 END 的残块留到最后兜底。
+ * 证据块：暗号可有可无（这里只判"能否解析"，暗号合规在 parseEvidence 里单独判）。
+ * 只认最后一个完整块；一个完整的都没有时，才退到"只有开头、忘了结尾"的残块。
  */
-const BLOCK = /<<<\s*WP-EVIDENCE(?:\s+nonce=([^\s>]+))?\s*>>>([\s\S]*?)<<<\s*END-WP-EVIDENCE\s*>>>/g
+const COMPLETE_BLOCK = /<<<\s*WP-EVIDENCE(?:\s+nonce=([^\s>]+))?\s*>>>([\s\S]*?)<<<\s*END-WP-EVIDENCE\s*>>>/g
 const OPEN_BLOCK = /<<<\s*WP-EVIDENCE(?:\s+nonce=([^\s>]+))?\s*>>>/g
 
 /** 空话：写了等于没写 */
@@ -30,15 +35,21 @@ const PLACEHOLDER_VALUE =
 
 /**
  * 整段正文里出现这些字样，只可能是把任务书里的示例抄回来了。
- * 只放"只存在于模板占位符里"的字符串，避免误杀真实证据（例如"命令输出摘要"本身是正常说法）。
+ * 只放"只存在于模板占位符里"的字符串，避免误杀真实证据（"命令输出摘要"本身是正常说法）。
  */
 const TEMPLATE_ECHO_BODY = /(任务书给你的暗号|64位hex|64 位 hex)/
 /** 单条证据"长得就像占位符"：整体是 <...>，或"证据（文件路径…）"这种模板句式 */
 const TEMPLATE_ECHO_VALUE = /^(?:<[^>\n]*>|具体证据[：:]?\s*[（(]|证据[：:]?\s*[（(]\s*文件路径)/
 
+/** 散文标签：这些开头的行是"说明"，不是"产物路径" */
+const PROSE_LABEL = /^(?:说明|备注|注|理由|依据|注意|结论|note|notes|remark|reason)\s*[:：]/i
+/** 占位产物：写了等于没写 */
+const PLACEHOLDER_REF = /^(?:none|no|n\/a|na|null|nil|无|没有|-+)$/i
+
 type SectionName = 'status' | 'summary' | 'acceptance' | 'artifacts' | 'commands'
 
-const HEADER: Readonly<Record<string, SectionName>> = {
+/** 段头别名：英文、下划线、中文都认（中文限 2-4 字，防止长句被误判成段头） */
+const SECTION_TITLES: Readonly<Record<string, SectionName>> = {
   status: 'status',
   状态: 'status',
   summary: 'summary',
@@ -59,35 +70,31 @@ const HEADER_LINE = /^([A-Za-z_]+|[\u4e00-\u9fff]{2,4})\s*[:：]\s*(.*)$/
 export interface EvidenceParseResult {
   ok: boolean
   report: SubtaskReport | null
-  /** 不合规时的可读原因（直接进核验缺口，用户/评审都看得到） */
+  /** 不合规时的可读原因（直接进核验缺口，用户与评审都看得到） */
   error: string
   /** 命中的暗号（便于上层判断是否被回显） */
   nonce: string | null
 }
 
-interface RawBlock {
+interface LocatedBlock {
   nonce: string | null
   body: string
   raw: string
 }
 
-function lastBlock(text: string): RawBlock | null {
+/** 最后一个完整块；没有完整块才退到最后一个残块（残块内容仍要过全部严格校验） */
+function locateBlock(text: string): LocatedBlock | null {
   const source = String(text ?? '')
-  BLOCK.lastIndex = 0
-  let found: RawBlock | null = null
-  let match = BLOCK.exec(source)
-  while (match !== null) {
-    found = { nonce: match[1] ?? null, body: match[2] ?? '', raw: match[0] }
-    match = BLOCK.exec(source)
+  let complete: LocatedBlock | null = null
+  for (const match of source.matchAll(new RegExp(COMPLETE_BLOCK.source, COMPLETE_BLOCK.flags))) {
+    complete = { nonce: match[1] ?? null, body: match[2] ?? '', raw: match[0] }
   }
-  if (found) return found
-  // 容错：只写了开头、忘了结尾的残块，取最后一个开头到正文结尾当候选（内容仍要过严格校验）
-  OPEN_BLOCK.lastIndex = 0
-  let open: RawBlock | null = null
-  let start = OPEN_BLOCK.exec(source)
-  while (start !== null) {
-    open = { nonce: start[1] ?? null, body: source.slice(start.index + start[0].length), raw: source.slice(start.index) }
-    start = OPEN_BLOCK.exec(source)
+  if (complete) return complete
+
+  let open: LocatedBlock | null = null
+  for (const match of source.matchAll(new RegExp(OPEN_BLOCK.source, OPEN_BLOCK.flags))) {
+    const start = match.index ?? 0
+    open = { nonce: match[1] ?? null, body: source.slice(start + match[0].length), raw: source.slice(start) }
   }
   return open
 }
@@ -97,22 +104,11 @@ function oneLine(text: string, maxChars: number): string {
   return flat.length <= maxChars ? flat : `${flat.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
-/**
- * 清洗产物路径。真实交卷里常把说明写在路径后面，例如：
- *   /Users/x/清单.csv（工作区根目录的同字节副本，cmp 比对 IDENTICAL）
- *   out/report.md，共 12 页
- *   out/report.md | bytes: 1234 | sha256: ...
- * 旧实现把整段当路径 → 真文件被判"不存在"，整份计划被误杀。
- * 顺序固定：先砍 `|` 之后的字段，再从第一个 `（`/`(`/`，`/`,`/`；`/`;`/`。` 处截断注释。
- */
-const PLACEHOLDER_REF = /^(?:none|no|n\/a|na|null|nil|无|没有|-+)$/i
-
 function isPlaceholderRef(ref: string): boolean {
   return PLACEHOLDER_REF.test(ref.trim())
 }
 
-const PROSE_LABEL = /^(?:说明|备注|注|理由|依据|注意|结论|note|notes|remark|reason)\s*[:：]/i
-
+/** "看起来像产物引用"：有目录分隔符、有扩展名、是 ~ 开头或目录（/ 结尾） */
 function looksLikeArtifactRef(ref: string): boolean {
   const value = ref.trim()
   if (!value) return false
@@ -121,19 +117,32 @@ function looksLikeArtifactRef(ref: string): boolean {
   return /[\\/]/.test(value) || /\.[a-z0-9]{1,8}$/i.test(value) || /^~/.test(value) || /\/$/.test(value)
 }
 
+/** 整行是不是"写不出真实路径的占位/散文行"（用于"产物段整体为空"时的宽容判定） */
 function isPlaceholderArtifactLine(line: string): boolean {
   const body = line.replace(/^[-*•]\s*/, '').split('|')[0]?.trim() ?? ''
   const ref = (/^path\s*[:：]\s*([\s\S]*)$/i.exec(body)?.[1] ?? body).trim()
   return isPlaceholderRef(ref) || PROSE_LABEL.test(ref) || !looksLikeArtifactRef(ref)
 }
 
+/**
+ * 清洗产物路径。真实交卷里常把说明写在路径后面，例如：
+ *   /Users/x/清单.csv（工作区根目录的同字节副本，cmp 比对 IDENTICAL）
+ *   out/report.md，共 12 页
+ *   out/report.md | bytes: 1234 | sha256: ...
+ * 旧实现把整段当路径 → 真文件被判"不存在"，整份计划被误杀。
+ * 顺序固定：先砍 `|` 之后的字段，再从第一个 `（`/`(`/`，`/`,`/`；`/`;`/`。` 处截断注释，
+ * 最后剥掉包裹的引号/书名号（但不能剥掉路径内部的字符）。
+ */
 export function cleanPathRef(raw: string): string {
   let ref = String(raw ?? '').trim()
   const bar = ref.indexOf('|')
   if (bar >= 0) ref = ref.slice(0, bar).trim()
   const cut = ref.search(/[（(，,；;。]/)
   if (cut > 0) ref = ref.slice(0, cut).trim()
-  return ref.replace(/^["'`“”‘’《》]+/, '').replace(/["'`“”‘’《》]+$/, '').trim()
+  return ref
+    .replace(/^["'`“”‘’《》]+/, '')
+    .replace(/["'`“”‘’《》]+$/, '')
+    .trim()
 }
 
 interface Sections {
@@ -144,28 +153,37 @@ interface Sections {
   commands: string[]
 }
 
-/** 按段头切段；段头独占一行时，下一行非空文本补成该段的值 */
+function emptySections(): Sections {
+  return { status: [], summary: [], acceptance: [], artifacts: [], commands: [] }
+}
+
+/**
+ * 按段头切段。
+ * 细节：段头独占一行时，紧跟着的第一行非空文本补成该段的值（`status` / `summary` 常这么写）；
+ * 换段时必须丢掉上一段"待填值"，否则后面随便一行会被误塞进上一段。
+ */
 function splitSections(body: string): Sections {
-  const sections: Sections = { status: [], summary: [], acceptance: [], artifacts: [], commands: [] }
+  const sections = emptySections()
   let current: SectionName | null = null
-  let pendingSingle: SectionName | null = null
+  let awaitingValue: SectionName | null = null
+
   for (const rawLine of body.split('\n')) {
     const line = rawLine.trim()
     if (!line) continue
+
     const headerMatch = HEADER_LINE.exec(line)
-    const headerName = headerMatch?.[1] ? HEADER[headerMatch[1].toLowerCase()] : undefined
+    const headerName = headerMatch?.[1] ? SECTION_TITLES[headerMatch[1].toLowerCase()] : undefined
     if (headerName && headerMatch) {
       current = headerName
-      // 换段时必须丢掉上一段的"待填值"，否则后面随便一行会被误当 status/summary
-      pendingSingle = null
+      awaitingValue = null
       const inline = (headerMatch[2] ?? '').trim()
       if (inline) sections[current].push(inline)
-      else if (current === 'status' || current === 'summary') pendingSingle = current
+      else if (current === 'status' || current === 'summary') awaitingValue = current
       continue
     }
-    if (pendingSingle && (pendingSingle === 'status' || pendingSingle === 'summary')) {
-      sections[pendingSingle].push(line)
-      pendingSingle = null
+    if (awaitingValue) {
+      sections[awaitingValue].push(line)
+      awaitingValue = null
       continue
     }
     if (current) sections[current].push(line)
@@ -186,7 +204,11 @@ interface AcceptanceHit {
   evidence: string
 }
 
-/** 验收行：`A1: pass | 证据`；也容忍 `- A1: pass | 证据` 与不带冒号的写法 */
+/**
+ * 验收行：`A1: pass | 证据`。
+ * 容忍 `- A1: pass | 证据`、中文结果词、以及漏写冒号的写法；
+ * 只认 A1/A2… 这种显式编号——没有编号的行不算回应了验收项。
+ */
 function parseAcceptanceLines(lines: readonly string[]): Map<string, AcceptanceHit> {
   const map = new Map<string, AcceptanceHit>()
   const pattern = /^[-*•]?\s*(A\d+)\s*[:：]?\s*(pass|fail|unverified|通过|不通过|未验证|未回应)\s*(?:\|?\s*([\s\S]*))?$/i
@@ -201,6 +223,11 @@ function parseAcceptanceLines(lines: readonly string[]): Map<string, AcceptanceH
   return map
 }
 
+/**
+ * 产物段：每行 `- path: <路径> | bytes: <字节> | sha256: <指纹>`。
+ * 目录产物合法（存在性由 verify 判）；字节/指纹缺失不算错，留给 verify 去核。
+ * 散文行（"说明：…"）与占位值（无/n/a）不是产物，直接跳过。
+ */
 function parseArtifacts(lines: readonly string[]): Artifact[] {
   const artifacts: Artifact[] = []
   for (const rawLine of lines) {
@@ -209,14 +236,15 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
     const body = line.replace(/^[-*•]\s*/, '')
     const fields = body.split('|')
     const first = (fields[0] ?? '').trim()
+
     const pathField = /^path\s*[:：]\s*([\s\S]*)$/i.exec(first)
     let ref = ''
     if (pathField) ref = cleanPathRef(pathField[1] ?? '')
     else if (!/(?:bytes|sha256|size)\s*[:：]/i.test(first)) ref = cleanPathRef(first)
     if (!ref) continue
     if (isPlaceholderRef(ref)) continue
-    // 散文行（如“说明：本任务受只读纪律约束”“note: 不许创建文件”）不是产物
     if (PROSE_LABEL.test(ref) || !looksLikeArtifactRef(ref)) continue
+
     let bytes: number | null = null
     let sha256: string | null = null
     for (const field of fields.slice(1)) {
@@ -224,7 +252,7 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
       const bytesField = /^(?:bytes|size|字节)\s*[:：]\s*([\s\S]*)$/i.exec(value)
       if (bytesField) {
         const digits = (bytesField[1] ?? '').replace(/[^\d]/g, '')
-        const parsed = digits ? Number(digits) : NaN
+        const parsed = digits ? Number(digits) : Number.NaN
         bytes = Number.isFinite(parsed) && parsed > 0 ? parsed : null
         continue
       }
@@ -250,14 +278,17 @@ interface CommandChunk {
  * 命令证据：兼容两种写法。
  *   单行：`- cmd: npm test | exit: 0 | output: 12 pass`
  *   多行：`- cmd: npm test` 换行 `  exit: 0` 换行 `  output: 12 pass`
- * cmd 字段里出现的 `|` 只可能是在分隔 exit/output（安全允许清单的命令本身不含 `|`）。
+ * cmd 字段里的 `|` 只可能是在分隔 exit/output（安全允许清单里的命令本身不含 `|`）。
+ * 解析阶段一律标 `source: 'self'`（子代理自报）；真跑之后由 exec/verify 改写。
  */
 function parseCommands(lines: readonly string[]): CommandProof[] {
   const chunks: CommandChunk[] = []
   let current: CommandChunk | null = null
+
   for (const rawLine of lines) {
     const line = rawLine.trim()
     if (!line) continue
+
     const cmdMatch = /^[-*•]?\s*cmd\s*[:：]\s*([\s\S]*)$/i.exec(line)
     if (cmdMatch) {
       current = { head: (cmdMatch[1] ?? '').trim(), exit: null, output: null, sawOutput: false }
@@ -265,6 +296,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
       continue
     }
     if (!current) continue
+
     const exitMatch = /^[-*•]?\s*exit\s*[:：]\s*(-?\d+)?/i.exec(line)
     if (exitMatch) {
       if (exitMatch[1] !== undefined) current.exit = Number(exitMatch[1])
@@ -276,6 +308,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
       current.sawOutput = true
       continue
     }
+    // 续行：还没出现 output 时并入命令本身；出现过 output 后并入输出（多行输出很常见）
     if (current.sawOutput) current.output = `${current.output ?? ''}\n${line}`
     else current.head = `${current.head} ${line}`.trim()
   }
@@ -287,6 +320,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
     let exit = chunk.exit
     let output = chunk.output
     let sawOutput = chunk.sawOutput
+
     for (const part of parts.slice(1)) {
       const exitPart = /^exit\s*[:：]\s*(-?\d+)/i.exec(part)
       if (exitPart?.[1] !== undefined) {
@@ -302,8 +336,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
       if (sawOutput) output = `${output ?? ''} | ${part}`
     }
     if (!command) continue
-    const proof: CommandProof = { cmd: command, exit, source: 'self', output: output === null ? null : output.slice(0, 400) }
-    commands.push(proof)
+    commands.push({ cmd: command, exit, source: 'self', output: output === null ? null : output.slice(0, 400) })
   }
   return commands
 }
@@ -318,19 +351,19 @@ function looksTemplateValue(value: string): boolean {
   return TEMPLATE_ECHO_VALUE.test(text) || TEMPLATE_ECHO_BODY.test(text)
 }
 
-/** 证据不合规的失败结果（统一构造，避免每处手写字段） */
+/** 不合规结果统一构造，避免每处手写字段（前一版漏字段的坑） */
 function invalid(error: string, nonce: string | null): EvidenceParseResult {
   return { ok: false, report: null, error, nonce }
 }
 
 /**
  * 解析证据块。
- * @param text 子代理的最终答复（只读最终答复，不读中间消息）
+ * @param text 子代理的**最终答复正文**（不读中间消息、不读 send_message）
  * @param options.nonce 期望暗号：传了就必须完全一致
  * @param options.subtask 用于把验收项对齐到 A1/A2…（缺项记 unverified）
  */
 export function parseEvidence(text: string, options: { nonce?: string | null; subtask?: Subtask } = {}): EvidenceParseResult {
-  const block = lastBlock(text)
+  const block = locateBlock(text)
   if (!block) return invalid('交卷里没有证据块（要包含 <<<WP-EVIDENCE nonce=…>>> … <<<END-WP-EVIDENCE>>>）', null)
 
   const expected = typeof options.nonce === 'string' && options.nonce.trim() ? options.nonce.trim() : null
@@ -339,12 +372,12 @@ export function parseEvidence(text: string, options: { nonce?: string | null; su
     return invalid(`证据暗号不匹配（任务书要求 ${expected}，实际 ${actual ?? '缺失'}）；请原样带回任务书里的暗号`, actual)
   }
   if (!actual) return invalid('证据块缺少暗号（nonce），无法证明是本子任务的交卷', null)
-
   if (TEMPLATE_ECHO_BODY.test(block.body)) {
     return invalid('证据块里出现任务书的示例原文（占位符），判定为抄模板回显', actual)
   }
 
   const sections = splitSections(block.body)
+
   const statusRaw = (sections.status[0] ?? '').trim()
   if (!statusRaw) return invalid('证据块缺少 status（done / partial / blocked）', actual)
   const status = parseStatus(statusRaw)
@@ -357,29 +390,26 @@ export function parseEvidence(text: string, options: { nonce?: string | null; su
   }
 
   const bodyLines = block.body.split('\n')
-  const acceptanceLines = sections.acceptance
-  const artifactLines = sections.artifacts
-  const commandLines = sections.commands
 
-  // 容错：段头写漏了也尽量认（只在对应段为空时兜底扫全文，段头存在但写错仍按格式错误处理）
-  const hits =
-    acceptanceLines.length > 0 ? parseAcceptanceLines(acceptanceLines) : parseAcceptanceLines(bodyLines)
-  if (acceptanceLines.length > 0 && hits.size === 0) {
+  // 验收段：段头写了但一行都认不出 → 明说格式不对；段头漏写 → 兜底扫全文
+  const hits = sections.acceptance.length > 0 ? parseAcceptanceLines(sections.acceptance) : parseAcceptanceLines(bodyLines)
+  if (sections.acceptance.length > 0 && hits.size === 0) {
     return invalid('acceptance 段格式不对：每行要写成 `A1: pass | 具体证据`（pass/fail/unverified 三选一）', actual)
   }
+
+  // 产物段：段头漏写时只兜底认显式 `path:` 行，避免把散文行当产物
   const artifacts = parseArtifacts(
-    artifactLines.length > 0
-      ? artifactLines
-      : bodyLines.filter((line) => /^[-*•]?\s*path\s*[:：]/i.test(line.trim())),
+    sections.artifacts.length > 0 ? sections.artifacts : bodyLines.filter((line) => /^[-*•]?\s*path\s*[:：]/i.test(line.trim())),
   )
-  if (artifactLines.length > 0 && artifacts.length === 0 && !artifactLines.every(isPlaceholderArtifactLine)) {
+  if (sections.artifacts.length > 0 && artifacts.length === 0 && !sections.artifacts.every(isPlaceholderArtifactLine)) {
     return invalid('artifacts 段格式不对：每行要写成 `- path: <路径> | bytes: <字节数> | sha256: <指纹>`', actual)
   }
-  // 命令可能是多行写法（cmd / exit / output 分行），所以兜底要扫全文而不是只挑 cmd 行
-  let commandSource: readonly string[] = commandLines
-  if (commandLines.length === 0 && /\bcmd\s*[:：]/i.test(block.body)) commandSource = bodyLines
+
+  // 命令可能是多行写法（cmd / exit / output 分行），所以兜底也必须扫全文而不是只挑 cmd 行
+  let commandSource: readonly string[] = sections.commands
+  if (sections.commands.length === 0 && /\bcmd\s*[:：]/i.test(block.body)) commandSource = bodyLines
   const commands = parseCommands(commandSource)
-  if (commandLines.length > 0 && commands.length === 0) {
+  if (sections.commands.length > 0 && commands.length === 0) {
     return invalid('commands 段格式不对：每行要写成 `- cmd: <命令> | exit: <退出码> | output: <摘要>`', actual)
   }
 
@@ -393,7 +423,7 @@ export function parseEvidence(text: string, options: { nonce?: string | null; su
     for (const [id, hit] of hits) checks.push({ id, criterion: '', result: hit.result, evidence: hit.evidence })
   }
 
-  // 严格核验：pass 必须有可核对的内容；空话与模板句式一律判不合规
+  // 严格核验：pass 必须有可核对内容；空话与模板句式一律判不合规（这是"证据"的底线）
   for (const check of checks) {
     if (check.result !== 'pass') continue
     const evidence = check.evidence.trim()
@@ -423,16 +453,14 @@ export function coverAcceptance(subtask: Subtask, report: SubtaskReport): Check[
   const present = new Map(report.acceptance.map((check) => [check.id.toUpperCase(), check]))
   return subtask.acceptance.map((criterion) => {
     const hit = present.get(criterion.id.toUpperCase())
-    if (!hit) {
-      return { id: criterion.id, criterion: criterion.text, result: 'unverified' as const, evidence: '未回应此项' }
-    }
+    if (!hit) return { id: criterion.id, criterion: criterion.text, result: 'unverified' as const, evidence: '未回应此项' }
     return { id: criterion.id, criterion: criterion.text, result: hit.result, evidence: hit.evidence }
   })
 }
 
 /** 提取原始证据块文本（给界面/日志/旧证据重放用） */
 export function extractEvidenceBlock(text: string): string | null {
-  const block = lastBlock(text)
+  const block = locateBlock(text)
   if (!block) return null
   const raw = block.raw.trim()
   return raw.length > 0 ? raw : null
@@ -440,14 +468,10 @@ export function extractEvidenceBlock(text: string): string | null {
 
 /**
  * 生成一份证据块（测试与提示词示例用；示例里用占位符，不含真暗号）。
- * 输出必须能被 parseEvidence 原样往返（同一份报告 → 文本 → 报告）。
+ * 输出必须能被 parseEvidence 原样往返（同一份报告 → 文本 → 报告 → 文本完全一致）。
  */
 export function toEvidenceBlock(report: SubtaskReport, nonce = 'PLACEHOLDER'): string {
-  const lines: string[] = [
-    `${EVIDENCE_START} nonce=${nonce}>>>`,
-    `status: ${report.status}`,
-    `summary: ${oneLine(report.summary, 300)}`,
-  ]
+  const lines: string[] = [`${EVIDENCE_START} nonce=${nonce}>>>`, `status: ${report.status}`, `summary: ${oneLine(report.summary, 300)}`]
   if (report.acceptance.length > 0) {
     lines.push('acceptance:')
     for (const check of report.acceptance) lines.push(`${check.id}: ${check.result} | ${oneLine(check.evidence, 300)}`)

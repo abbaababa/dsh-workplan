@@ -1,17 +1,19 @@
-// 机器核验（9.1.0 第二次全量重写）：只信"可复核的事实"，不信子代理的自述。
+// 机器核验（9.1.0 第三次全量重写，行为与第二次一致）。
 //
-// 设计口径（docs/rewrite2-contract.md §1.3 / §1.6、architecture §5.2）：
+// 一句话口径：只信"可复核的事实"，不信子代理的自述。逐条落地为：
 //   1. 证据块不合规（暗号错/回显模板/缺 status）→ 直接不通过；
 //   2. 交卷状态必须是 done；partial / blocked 一律按未完成处理；
 //   3. 验收必须逐条回应且 pass；判了 pass 却没写证据，同样算缺口；
 //   4. 主产物看起来是路径就必须真实存在；目录存在即通过；文件必须非空；
 //   5. 声明的字节数、sha256 指纹必须与磁盘一致（指纹格式不对也算缺口）；
-//   6. 只读任务用 mtime 判断"是不是这次被改写"（只读任务偷偷写文件 = 违规）；
+//   6. 只读任务用 mtime 判断"是不是这次被改写"（只读任务偷偷写文件 = 违规），
+//      插件自身数据目录（ignorePaths）的 mtime 变化是插件写的，不算违规；
 //   7. 安全允许清单内的命令由本模块真实执行，真实退出码覆盖自报值，其余如实保留
 //      source='self'（自报就写自报，绝不把自报当实测）。
+//   8. 探测类命令（test/find/grep/ls/stat…）非 0 退出本身可能就是结论，不能当失败。
 //
-// 为什么不用 shell：execFile/spawnSync 不经过 shell，引号、空格、中文文件名都按字节
-// 传参；同时显式拒绝 `; | & > <`、反引号、`$`、`{ } [ ] ( )` 与换行，避免任何展开。
+// 为什么不用 shell：spawnSync 不经过 shell，引号、空格、中文文件名都按字节传参；
+// 同时显式拒绝 `; | & > <`、反引号、`$`、`{ } [ ] ( )` 与换行，避免任何展开。
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -56,6 +58,10 @@ const SHA256_HEX = /^[a-f0-9]{64}$/i
 const SHELL_META = /[;|&><`${}\[\]()\n\r]/
 /** 交付物"看起来像路径"才做存在性检查；像"代码改动""结论"这种描述不做 */
 const PATH_HINT = /[\\/]|\.[A-Za-z0-9]{1,8}$/
+/** 探测类命令：非 0 退出可能正是结论（文件不存在/无匹配），不能当失败 */
+const PROBE_COMMAND = /^(?:test|if|find|grep|ls|stat|wc|shasum|sha256sum|git\s+(?:status|diff|log)|python3?\s+-c)\b/i
+
+// ——————————————————————— 磁盘事实 ———————————————————————
 
 function isDirectory(path: string): boolean {
   try {
@@ -97,6 +103,17 @@ function inspectPath(path: string): PathInfo {
   }
 }
 
+function isIgnoredPath(path: string, ignorePaths: readonly string[] | undefined): boolean {
+  if (!ignorePaths || ignorePaths.length === 0) return false
+  const target = resolve(path)
+  return ignorePaths.some((entry) => {
+    const base = resolve(entry)
+    return target === base || target.startsWith(`${base}${sep}`)
+  })
+}
+
+// ——————————————————————— 命令分词 / 白名单 / 真实执行 ———————————————————————
+
 function clampTimeout(timeoutMs: number): number {
   const value = Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_TIMEOUT_MS
   return Math.max(1, Math.min(MAX_TIMEOUT_MS, value))
@@ -111,6 +128,7 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
   if (!text) return null
   // 换行/回车不是"参数分隔"，而是另一条命令：整体拒绝，绝不拆成两条执行
   if (/[\n\r]/.test(text)) return null
+
   const tokens: string[] = []
   let current = ''
   let hasToken = false
@@ -118,6 +136,7 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
 
   for (let index = 0; index < text.length; index += 1) {
     const char = text.charAt(index)
+
     if (quote) {
       if (char === quote) {
         quote = null
@@ -134,6 +153,7 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
       hasToken = true
       continue
     }
+
     if (char === '"' || char === "'") {
       quote = char
       hasToken = true
@@ -157,6 +177,7 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
     current += char
     hasToken = true
   }
+
   if (quote) return null
   if (hasToken) tokens.push(current)
   const bin = tokens[0]
@@ -173,6 +194,7 @@ export function commandAllowed(cmd: string): boolean {
   const parsed = tokenizeCommand(cmd)
   if (!parsed) return false
   const { bin, args } = parsed
+
   switch (bin) {
     case 'npm': {
       const first = args[0]
@@ -247,6 +269,7 @@ export function runCommand(
   const stdout = typeof result.stdout === 'string' ? result.stdout : ''
   const stderr = typeof result.stderr === 'string' ? result.stderr : ''
   const errorCode = (result.error as NodeJS.ErrnoException | undefined)?.code
+
   let exit: number
   if (result.error) {
     if (errorCode === 'ENOENT') exit = 127
@@ -270,34 +293,13 @@ export function runCommand(
   }
 }
 
-/** 真实执行声明里的命令；真实结果写回交卷，评审与看板看到的都是"真跑"结果 */
-function verifyCommands(report: SubtaskReport, ctx: VerifyContext): CommandProof[] {
-  const canRun = ctx.runCommands !== false && ctx.signal?.aborted !== true
-  const proofs: CommandProof[] = []
-  for (const command of report.commands) {
-    const cmd = typeof command.cmd === 'string' ? command.cmd.trim() : ''
-    const executed =
-      canRun && cmd && commandAllowed(cmd)
-        ? runCommand(cmd, ctx.cwd, ctx.timeoutMs ?? DEFAULT_TIMEOUT_MS, ctx.signal)
-        : null
-    const proof: CommandProof =
-      executed ?? {
-        ...command,
-        cmd: cmd || command.cmd,
-        // 没真跑就如实写"自报"，绝不伪造成实测
-        source: 'self',
-      }
-    proofs.push(proof)
-  }
-  for (let index = 0; index < proofs.length; index += 1) {
-    const proof = proofs[index]
-    if (proof) report.commands[index] = proof
-  }
-  return proofs
-}
+// ——————————————————————— 产物核验 ———————————————————————
 
-/** 主产物与声明产物：存在性、非空、字节、指纹、只读改写 */
-function verifyArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyContext, gaps: string[]): void {
+/**
+ * 产物与声明：存在性、非空、字节、指纹、只读改写。
+ * 主产物与 artifacts 走同一套磁盘事实，只是主产物不做字节/指纹核对。
+ */
+function checkArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyContext, gaps: string[]): void {
   const mainRef = cleanPathRef(subtask.deliverable)
   if (mainRef && PATH_HINT.test(mainRef)) {
     const info = inspectPath(resolvePath(ctx.cwd, mainRef))
@@ -349,22 +351,42 @@ function verifyArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyCon
   }
 }
 
-/** 命令证据：代码类必须有命令；任何命令的真实退出码非 0 都是缺口 */
-function isIgnoredPath(path: string, ignorePaths: readonly string[] | undefined): boolean {
-  if (!ignorePaths || ignorePaths.length === 0) return false
-  const target = resolve(path)
-  return ignorePaths.some((entry) => {
-    const base = resolve(entry)
-    return target === base || target.startsWith(`${base}${sep}`)
-  })
+// ——————————————————————— 命令证据 ———————————————————————
+
+/** 真实执行声明里的命令；真实结果写回交卷，评审与看板看到的都是"真跑"结果 */
+function executeDeclaredCommands(report: SubtaskReport, ctx: VerifyContext): CommandProof[] {
+  const canRun = ctx.runCommands !== false && ctx.signal?.aborted !== true
+  const proofs: CommandProof[] = []
+
+  for (const command of report.commands) {
+    const cmd = typeof command.cmd === 'string' ? command.cmd.trim() : ''
+    const executed =
+      canRun && cmd && commandAllowed(cmd)
+        ? runCommand(cmd, ctx.cwd, ctx.timeoutMs ?? DEFAULT_TIMEOUT_MS, ctx.signal)
+        : null
+    const proof: CommandProof =
+      executed ?? {
+        ...command,
+        cmd: cmd || command.cmd,
+        // 没真跑就如实写"自报"，绝不伪造成实测
+        source: 'self',
+      }
+    proofs.push(proof)
+  }
+
+  for (let index = 0; index < proofs.length; index += 1) {
+    const proof = proofs[index]
+    if (proof) report.commands[index] = proof
+  }
+  return proofs
 }
 
-/** 探测类命令：非 0 退出可能正是结论（文件不存在/无匹配），不能当失败 */
 function isProbeCommand(cmd: string): boolean {
-  return /^(?:test|if|find|grep|ls|stat|wc|shasum|sha256sum|git\s+(?:status|diff|log)|python3?\s+-c)\b/i.test(cmd.trim())
+  return PROBE_COMMAND.test(cmd.trim())
 }
 
-function verifyCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], gaps: string[]): void {
+/** 命令证据：代码类必须有命令；任何命令的真实退出码非 0 都是缺口（探测类除外） */
+function checkCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], gaps: string[]): void {
   if (subtask.kind === 'code') {
     if (proofs.length === 0) gaps.push('代码类任务没有给出任何命令证据')
     for (const proof of proofs) {
@@ -379,6 +401,8 @@ function verifyCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], 
     gaps.push(`命令退出码非 0：${proof.cmd}（${proof.exit}）`)
   }
 }
+
+// ——————————————————————— 入口 ———————————————————————
 
 /**
  * 核验一份子任务交卷：返回结构化结论（是否通过 + 逐条结果 + 缺口）。
@@ -402,9 +426,9 @@ export function verifyReport(subtask: Subtask, input: VerifyInput, ctx: VerifyCo
     if (!check.evidence.trim()) gaps.push(`${check.id} 判了通过但没有给出证据`)
   }
 
-  verifyArtifacts(subtask, report, ctx, gaps)
-  const proofs = verifyCommands(report, ctx)
-  verifyCommandProofs(subtask, proofs, gaps)
+  checkArtifacts(subtask, report, ctx, gaps)
+  const proofs = executeDeclaredCommands(report, ctx)
+  checkCommandProofs(subtask, proofs, gaps)
 
   const unique = [...new Set(gaps.map((gap) => gap.trim()).filter(Boolean))]
   return {

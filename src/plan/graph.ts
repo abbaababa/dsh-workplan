@@ -1,15 +1,15 @@
-// 依赖图（9.1.0 第二次全量重写）：子任务之间"谁先谁后"的唯一算法来源。
+// 依赖图（9.1.0 第三次全量重写）：子任务之间"谁先谁后"的唯一算法来源。
 //
-// 三条与旧实现不同的硬规矩：
+// 三条与旧实现不同的硬规矩（一条都不许松）：
 //   1. 依赖只认 `done`。pending/ready/waiting/running/blocked/skipped 都不放行。
 //   2. 上游失败时，下游标 `waiting`（在等上游，不是自己的错），绝不标 `blocked`。
-//      blocked 留给"自己失败、需要返修或人工处理"的分支，界面与恢复逻辑才分得清。
+//      blocked 只留给"自己失败、需要返修或人工处理"的分支，界面与恢复逻辑才分得清。
 //   3. 上游恢复后，等待它的下游由调度器（或 plan.refreshReady）放回 pending，自动继续。
 
 import { failure } from '../core/errors.js'
+import type { Failure } from '../core/errors.js'
 import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
-import type { Failure } from '../core/errors.js'
 import type { Plan, Subtask, SubtaskRecord } from '../core/types.js'
 import { markWaiting } from './state.js'
 
@@ -19,8 +19,7 @@ export interface GraphProblem {
   message: string
 }
 
-/** 静态校验依赖图：重复 id、自依赖、未知依赖、成环。空数组 = 图合法 */
-export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem[] {
+function duplicateProblems(subtasks: readonly Subtask[]): GraphProblem[] {
   const problems: GraphProblem[] = []
   const seen = new Set<string>()
   for (const subtask of subtasks) {
@@ -29,17 +28,23 @@ export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem
     }
     seen.add(subtask.id)
   }
-  const ids = new Set(subtasks.map((item) => item.id))
+  return problems
+}
+
+/** 自依赖与指向不存在节点的依赖：同一个子任务里重复写同一依赖只报一次 */
+function referenceProblems(subtasks: readonly Subtask[]): GraphProblem[] {
+  const problems: GraphProblem[] = []
+  const known = new Set(subtasks.map((item) => item.id))
   for (const subtask of subtasks) {
-    const localSeen = new Set<string>()
+    const visited = new Set<string>()
     for (const dependency of subtask.dependsOn) {
       if (dependency === subtask.id) {
         problems.push({ code: 'SELF_DEPENDENCY', subtaskId: subtask.id, message: '子任务不能依赖自己' })
         continue
       }
-      if (localSeen.has(dependency)) continue
-      localSeen.add(dependency)
-      if (!ids.has(dependency)) {
+      if (visited.has(dependency)) continue
+      visited.add(dependency)
+      if (!known.has(dependency)) {
         problems.push({
           code: 'UNKNOWN_DEPENDENCY',
           subtaskId: subtask.id,
@@ -48,13 +53,20 @@ export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem
       }
     }
   }
+  return problems
+}
+
+/** 静态校验依赖图：重复 id、自依赖、未知依赖、成环。空数组 = 图合法 */
+export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem[] {
+  const problems = [...duplicateProblems(subtasks), ...referenceProblems(subtasks)]
+  // 结构性问题已经存在时不再报环：先让调用方修最直接的那一条，避免一次报一堆互相掩盖
   if (problems.length === 0 && detectsCycle(subtasks)) {
     problems.push({ code: 'CYCLE', subtaskId: subtasks[0]?.id ?? 'T1', message: '依赖关系成环，永远无法开始' })
   }
   return problems
 }
 
-/** 三色标记找环：1=访问中，2=已完成 */
+/** 三色标记找环：1=访问中，2=已完成；回到"访问中"的节点即成环 */
 export function detectsCycle(subtasks: readonly Subtask[]): boolean {
   const byId = new Map(subtasks.map((item) => [item.id, item]))
   const color = new Map<string, 0 | 1 | 2>()
@@ -125,18 +137,18 @@ export function pendingDependencies(
 
 /** 失败传播的计算：某个子任务的下游（传递闭包），不含自己 */
 export function downstreamOf(subtasks: readonly Subtask[], rootId: string): string[] {
-  const result = new Set<string>()
+  const found = new Set<string>()
   const queue: string[] = [rootId]
   while (queue.length > 0) {
     const current = queue.shift()
     if (current === undefined) break
     for (const subtask of subtasks) {
-      if (!subtask.dependsOn.includes(current) || result.has(subtask.id)) continue
-      result.add(subtask.id)
+      if (!subtask.dependsOn.includes(current) || found.has(subtask.id)) continue
+      found.add(subtask.id)
       queue.push(subtask.id)
     }
   }
-  return [...result]
+  return [...found]
 }
 
 /**
@@ -178,9 +190,8 @@ export function blockDownstream(
   if ('planId' in first) return markWaitingDownstream(first, second as string, third)
   // 旧签名：没有 plan 对象，只能就地把下游记录改成 waiting（与 markWaiting 同一条迁移规则：
   // 只有 pending/ready/waiting 可以进入 waiting，其余保持原状）
-  const reason = fourth ?? `上游 ${third} 未完成，正在等待`
-  const text = reason.trim() || `上游 ${third} 未完成，正在等待`
   const records = second as Record<string, SubtaskRecord>
+  const text = (fourth ?? `上游 ${third} 未完成，正在等待`).trim() || `上游 ${third} 未完成，正在等待`
   const waiting: string[] = []
   for (const id of downstreamOf(first, third)) {
     const record = records[id]

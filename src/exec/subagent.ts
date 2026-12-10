@@ -1,18 +1,20 @@
-// 子代理执行器（9.1.0 第二次全量重写）。
+// 子代理执行器（9.1.0 第三次全量重写）。
 //
-// 只用宿主官方契约（core/dsh-types.ts）：startActivation({provider:'spawn', delivery:'caller',
+// 宿主契约（core/dsh-types.ts）：startActivation({provider:'spawn', delivery:'caller',
 // prompt: ContentBlock[]}) → SubagentActivation{childId, result, dispose}；结果以
 // result.stopReason === 'completed' 为唯一成功口径；interrupt 用祖先权限；dispose 必须 await。
 //
-// 9.0.0 的病根与这里的修复：
-//   1. 只读正文、不看 stopReason：aborted / max-tokens / refusal 也会被当成交卷。
-//      → 现在只认 completed，其余如实映射成 CANCELLED / SUBTASK_FAILED。
-//   2. 外部取消依赖事件监听，已经 abort 的 signal 不会再触发，子代理照跑十分钟。
-//      → 派活前先查 signal.aborted；派活期间监听 + 超时，两条路都会真的中断。
-//   3. dispose() 返回 Promise 却被当同步调用：超时/取消时留下未处理的拒绝。
-//      → finally 里 await dispose，异常单独吞掉并写明原因（不能掩盖真实结论）。
-//   4. maxDepth 写死为 1 导致深层会话全部启动失败。
-//      → 不再传 maxDepth，由宿主决定；执行器只负责一次派活的完整生命周期。
+// 9.1.0 次轮新增（本次唯一的新行为）：按难度分配推理等级。
+//   - 入参 effort: 'low' | 'high' | 'max'，通过 startActivation 的
+//     agentOptions={reasoningEffort:effort} 传给宿主；
+//   - 若宿主不支持该参数/该等级（start 抛错或返回的不是有效句柄），去掉 agentOptions
+//     重试一次；成功则输出 effortFallback=true，绝不因此判失败（兼容旧宿主）。
+//
+// 依然保持的不变量（第二次重写确立）：
+//   1. 只认 result.stopReason === 'completed'；aborted / max-tokens / refusal 都如实失败。
+//   2. 派活前先查 signal.aborted（已取消的 signal 不会再触发 abort 事件）。
+//   3. dispose() 必须 await，异常单独吞掉，不掩盖真实结论。
+//   4. 超时/取消要真正中断子代理，并给迟到的子代理收尾（不让它在后台继续烧钱）。
 
 import type {
   Agent,
@@ -20,6 +22,7 @@ import type {
   DshContext,
   SubagentActivation,
   SubagentResult,
+  SubagentStartRequest,
 } from '../core/dsh-types.js'
 import { extractTextContent } from '../core/dsh-types.js'
 import type { Failure } from '../core/errors.js'
@@ -28,6 +31,7 @@ import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import { estimateTokens } from '../core/text.js'
 import type { Subtask } from '../core/types.js'
+import type { ReasoningEffort } from '../plan/effort.js'
 
 export interface ExecutorRunInput {
   subtask: Subtask
@@ -35,6 +39,8 @@ export interface ExecutorRunInput {
   brief: string
   /** 第几次尝试（从 1 开始，仅用于记录与显示） */
   attempt: number
+  /** 本次派活要求子代理使用的推理等级（由调度器按难度档位给出） */
+  effort: ReasoningEffort
   signal?: AbortSignal
   onChildStart?(childId: string): void
 }
@@ -49,6 +55,11 @@ export interface ExecutorRunOutput {
    * 调用方必须把这一项记进 estimatedTokens（估算），绝不能当实测。
    */
   estimatedTokens: number
+  /**
+   * 宿主拒绝了推理等级参数，本次已去掉 agentOptions 回退为继承值。
+   * 只在真的发生回退时出现；回退本身绝不判失败。
+   */
+  effortFallback?: boolean
 }
 
 export type SubtaskExecutor = {
@@ -66,6 +77,14 @@ export interface SubagentExecutorOptions {
 const DEFAULT_TIMEOUT_MS = 600_000
 const MIN_TIMEOUT_MS = 1_000
 const MAX_LABEL_CHARS = 120
+/** 直接调用 run 却没给 effort 时的兜底等级（调度器总会给，这里只为兼容旧调用方） */
+const DEFAULT_EFFORT: ReasoningEffort = 'high'
+
+type StartOutcome =
+  | { kind: 'activation'; activation: SubagentActivation }
+  | { kind: 'start-error'; error: unknown }
+  | { kind: 'timeout' }
+  | { kind: 'abort' }
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -94,6 +113,13 @@ function stoppedFailure(stopReason: SubagentResult['stopReason'], diagnostic: st
   return failure('SUBTASK_FAILED', `子代理没有正常完成（${stopReason}）${detail}`, { retryable: false })
 }
 
+/** 宿主可能返回 undefined / 错误对象：只有带 result.then 的才算有效句柄 */
+function isActivation(value: unknown): value is SubagentActivation {
+  if (!value || typeof value !== 'object') return false
+  const result = (value as { result?: unknown }).result
+  return !!result && typeof (result as { then?: unknown }).then === 'function'
+}
+
 export function createSubagentExecutor(options: SubagentExecutorOptions): SubtaskExecutor {
   const timeoutMs = Math.max(MIN_TIMEOUT_MS, Math.floor(options.timeoutMs ?? DEFAULT_TIMEOUT_MS))
 
@@ -106,6 +132,7 @@ export function createSubagentExecutor(options: SubagentExecutorOptions): Subtas
       // 已经取消的 signal 不会再触发 abort 事件：必须派活前就查
       if (input.signal?.aborted === true) return fail(cancelledFailure())
 
+      const effort: ReasoningEffort = input.effort ?? DEFAULT_EFFORT
       const controller = new AbortController()
       let timedOut = false
       let externalCancelled = false
@@ -122,6 +149,9 @@ export function createSubagentExecutor(options: SubagentExecutorOptions): Subtas
       let childId: string | null = null
       let timer: ReturnType<typeof setTimeout> | null = null
       let abortListener: (() => void) | null = null
+      let effortFallback = false
+      // 所有发出去的 startActivation：超时/取消后要保证"迟到的子代理"也被中断并释放
+      const pendingStarts: Array<Promise<SubagentActivation>> = []
 
       // 等待"结果 / 超时 / 取消"三选一：三个 Promise 都给 rejection 兜底，避免未处理拒绝
       const abortWaiter = new Promise<'abort'>((resolve) => {
@@ -137,32 +167,43 @@ export function createSubagentExecutor(options: SubagentExecutorOptions): Subtas
         }, timeoutMs)
       })
 
-      try {
-        const prompt: ContentBlock[] = [{ type: 'text', text: input.brief }]
-        const startPromise = service.startActivation({
+      /** 发一次 startActivation，并让它和超时/取消赛跑；同步抛错也归一成 start-error */
+      const startOnce = async (withoutAgentOptions: boolean): Promise<StartOutcome> => {
+        const request: SubagentStartRequest = {
           provider: 'spawn',
           delivery: 'caller',
           label: `workplan:${input.subtask.id} ${input.subtask.title}`.slice(0, MAX_LABEL_CHARS),
-          prompt,
+          prompt: [{ type: 'text', text: input.brief }],
           parent: options.parent,
           cwd: options.cwd,
           signal: controller.signal,
-        })
+          ...(withoutAgentOptions ? {} : { agentOptions: { reasoningEffort: effort } }),
+        }
+        let promise: Promise<SubagentActivation>
+        try {
+          promise = Promise.resolve(service.startActivation(request))
+        } catch (error) {
+          promise = Promise.reject(error)
+        }
+        pendingStarts.push(promise)
 
-        // 连"启动子代理"这一步也要受超时/取消约束：宿主若迟迟不返回，不能无限挂住
-        const created = await Promise.race([
-          startPromise.then(
-            (value) => ({ kind: 'activation' as const, value }),
+        return Promise.race([
+          promise.then(
+            (value) => (isActivation(value) ? { kind: 'activation' as const, activation: value } : { kind: 'start-error' as const, error: new Error('宿主没有返回有效的子代理句柄') }),
             (error: unknown) => ({ kind: 'start-error' as const, error }),
           ),
           timeoutWaiter.then((kind) => ({ kind })),
           abortWaiter.then((kind) => ({ kind })),
         ])
+      }
 
-        if (created.kind !== 'activation') {
-          // 迟到的子代理必须收尾：中断 + 释放，绝不让它在后台继续跑、继续花钱
-          void startPromise.then(
+      /** 超时/取消/失败后，给还没回来的 startActivation 收尾（中断 + 释放，绝不留后台烧钱） */
+      const cleanupLateStarts = (): void => {
+        for (const promise of pendingStarts) {
+          void promise.then(
             (late) => {
+              // 宿主返回的不是有效句柄：也没有子代理需要收尾
+              if (!isActivation(late)) return
               const lateId = typeof late.childId === 'string' ? late.childId : ''
               if (lateId) {
                 try {
@@ -183,20 +224,38 @@ export function createSubagentExecutor(options: SubagentExecutorOptions): Subtas
               // 启动本身失败：没有子代理需要收尾
             },
           )
-          if (created.kind === 'start-error') {
+        }
+      }
+
+      try {
+        // 第一次带 agentOptions（按难度分配推理等级）
+        let started = await startOnce(false)
+
+        // 宿主拒绝该参数/等级：去掉 agentOptions 重试一次；绝不因此判失败
+        if (started.kind === 'start-error') {
+          if (timedOut) return fail(timeoutFailure(timeoutMs))
+          if (externalCancelled || controller.signal.aborted) return fail(cancelledFailure())
+          started = await startOnce(true)
+          if (started.kind === 'activation') effortFallback = true
+        }
+
+        if (started.kind !== 'activation') {
+          // 迟到的子代理必须收尾：中断 + 释放，绝不让它在后台继续跑、继续花钱
+          cleanupLateStarts()
+          if (started.kind === 'start-error') {
             if (timedOut) return fail(timeoutFailure(timeoutMs))
             if (externalCancelled || controller.signal.aborted) return fail(cancelledFailure())
             return fail(
-              failure('SUBTASK_FAILED', `派活失败：${errorMessage(created.error).slice(0, 200)}`, {
+              failure('SUBTASK_FAILED', `派活失败：${errorMessage(started.error).slice(0, 200)}`, {
                 retryable: false,
               }),
             )
           }
-          if (created.kind === 'timeout') return fail(timeoutFailure(timeoutMs))
+          if (started.kind === 'timeout') return fail(timeoutFailure(timeoutMs))
           return fail(timedOut ? timeoutFailure(timeoutMs) : cancelledFailure())
         }
 
-        activation = created.value
+        activation = started.activation
         childId = typeof activation.childId === 'string' && activation.childId ? activation.childId : null
         if (childId) input.onChildStart?.(childId)
 
@@ -237,6 +296,7 @@ export function createSubagentExecutor(options: SubagentExecutorOptions): Subtas
           stopReason: 'completed',
           childId,
           estimatedTokens: estimateTokens(input.brief) + estimateTokens(text),
+          ...(effortFallback ? { effortFallback: true } : {}),
         })
       } catch (error) {
         if (timedOut) return fail(timeoutFailure(timeoutMs))

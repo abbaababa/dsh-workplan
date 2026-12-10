@@ -1,11 +1,11 @@
-// 计划存储（9.1.0 第二次全量重写）：原子写、可对账索引、会话状态、v9 只读兼容。
+// 计划存储（9.1.0 第三次全量重写）：原子写、可对账索引、会话状态、v9 只读兼容。
 //
 // 目录约定（dir = v10 根目录，默认 ~/.dsh/workplan/v10）：
-//   <dir>/plans/<planId>.json        一份计划一个文件（唯一事实来源）
+//   <dir>/plans/<planId>.json         一份计划一个文件（唯一事实来源）
 //   <dir>/plans/<planId>.events.jsonl 追加式事件日志（解释"当时发生了什么"）
-//   <dir>/plans/index.json           派生索引（可随时从计划文件重建）
-//   <dir>/session-state.json         会话级状态（处理过的消息、当前计划）
-//   <dir>/../v9/plans/index.json     9.0.0 旧索引：只读展示，legacy: true，绝不执行
+//   <dir>/plans/index.json            派生索引（可随时从计划文件重建）
+//   <dir>/session-state.json          会话级状态（处理过的消息、当前计划）
+//   <dir>/../v9/plans/index.json      9.0.0 旧索引：只读展示，legacy: true，绝不执行
 //
 // 四条硬规矩：
 //   1. 原子写：临时文件 → fsync → rename → 尽力 fsync 目录；任一步失败返回 STORE_IO，绝不假装成功。
@@ -86,7 +86,7 @@ const PLAN_STATES: readonly PlanState[] = [
 /** "还活着"的计划：能继续推进或需要用户处理；done/cancelled 不再算当前计划 */
 const LIVE_STATES = new Set<PlanState>(['draft', 'awaiting-confirm', 'ready', 'running', 'paused', 'blocked'])
 
-function messageOf(error: unknown): string {
+function describe(error: unknown): string {
   if (error instanceof Error) return error.message
   return typeof error === 'string' ? error : String(error)
 }
@@ -103,18 +103,20 @@ function isPlanState(value: unknown): value is PlanState {
   return typeof value === 'string' && (PLAN_STATES as readonly string[]).includes(value)
 }
 
-function toCount(value: unknown): number | null {
+/** 非负整数；脏值返回 null（调用方据此判该行无效） */
+function asCount(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null
   return Math.floor(value)
 }
 
-function toTimestamp(value: unknown): number | null {
+/** 非负时间戳；脏值返回 null */
+function asTimestamp(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null
   return Math.floor(value)
 }
 
 /** 看板一行里显示的任务名：压掉换行与多余空白、去掉结尾标点，超长截断 */
-function displayTask(text: string): string {
+function compactTask(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim().replace(/[：:、，,\s]+$/, '')
   return flat.length <= TASK_LIMIT ? flat : `${flat.slice(0, TASK_LIMIT - 1)}…`
 }
@@ -137,14 +139,14 @@ function sameRow(left: PlanIndexRow, right: PlanIndexRow): boolean {
 }
 
 /** 索引行严格校验：任何字段不合法都判该行无效，由调用方按计划文件重建 */
-function toIndexRow(value: unknown): PlanIndexRow | null {
+function parseIndexRow(value: unknown): PlanIndexRow | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
   if (typeof record.planId !== 'string' || !isSafeId(record.planId)) return null
   if (!isPlanState(record.state)) return null
-  const done = toCount(record.done)
-  const total = toCount(record.total)
-  const updatedAt = toTimestamp(record.updatedAt)
+  const done = asCount(record.done)
+  const total = asCount(record.total)
+  const updatedAt = asTimestamp(record.updatedAt)
   if (done === null || total === null || updatedAt === null || done > total) return null
   const sessionRaw = record.sessionId
   let sessionId: string | null
@@ -262,10 +264,10 @@ export class PlanStore {
    */
   list(): PlanIndexRow[] {
     return this.exclusive(() => {
-      const scanned = this.scanPlans()
-      const index = this.readIndex()
-      const reconciled = this.reconcile(index, scanned)
-      if (reconciled.changed) this.writeIndex(reconciled.rows)
+      const scanned = this.scanPlanRows()
+      const index = this.readIndexFile()
+      const reconciled = this.reconcileRows(index, scanned)
+      if (reconciled.changed) this.writeIndexFile(reconciled.rows)
       const main = reconciled.rows.map((row) => ({ ...row }))
       const legacy = this.listLegacy().filter((row) => !main.some((current) => current.planId === row.planId))
       return [...main, ...legacy]
@@ -275,7 +277,7 @@ export class PlanStore {
   /** 读计划：严格校验；不存在报 PLAN_NOT_FOUND，损坏报 STORE_CORRUPT；v9 旧档拒绝执行 */
   load(planId: string): Result<Plan, Failure> {
     if (!isSafeId(planId)) return fail(failure('PLAN_NOT_FOUND', `非法计划 id：${planId}`))
-    const file = this.planFile(planId)
+    const file = this.planPath(planId)
     if (!existsSync(file)) {
       return fail(failure('PLAN_NOT_FOUND', `计划 ${planId} 不存在（可能已被删除）`))
     }
@@ -284,14 +286,14 @@ export class PlanStore {
       text = readFileSync(file, 'utf8')
     } catch (error) {
       if (isMissingFile(error)) return fail(failure('PLAN_NOT_FOUND', `计划 ${planId} 不存在`))
-      return fail(failure('STORE_IO', `读取计划 ${planId} 失败：${messageOf(error)}`))
+      return fail(failure('STORE_IO', `读取计划 ${planId} 失败：${describe(error)}`))
     }
     let raw: unknown
     try {
       raw = JSON.parse(text) as unknown
     } catch (error) {
       return fail(
-        failure('STORE_CORRUPT', `计划 ${planId} 不是合法 JSON：${messageOf(error)}`, {
+        failure('STORE_CORRUPT', `计划 ${planId} 不是合法 JSON：${describe(error)}`, {
           detail: { planId, file },
         }),
       )
@@ -320,10 +322,10 @@ export class PlanStore {
     try {
       payload = `${JSON.stringify(planToFile(plan))}\n`
     } catch (error) {
-      return fail(failure('STORE_IO', `计划无法序列化：${messageOf(error)}`, { retryable: false }))
+      return fail(failure('STORE_IO', `计划无法序列化：${describe(error)}`, { retryable: false }))
     }
     return this.exclusive(() => {
-      const written = this.atomicWrite(this.planFile(plan.planId), payload, '写计划文件')
+      const written = this.writeAtomic(this.planPath(plan.planId), payload, '写计划文件')
       if (!written.ok) {
         this.record('plan', plan.planId, written.error.message)
         return fail(written.error)
@@ -347,18 +349,18 @@ export class PlanStore {
     if (!isSafeId(planId)) return fail(failure('STORE_IO', `非法计划 id：${planId}`, { retryable: false }))
     return this.exclusive(() => {
       try {
-        const file = this.planFile(planId)
+        const file = this.planPath(planId)
         if (existsSync(file)) unlinkSync(file)
-        const events = this.eventsFile(planId)
+        const events = this.eventsPath(planId)
         if (existsSync(events)) unlinkSync(events)
       } catch (error) {
-        const message = `删除计划 ${planId} 失败：${messageOf(error)}`
+        const message = `删除计划 ${planId} 失败：${describe(error)}`
         this.record('plan', planId, message)
         return fail(failure('STORE_IO', message))
       }
       // 绝不在"索引为空"时把索引写成空数组：先按磁盘扫描，再只摘掉这一行
-      const rows = [...this.scanPlans().values()].filter((row) => row.planId !== planId)
-      const written = this.writeIndex(sortRows(rows))
+      const rows = [...this.scanPlanRows().values()].filter((row) => row.planId !== planId)
+      const written = this.writeIndexFile(sortRows(rows))
       if (!written.ok) {
         return fail(
           failure('STORE_IO', `计划 ${planId} 的文件已删除，但索引更新失败：${written.error.message}`, {
@@ -381,12 +383,12 @@ export class PlanStore {
     try {
       const line = `${JSON.stringify({ at: Date.now(), ...event })}\n`
       mkdirSync(this.plansDir, { recursive: true })
-      fd = openSync(this.eventsFile(planId), 'a')
+      fd = openSync(this.eventsPath(planId), 'a')
       writeSync(fd, line)
       // 事件日志也落盘：断电后还能解释当时到底发生了什么
       fsyncSync(fd)
     } catch (error) {
-      this.record('event', planId, `事件日志写入失败（计划本身不受影响）：${messageOf(error)}`)
+      this.record('event', planId, `事件日志写入失败（计划本身不受影响）：${describe(error)}`)
     } finally {
       if (fd !== null) {
         try {
@@ -423,7 +425,7 @@ export class PlanStore {
     } catch (error) {
       this.logOnce(
         'session-state',
-        `会话状态读取失败，按空状态继续（下次保存会重写）：${messageOf(error)}`,
+        `会话状态读取失败，按空状态继续（下次保存会重写）：${describe(error)}`,
         'session-state',
         null,
       )
@@ -448,10 +450,10 @@ export class PlanStore {
     try {
       payload = `${JSON.stringify(normalizeSessionState(state))}\n`
     } catch (error) {
-      return fail(failure('STORE_IO', `会话状态无法序列化：${messageOf(error)}`, { retryable: false }))
+      return fail(failure('STORE_IO', `会话状态无法序列化：${describe(error)}`, { retryable: false }))
     }
     return this.exclusive(() => {
-      const written = this.atomicWrite(this.sessionStatePath, payload, '写会话状态')
+      const written = this.writeAtomic(this.sessionStatePath, payload, '写会话状态')
       if (!written.ok) this.record('session-state', null, written.error.message)
       return written
     })
@@ -465,7 +467,7 @@ export class PlanStore {
     try {
       raw = JSON.parse(readFileSync(this.legacyIndexPath, 'utf8')) as unknown
     } catch (error) {
-      this.logOnce('legacy-index', `9.0.0 旧索引读取失败，已跳过旧计划展示：${messageOf(error)}`, 'legacy', null)
+      this.logOnce('legacy-index', `9.0.0 旧索引读取失败，已跳过旧计划展示：${describe(error)}`, 'legacy', null)
       return []
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -480,7 +482,7 @@ export class PlanStore {
     const rows: PlanIndexRow[] = []
     const seen = new Set<string>()
     for (const item of plansRaw) {
-      const row = toIndexRow(item)
+      const row = parseIndexRow(item)
       if (!row || seen.has(row.planId)) {
         // 单行坏掉只跳过这一行，不连累其它旧计划；日志只写一次，避免每次 list 都刷屏
         this.logOnce('legacy-row', '9.0.0 旧索引里有坏行，已跳过该行', 'legacy', null)
@@ -495,7 +497,7 @@ export class PlanStore {
   /** 从计划文件重建索引（显式调用；失败写日志并记录，不抛错） */
   rebuildIndex(): void {
     this.exclusive(() => {
-      this.writeIndex(sortRows([...this.scanPlans().values()]))
+      this.writeIndexFile(sortRows([...this.scanPlanRows().values()]))
     })
   }
 
@@ -510,13 +512,13 @@ export class PlanStore {
    * 读索引：每次调用都重新读盘（不再有"长期不失效的 indexCache"）。
    * rows=null 表示"没有可用索引"；corrupt=true 表示文件存在但坏了（需要重建并写回）。
    */
-  private readIndex(): { rows: PlanIndexRow[] | null; corrupt: boolean } {
+  private readIndexFile(): { rows: PlanIndexRow[] | null; corrupt: boolean } {
     if (!existsSync(this.indexPath)) return { rows: null, corrupt: false }
     let raw: unknown
     try {
       raw = JSON.parse(readFileSync(this.indexPath, 'utf8')) as unknown
     } catch (error) {
-      this.logOnce('index-read', `索引文件损坏，改为按计划文件重建：${messageOf(error)}`, 'index', null)
+      this.logOnce('index-read', `索引文件损坏，改为按计划文件重建：${describe(error)}`, 'index', null)
       return { rows: null, corrupt: true }
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -536,7 +538,7 @@ export class PlanStore {
     const rows: PlanIndexRow[] = []
     const seen = new Set<string>()
     for (const item of body.plans) {
-      const row = toIndexRow(item)
+      const row = parseIndexRow(item)
       if (!row) {
         this.logOnce('index-row', '索引里有不合规的行，改为按计划文件重建', 'index', null)
         return { rows: null, corrupt: true }
@@ -552,14 +554,14 @@ export class PlanStore {
   }
 
   /** 扫描计划目录，按计划文件生成索引行；坏档跳过并记录，不连累其它计划 */
-  private scanPlans(): Map<string, PlanIndexRow> {
+  private scanPlanRows(): Map<string, PlanIndexRow> {
     const rows = new Map<string, PlanIndexRow>()
     let names: string[]
     try {
       if (!existsSync(this.plansDir)) return rows
       names = readdirSync(this.plansDir)
     } catch (error) {
-      this.logOnce('scan-dir', `列出计划目录失败：${messageOf(error)}`, 'plan', null)
+      this.logOnce('scan-dir', `列出计划目录失败：${describe(error)}`, 'plan', null)
       return rows
     }
     for (const name of names) {
@@ -572,7 +574,7 @@ export class PlanStore {
       try {
         parsed = planFromFile(JSON.parse(readFileSync(file, 'utf8')) as unknown, { allowLegacy: false })
       } catch (error) {
-        this.logOnce(`scan:${planId}`, `计划文件损坏，已跳过：${name}（${messageOf(error)}）`, 'plan', planId)
+        this.logOnce(`scan:${planId}`, `计划文件损坏，已跳过：${name}（${describe(error)}）`, 'plan', planId)
         continue
       }
       if (!parsed.ok) {
@@ -589,7 +591,7 @@ export class PlanStore {
   }
 
   /** 对账：索引行换成"计划文件真相"；changed=true 表示需要写回索引 */
-  private reconcile(
+  private reconcileRows(
     index: { rows: PlanIndexRow[] | null; corrupt: boolean },
     scanned: Map<string, PlanIndexRow>,
   ): { rows: PlanIndexRow[]; changed: boolean } {
@@ -615,24 +617,24 @@ export class PlanStore {
 
   /** 保存计划后更新索引：按磁盘重建行集合，再放上计划文件真相（绝不整体覆盖旧快照） */
   private upsertRow(plan: Plan): Result<void, Failure> {
-    const rows = [...this.scanPlans().values()].filter((row) => row.planId !== plan.planId)
+    const rows = [...this.scanPlanRows().values()].filter((row) => row.planId !== plan.planId)
     rows.push(this.rowOf(plan))
-    return this.writeIndex(sortRows(rows))
+    return this.writeIndexFile(sortRows(rows))
   }
 
   /** 写索引：失败重试一次；仍失败记录并返回 STORE_IO（调用方负责把失败传出去） */
-  private writeIndex(rows: PlanIndexRow[]): Result<void, Failure> {
-    const payload = this.indexPayload(rows)
-    const first = this.atomicWrite(this.indexPath, payload, '写索引')
+  private writeIndexFile(rows: PlanIndexRow[]): Result<void, Failure> {
+    const payload = this.buildIndexPayload(rows)
+    const first = this.writeAtomic(this.indexPath, payload, '写索引')
     if (first.ok) return ok(undefined)
-    const retried = this.atomicWrite(this.indexPath, payload, '写索引（已重试一次）')
+    const retried = this.writeAtomic(this.indexPath, payload, '写索引（已重试一次）')
     if (retried.ok) return ok(undefined)
     const message = `索引写入失败（已重试一次）：${retried.error.message}`
     this.record('index', null, message)
     return fail(failure('STORE_IO', message, { retryable: true, detail: { indexPath: this.indexPath } }))
   }
 
-  private indexPayload(rows: PlanIndexRow[]): string {
+  private buildIndexPayload(rows: PlanIndexRow[]): string {
     const plans = rows
       .filter((row) => row.legacy !== true)
       .map((row) => ({
@@ -653,7 +655,7 @@ export class PlanStore {
     return {
       planId: plan.planId,
       sessionId: plan.sessionId,
-      task: displayTask(plan.intent || plan.task),
+      task: compactTask(plan.intent || plan.task),
       state: plan.state,
       done: progress.done,
       total: progress.total,
@@ -663,11 +665,11 @@ export class PlanStore {
 
   // —————————————————————————— 文件与日志 ——————————————————————————
 
-  private planFile(planId: string): string {
+  private planPath(planId: string): string {
     return join(this.plansDir, `${planId}.json`)
   }
 
-  private eventsFile(planId: string): string {
+  private eventsPath(planId: string): string {
     return join(this.plansDir, `${planId}.events.jsonl`)
   }
 
@@ -675,7 +677,7 @@ export class PlanStore {
    * 原子写：tmp 文件 → fsync 文件 → rename → 尽力 fsync 目录。
    * 任何一步失败都清理临时文件并返回 STORE_IO——绝不"写一半还报成功"。
    */
-  private atomicWrite(target: string, text: string, what: string): Result<void, Failure> {
+  private writeAtomic(target: string, text: string, what: string): Result<void, Failure> {
     const directory = dirname(target)
     let temp: string | null = null
     try {
@@ -707,14 +709,14 @@ export class PlanStore {
           // 临时文件清理失败不重要：真正的错误是要返回的那一个
         }
       }
-      return fail(failure('STORE_IO', `${what}失败：${messageOf(error)}`, { retryable: true, detail: { target } }))
+      return fail(failure('STORE_IO', `${what}失败：${describe(error)}`, { retryable: true, detail: { target } }))
     }
-    this.fsyncDirectory(directory)
+    this.syncDirectory(directory)
     return ok(undefined)
   }
 
   /** rename 之后尽力 fsync 目录，让"改名"本身也落盘；个别平台不允许打开目录，只记录不判失败 */
-  private fsyncDirectory(directory: string): void {
+  private syncDirectory(directory: string): void {
     try {
       const fd = openSync(directory, 'r')
       try {
@@ -730,7 +732,7 @@ export class PlanStore {
       // 每个目录只记一次：写盘会频繁发生，日志不能刷屏
       this.logOnce(
         `dir-fsync:${directory}`,
-        `目录 fsync 不可用（已尽力，不影响写入结果）：${messageOf(error)}`,
+        `目录 fsync 不可用（已尽力，不影响写入结果）：${describe(error)}`,
         'directory',
         null,
       )

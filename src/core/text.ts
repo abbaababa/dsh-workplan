@@ -1,19 +1,25 @@
-// 纯文本工具（9.1.0 第二次全量重写）：长度估算、截断、JSON 提取、空白归一。
+// 纯文本工具（9.1.0 第三次全量重写）。
+// 模型输出不可信：长度要估、超长要显式截断、JSON 要从噪声里"捞出最后一个能解析的"。
 
-const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/
+/** 中日韩文字：一个字符约等于一个 token；其它语言约 4 字符一个 token */
+const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/
 
+/** 粗估 token 数（向上取整）：CJK 1 字 = 1 token，其余 4 字符 = 1 token */
 export function estimateTokens(text: string): number {
   if (!text) return 0
   let cjk = 0
   let other = 0
   for (const char of text) {
-    if (CJK.test(char)) cjk += 1
+    if (CJK_CHAR.test(char)) cjk += 1
     else other += 1
   }
   return Math.ceil(cjk + other / 4)
 }
 
-/** 截断并显式标注，绝不静默丢内容 */
+/**
+ * 截断并显式标注，绝不静默丢内容：
+ * 保留尾部（含提示）不超过 maxChars；maxChars<=0 视为不需要内容。
+ */
 export function clampText(text: string, maxChars: number, note = '已截断'): string {
   if (maxChars <= 0) return ''
   if (text.length <= maxChars) return text
@@ -21,13 +27,15 @@ export function clampText(text: string, maxChars: number, note = '已截断'): s
   return `${text.slice(0, keep)}…（${note} ${text.length - keep} 字符）`
 }
 
+/** 去掉最外层的一对 ``` 代码围栏（带语言名也去） */
 export function stripCodeFence(text: string): string {
   const trimmed = text.trim()
-  const fence = /^```(?:[a-zA-Z0-9_-]+)?\s*\n([\s\S]*?)\n```\s*$/.exec(trimmed)
-  return fence?.[1]?.trim() ?? trimmed
+  const fenced = /^```(?:[a-zA-Z0-9_-]+)?\s*\n([\s\S]*?)\n```\s*$/.exec(trimmed)
+  return fenced?.[1]?.trim() ?? trimmed
 }
 
-function matchBalanced(source: string, start: number): number | null {
+/** 从 start 处的 { 或 [ 出发，返回与之配对的闭括号下标；考虑字符串内的括号与转义 */
+function findBalancedEnd(source: string, start: number): number | null {
   const opener = source.charAt(start)
   if (opener !== '{' && opener !== '[') return null
   const closer = opener === '{' ? '}' : ']'
@@ -55,29 +63,33 @@ function matchBalanced(source: string, start: number): number | null {
   return null
 }
 
-/** 取"最后一个能解析的 JSON"：模型常把示例放前、答案放后；正文的 [1] 引用也不会被误抓 */
+/**
+ * 取"最后一个能解析的 JSON"：模型常把示例放前、答案放后；
+ * 正文里的 [1] 这类引用解析不过，自然不会误抓。嵌套在同一块内的重复候选跳过。
+ */
 export function extractJson(text: string): string | null {
   const source = stripCodeFence(text)
-  let found: string | null = null
-  let foundStart = -1
-  let foundEnd = -1
+  let best: string | null = null
+  let bestStart = -1
+  let bestEnd = -1
   for (let index = 0; index < source.length; index += 1) {
     const char = source.charAt(index)
     if (char !== '{' && char !== '[') continue
-    const end = matchBalanced(source, index)
+    const end = findBalancedEnd(source, index)
     if (end === null) continue
-    if (found !== null && index > foundStart && end <= foundEnd) continue
+    // 已被收下的外层区块里的候选：不重复解析（保留最先成功的那次）
+    if (best !== null && index > bestStart && end <= bestEnd) continue
     const candidate = source.slice(index, end + 1)
     try {
       JSON.parse(candidate)
-      found = candidate
-      foundStart = index
-      foundEnd = end
+      best = candidate
+      bestStart = index
+      bestEnd = end
     } catch {
-      // 不是合法 JSON：继续找
+      // 不是合法 JSON：继续往后找
     }
   }
-  return found
+  return best
 }
 
 export function safeJsonParse<T = unknown>(text: string): T | null {
@@ -90,15 +102,18 @@ export function safeJsonParse<T = unknown>(text: string): T | null {
   }
 }
 
+/** 统一换行与空白，压缩空行：界面与提示词都更稳 */
 export function normalizeWhitespace(text: string): string {
   return text.replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
 }
 
+/** 压成一行并限长（超长加省略号） */
 export function oneLine(text: string, maxChars = 200): string {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length <= maxChars ? flat : `${flat.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
+/** 多行去重压行：用于"要点列表"，空行与重复行直接丢掉 */
 export function sentences(lines: readonly string[]): string[] {
   const seen = new Set<string>()
   const result: string[] = []
@@ -115,6 +130,7 @@ export function readString(value: unknown): string | null {
   return typeof value === 'string' ? value : null
 }
 
+/** 安全序列化：循环引用等极端情况也不抛异常 */
 export function stringifySafe(value: unknown): string {
   try {
     return JSON.stringify(value)

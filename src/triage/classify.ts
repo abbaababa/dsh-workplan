@@ -1,4 +1,4 @@
-// 任务会诊（9.1.0 第二次全量重写）：用**一次**模型调用同时回答三件事：
+// 任务会诊（9.1.0 第三次全量重写）：用**一次**模型调用同时回答三件事：
 //   1) 这活是简单还是复杂？
 //   2) 要不要先问用户？
 //   3) 要问哪几个问题（必须带 2-4 个可点选选项、推荐项、multiSelect）？
@@ -7,9 +7,9 @@
 // （一个说复杂、一个说信息够），最终让用户看到自相矛盾的计划。
 //
 // 顺序（省钱的硬约束）：
-//   规则能定"明显简单"        → 直接结束，0 次模型调用；
+//   规则能定"明显简单"          → 直接结束，0 次模型调用；
 //   规则能定"明显复杂且结构清楚" → 0 次模型调用（编号步骤 + 明确产物，且用户没要求先问）；
-//   其余                      → 1 次模型调用（结论按"文本 + 模型 + 规则版本"缓存）。
+//   其余                        → 1 次模型调用（结论按"文本 + 模型 + 规则版本"缓存）。
 //
 // 硬闸门（契约 1.2）：
 //   用户明确写"不清楚先问、确认后再开始" → 必须问。模型只能补充问题，
@@ -17,9 +17,13 @@
 //
 // 降级纪律：模型不可用时不假装成功。source='fallback' 会写进返回值，
 // 上层据此"建计划但不自动执行"，并在界面上说明原因。
+//
+// 第三次重写新增（可选、本次不产出）：TaskAssessment.effortHint 预留接口，
+// 供后续"按难度分配推理等级"时把规则/模型给出的档位建议一并带出；不填就是没有，不影响任何旧路径。
 
 import type { Failure } from '../core/errors.js'
 import type { TriageResult } from '../core/types.js'
+import type { EffortHint } from '../plan/effort.js'
 import { clampText } from '../core/text.js'
 import { parseJsonObject, pickString } from '../adapt/json.js'
 import { parseQuestionsPayload } from '../plan/ask.js'
@@ -35,6 +39,11 @@ export interface TaskAssessment {
   questions: AskQuestion[]
   /** rule=规则定案（0 调用）；model=模型定案；cache=缓存；fallback=模型不可用 */
   source: 'rule' | 'model' | 'cache' | 'fallback'
+  /**
+   * 预留接口（第三次重写新增，本次不产出）：
+   * 等"按难度分配推理等级"接进来时，由这里带出档位建议；不填=没有建议，行为与旧版一致。
+   */
+  effortHint?: EffortHint
 }
 
 export interface AssessDeps {
@@ -65,6 +74,7 @@ export interface ParsedAssessment {
   confidence: number
 }
 
+/** 置信度只做展示：没有就给 0.7，越界收回 [0.3, 0.95] */
 function clampConfidence(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return 0.7
   return Math.min(0.95, Math.max(0.3, value))
@@ -98,13 +108,14 @@ export function parseAssessmentPayload(text: string, task = ''): ParsedAssessmen
 }
 
 /** 结构已经清楚（编号步骤 + 明确产物），且用户没要求先问：不需要模型也敢直接做 */
-function structurallyClear(text: string): boolean {
+function looksStructurallyClear(text: string): boolean {
   const steps = text.split('\n').filter((line) => /^\s*(?:\d+[.、)）]|[-*•])\s+\S/.test(line)).length
   const deliverable = /(报告|文档|表格|清单|脚本|代码|方案|readme|ppt|文件|页面|html)/i.test(text)
   return steps >= 2 && deliverable
 }
 
-function simpleAssessment(reason: string, source: 'rule' | 'fallback'): TaskAssessment {
+/** 不需要建计划的会诊结论：给空消息与"模型不可用且没有干活信号"共用 */
+function quietAssessment(reason: string, source: 'rule' | 'fallback'): TaskAssessment {
   return {
     triage: { kind: 'simple', confidence: source === 'rule' ? 0.9 : 0.35, reason, source },
     intent: { kind: 'ignore', questions: [], reason, source: 'fallback' },
@@ -117,10 +128,13 @@ function askIntent(questions: readonly AskQuestion[], reason: string, source: 'm
   return { kind: 'ask', questions: questions.map((item) => item.question), reason, source }
 }
 
-/** 缓存命中后，硬闸门仍要生效：用户要求先问，就必须有带选项的问题 */
-function applyDirectiveToCached(cached: CachedAssessment): CachedAssessment {
-  let questions = cached.intent.kind === 'ask' ? cached.questions : []
-  if (questions.length === 0) questions = fallbackQuestions()
+/**
+ * 缓存命中后，硬闸门仍要生效：用户要求先问，就必须有带选项的问题。
+ * 缓存里只有"要问"却没有问题对象时，用带选项的兜底题顶上，绝不发填空题。
+ */
+function forceCachedAsk(cached: CachedAssessment): CachedAssessment {
+  const cachedQuestions = cached.intent.kind === 'ask' ? cached.questions : []
+  const questions = cachedQuestions.length > 0 ? cachedQuestions : fallbackQuestions()
   const triage: TriageResult =
     cached.triage.kind === 'complex'
       ? cached.triage
@@ -134,13 +148,31 @@ function applyDirectiveToCached(cached: CachedAssessment): CachedAssessment {
   return { triage, intent, questions }
 }
 
+/** 调一次会诊模型；抛异常/失败/解析不出都返回 null，交由兜底分支处理 */
+async function consultModel(
+  deps: AssessDeps,
+  prompt: string,
+  text: string,
+): Promise<ParsedAssessment | null> {
+  if (typeof deps.callModel !== 'function') return null
+  let answer: { ok: true; text: string } | { ok: false; error: Failure } | null = null
+  try {
+    answer = await deps.callModel(prompt)
+  } catch {
+    // 调用方本应返回 Result；实现违约抛异常时按"模型不可用"处理，不把异常抛给主流程
+    answer = null
+  }
+  if (!answer || !answer.ok) return null
+  return parseAssessmentPayload(answer.text, text)
+}
+
 /**
  * 任务会诊：规则 → 缓存 → 一次模型调用。
  * 永不抛异常（模型调用异常按不可用处理）；降级一律写进 source 与 reason。
  */
 export async function assessTask(rawText: string, deps: AssessDeps = {}): Promise<TaskAssessment> {
   const text = normalizeTaskText(rawText)
-  if (!text) return simpleAssessment('空消息：没有可执行内容', 'rule')
+  if (!text) return quietAssessment('空消息：没有可执行内容', 'rule')
 
   const rule = ruleTriage(text)
   // 明显简单：插件完全不参与（不建计划），因此不存在"问不问"的问题
@@ -157,7 +189,7 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
   const directive = hasClarifyDirective(text)
 
   // 用户没要求先问、规则已判复杂、且结构清楚：0 次模型调用
-  if (!directive && rule?.kind === 'complex' && structurallyClear(text)) {
+  if (!directive && rule?.kind === 'complex' && looksStructurallyClear(text)) {
     return {
       triage: { kind: 'complex', confidence: 0.8, reason: '编号步骤 + 明确产物，结构清楚', source: 'rule' },
       intent: { kind: 'clear', questions: [], reason: '结构清楚，无需先问', source: 'fallback' },
@@ -166,70 +198,56 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
     }
   }
 
+  // ——— 缓存：同样的文本 + 同样的模型 + 同样的规则版本，才允许复用旧结论 ———
   const modelKey = deps.modelKey ?? 'unknown'
   const cacheKey = deps.cache ? deps.cache.keyFor(text, modelKey) : null
-
-  if (cacheKey && deps.cache) {
-    const cached = deps.cache.get(cacheKey)
-    if (cached) {
-      const usable = directive ? applyDirectiveToCached(cached) : cached
-      let questions = usable.intent.kind === 'ask' ? usable.questions : []
-      let intent = usable.intent
-      // 缓存里只有"要问"没有问题：留给 service 用模型现生成一次；模型失败才用兜底题
-      return {
-        triage: usable.triage,
-        intent: { ...intent, questions: questions.map((item) => item.question) },
-        questions,
-        source: 'cache',
-      }
+  const cached = cacheKey && deps.cache ? deps.cache.get(cacheKey) : null
+  if (cached) {
+    const usable = directive ? forceCachedAsk(cached) : cached
+    const questions = usable.intent.kind === 'ask' ? usable.questions : []
+    // 缓存里只有"要问"没有问题：留给 service 用模型现生成一次；模型失败才用兜底题
+    return {
+      triage: usable.triage,
+      intent: { ...usable.intent, questions: questions.map((item) => item.question) },
+      questions,
+      source: 'cache',
     }
   }
 
-  if (typeof deps.callModel === 'function') {
-    const prompt = `${ASSESS_INSTRUCTION}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
-    let answer: { ok: true; text: string } | { ok: false; error: Failure } | null = null
-    try {
-      answer = await deps.callModel(prompt)
-    } catch {
-      // 调用方本应返回 Result；实现违约抛异常时按"模型不可用"处理，不把异常抛给主流程
-      answer = null
-    }
-    if (answer && answer.ok) {
-      const parsed = parseAssessmentPayload(answer.text, text)
-      if (parsed) {
-        const meta = parsed.meta && !directive
-        // 模型说"不用问"但用户明确要求先问：硬闸门优先，理由也要如实写清
-        const forcedAsk = directive && !parsed.ask
-        const reason = forcedAsk ? '用户明确要求先问，按硬闸门必须问' : parsed.reason
-        let complex = parsed.complex ?? rule?.kind === 'complex'
-        // 硬闸门：要求先问 / 模型说要问，都意味着这是需要建计划的任务
-        if (directive || parsed.ask) complex = true
-        let questions = meta ? [] : parsed.questions
-        const ask = meta ? false : parsed.ask || directive
-        // 模型说要问却没给出合格问题：留给 service 用专门的提问调用生成；失败才用兜底题
-        if (!ask) questions = []
+  // ——— 一次模型会诊 ———
+  const prompt = `${ASSESS_INSTRUCTION}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
+  const parsed = await consultModel(deps, prompt, text)
+  if (parsed) {
+    const meta = parsed.meta && !directive
+    // 模型说"不用问"但用户明确要求先问：硬闸门优先，理由也要如实写清
+    const forcedAsk = directive && !parsed.ask
+    const reason = forcedAsk ? '用户明确要求先问，按硬闸门必须问' : parsed.reason
+    let complex = parsed.complex ?? rule?.kind === 'complex'
+    // 硬闸门：要求先问 / 模型说要问，都意味着这是需要建计划的任务
+    if (directive || parsed.ask) complex = true
+    const ask = meta ? false : parsed.ask || directive
+    // 模型说要问却没给出合格问题：留给 service 用专门的提问调用生成；失败才用兜底题
+    const questions = ask ? (meta ? [] : parsed.questions) : []
 
-        const triage: TriageResult = meta
-          ? { kind: 'simple', confidence: 0.9, reason: parsed.reason, source: 'model' }
-          : {
-              kind: complex ? 'complex' : 'simple',
-              confidence: parsed.confidence,
-              reason,
-              source: 'model',
-            }
-        const intent: IntentResult = meta
-          ? { kind: 'meta', questions: [], reason: parsed.reason, source: 'model' }
-          : ask
-            ? askIntent(questions, reason, 'model')
-            : { kind: 'clear', questions: [], reason, source: 'model' }
+    const triage: TriageResult = meta
+      ? { kind: 'simple', confidence: 0.9, reason: parsed.reason, source: 'model' }
+      : {
+          kind: complex ? 'complex' : 'simple',
+          confidence: parsed.confidence,
+          reason,
+          source: 'model',
+        }
+    const intent: IntentResult = meta
+      ? { kind: 'meta', questions: [], reason: parsed.reason, source: 'model' }
+      : ask
+        ? askIntent(questions, reason, 'model')
+        : { kind: 'clear', questions: [], reason, source: 'model' }
 
-        if (cacheKey && deps.cache) deps.cache.set(cacheKey, { triage, intent, questions })
-        return { triage, intent, questions, source: 'model' }
-      }
-    }
+    if (cacheKey && deps.cache) deps.cache.set(cacheKey, { triage, intent, questions })
+    return { triage, intent, questions, source: 'model' }
   }
 
-  // 兜底：模型不可用/输出无法解析。按"有干活信号 → 复杂但不自动执行"处理，并如实标注来源。
+  // ——— 兜底：模型不可用/输出无法解析。如实标注来源，绝不编造成"模型结论" ———
   const reasonSuffix = '判定模型不可用，按保守策略处理且不自动执行'
   if (!directive && isMetaAboutPlugin(text) && !hasWorkSignal(text)) {
     return {
@@ -260,7 +278,7 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
     }
   }
 
-  return simpleAssessment('没有干活信号；判定模型不可用，按简单处理', 'fallback')
+  return quietAssessment('没有干活信号；判定模型不可用，按简单处理', 'fallback')
 }
 
 /**

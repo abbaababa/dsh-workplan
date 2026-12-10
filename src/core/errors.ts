@@ -1,6 +1,8 @@
-// 失败分类（9.1.0 第二次全量重写）。
-// 每个失败都要能回答：能不能重试、要不要让用户看见、给日志与给用户的话严格分开。
+// 失败分类（9.1.0 第三次全量重写）。
+// 一条失败记录必须能回答四件事：属于哪类、能不能重试、日志里写什么、给用户看什么。
+// 给用户的话（publicMessage）与给日志的话（message）严格分开，界面绝不显示英文栈信息。
 
+/** 失败码：覆盖模型、拆解、状态机、核验、存储、配置六类 */
 export type FailureCode =
   | 'MODEL_RATE_LIMITED'
   | 'MODEL_QUOTA_EXCEEDED'
@@ -46,7 +48,8 @@ export interface Failure {
   detail?: unknown
 }
 
-const RETRYABLE = new Set<FailureCode>([
+/** 默认可重试的失败码：限流、超时、暂时不可用、格式不合规（已自动修复）、网络抖动、存储重试 */
+const RETRYABLE_CODES: ReadonlySet<FailureCode> = new Set<FailureCode>([
   'MODEL_RATE_LIMITED',
   'MODEL_TIMEOUT',
   'MODEL_UNAVAILABLE',
@@ -57,7 +60,8 @@ const RETRYABLE = new Set<FailureCode>([
   'STORE_IO',
 ])
 
-const PUBLIC: Record<FailureCode, string> = {
+/** 每类失败给用户看的一句话：必须是中文、人话、说清后果与下一步 */
+const PUBLIC_MESSAGES: Record<FailureCode, string> = {
   MODEL_RATE_LIMITED: '模型被限流了，稍等会自动重试；仍不行会换备用模型',
   MODEL_QUOTA_EXCEEDED: '模型额度用完了，需要换模型或等额度恢复',
   MODEL_TIMEOUT: '模型响应超时了，已中止这次请求',
@@ -94,27 +98,33 @@ const PUBLIC: Record<FailureCode, string> = {
   UNEXPECTED: '发生了未预期的错误',
 }
 
+/** 网络层错误码：可重试 */
+const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE'])
+/** 文件层错误码：可归类为存储读写失败，重试通常无意义 */
+const FS_ERROR_CODES: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOSPC', 'EMFILE'])
+
+/** 构造一条失败：默认重试性来自码表，可显式覆盖 */
 export function failure(
   code: FailureCode,
   message: string,
   extra: { retryable?: boolean; retryAfterMs?: number; detail?: unknown } = {},
 ): Failure {
-  const result: Failure = {
+  const built: Failure = {
     code,
     message,
-    publicMessage: PUBLIC[code],
-    retryable: extra.retryable ?? RETRYABLE.has(code),
+    publicMessage: PUBLIC_MESSAGES[code],
+    retryable: extra.retryable ?? RETRYABLE_CODES.has(code),
   }
-  if (extra.retryAfterMs !== undefined) result.retryAfterMs = extra.retryAfterMs
-  if (extra.detail !== undefined) result.detail = extra.detail
-  return result
+  if (extra.retryAfterMs !== undefined) built.retryAfterMs = extra.retryAfterMs
+  if (extra.detail !== undefined) built.detail = extra.detail
+  return built
 }
 
 export function isRetryable(value: Failure): boolean {
   return value.retryable
 }
 
-/** 取消判定：AbortSignal/AbortError/宿主取消原因都算取消，不算超时 */
+/** 取消判定：AbortSignal/AbortError/宿主取消原因都算取消，绝不当成超时（9.0.0 的病根） */
 export function isAbortLike(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const record = error as Record<string, unknown>
@@ -123,7 +133,8 @@ export function isAbortLike(error: unknown): boolean {
   return message.includes('aborted by') || message.includes('cancelled by') || message.includes('canceled by')
 }
 
-function readStatus(error: unknown): number | null {
+/** HTTP 状态码：只接受 100-599 的数值，字段名 status 或 statusCode */
+function statusOf(error: unknown): number | null {
   if (!error || typeof error !== 'object') return null
   const record = error as Record<string, unknown>
   for (const key of ['status', 'statusCode']) {
@@ -133,7 +144,8 @@ function readStatus(error: unknown): number | null {
   return null
 }
 
-function readRetryAfter(error: unknown): number | undefined {
+/** 429 的 Retry-After：优先响应头（秒），其次错误对象上的 retryAfterMs */
+function retryAfterOf(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return undefined
   const record = error as Record<string, unknown>
   const headers = record.headers
@@ -146,9 +158,6 @@ function readRetryAfter(error: unknown): number | undefined {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined
 }
 
-const NETWORK_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE'])
-const FS_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOSPC', 'EMFILE'])
-
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message
   if (typeof error === 'string') return error
@@ -159,14 +168,24 @@ function messageOf(error: unknown): string {
   }
 }
 
-/** 顺序：先判取消，再判 HTTP 状态，再判错误码，最后才看文本关键词 */
+function errorCodeOf(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null
+  const code = (error as Record<string, unknown>).code
+  return typeof code === 'string' ? code : null
+}
+
+/**
+ * 分类顺序（顺序本身就是规则，不可调换）：
+ * 取消 → HTTP 状态 → 系统错误码 → 文本关键词 → 语法错误 → 兜底。
+ */
 export function classifyError(error: unknown): Failure {
   const message = messageOf(error)
   const lower = message.toLowerCase()
-  const status = readStatus(error)
-  const retryAfterMs = readRetryAfter(error)
+  const status = statusOf(error)
+  const retryAfterMs = retryAfterOf(error)
 
   if (isAbortLike(error)) return failure('CANCELLED', message, { retryable: false })
+
   if (status === 429) {
     return failure('MODEL_RATE_LIMITED', message, {
       retryable: true,
@@ -183,12 +202,10 @@ export function classifyError(error: unknown): Failure {
   }
   if (status !== null && status >= 500) return failure('MODEL_UNAVAILABLE', message, { retryable: true })
 
-  if (typeof error === 'object' && error !== null) {
-    const code = (error as Record<string, unknown>).code
-    if (typeof code === 'string') {
-      if (NETWORK_CODES.has(code)) return failure('NETWORK_ERROR', message, { retryable: true })
-      if (FS_CODES.has(code)) return failure('STORE_IO', message, { retryable: false })
-    }
+  const code = errorCodeOf(error)
+  if (code !== null) {
+    if (NETWORK_ERROR_CODES.has(code)) return failure('NETWORK_ERROR', message, { retryable: true })
+    if (FS_ERROR_CODES.has(code)) return failure('STORE_IO', message, { retryable: false })
   }
 
   if (lower.includes('timeout') || lower.includes('timed out')) return failure('MODEL_TIMEOUT', message, { retryable: true })
@@ -202,6 +219,7 @@ export function classifyError(error: unknown): Failure {
   return failure('UNEXPECTED', message)
 }
 
+/** 界面上只显示这一句；日志里用 failure.message */
 export function publicText(value: Failure): string {
   return value.publicMessage
 }

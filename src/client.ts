@@ -1,7 +1,10 @@
-// dsh-workplan 9.1.0 看板（浏览器端，单文件经典脚本）
+// dsh-workplan 9.1.0 看板（浏览器端，单文件经典脚本；第三次全量重写）
 //
 // 外观与 9.0.0 / 9.1.0 保持不变（用户明确要求"外观保持现在这样"）：同样的标题栏、状态卡、
-// 三个数字、计划列表、子任务卡与证据折叠。本次只重写"数据层 + 状态处理"，修掉这些病根：
+// 三个数字、计划列表、子任务卡与证据折叠。第三次重写只做"附加信息"：
+//   子任务卡状态旁多一个中性小标签（轻 · low / 重 · high / 关键 · max，悬停看理由），
+//   计划头部在子任务带档位时多一行"难度分布"；旧数据没有这些字段时什么都不显示。
+// 既有配色、间距、文案与布局一律不动。仍保持这些修过的病根：
 //   1. skipped 不算完成：只有 done 计入完成数；skipped 显示"已跳过"，绝不显示成"已通过"。
 //   2. 子任务新增 waiting（等待上游）：显示"等待上游"，不计完成，也不按失败染色。
 //   3. 计划 8 态齐全：awaiting-confirm 展示待确认问题，blocked 展示真实卡住原因。
@@ -66,6 +69,10 @@ interface SubtaskView {
   acceptance: Array<{ id: string; text: string }>
   kind: string
   readOnly: boolean
+  /** 难度档：第三次重写新增。旧数据没有这个字段，界面就不显示档位标签 */
+  effortTier?: string
+  /** 定档理由：只用于标签的悬停提示，不占版面 */
+  effortReason?: string
 }
 
 interface ReportView {
@@ -260,6 +267,10 @@ const LOCALE: { zh: Record<string, string>; en: Record<string, string> } = {
     blockedNoDetail: '已受阻，暂无更细的原因记录',
     legacyReadOnly: '旧版计划（只读），不能暂停或取消',
     degradation: '降级说明',
+    effort_light: '轻',
+    effort_heavy: '重',
+    effort_critical: '关键',
+    effort_dist: '难度分布',
   },
   en: {
     panel: 'Task progress',
@@ -322,6 +333,10 @@ const LOCALE: { zh: Record<string, string>; en: Record<string, string> } = {
     blockedNoDetail: 'Blocked; no detailed reason recorded',
     legacyReadOnly: 'Legacy plan (read-only), pause and cancel are disabled',
     degradation: 'Degraded',
+    effort_light: 'Light',
+    effort_heavy: 'Heavy',
+    effort_critical: 'Critical',
+    effort_dist: 'Difficulty',
   },
 }
 
@@ -450,6 +465,11 @@ const PANEL_CSS = `
 .wp9-subtask-title { flex: 1 1 140px; font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
 .wp9-subtask-meta { font-size: 11.5px; color: var(--wp9-muted); overflow-wrap: anywhere; }
 .wp9-subtask-summary { font-size: 12.5px; color: var(--wp9-text); overflow-wrap: anywhere; }
+.wp9-effort {
+  flex: none; border-radius: 999px; padding: 1px 8px; white-space: nowrap;
+  font-size: 10.5px; font-weight: 600; color: var(--wp9-muted);
+  background: var(--wp9-layer); font-variant-numeric: tabular-nums;
+}
 .wp9-note { font-size: 11.5px; color: var(--wp9-muted); overflow-wrap: anywhere; }
 .wp9-note[data-tone="bad"] { color: var(--wp9-bad); }
 .wp9-note[data-tone="busy"] { color: var(--wp9-warn); }
@@ -611,6 +631,54 @@ function planLabelKey(state: string): string {
 
 function subtaskLabelKey(state: string): string {
   return SUBTASK_LABEL[state] ?? 'st_unknown'
+}
+
+// ───────────────────────────── 难度档（第三次重写新增，纯附加信息） ─────────────────────────────
+
+/** 只认三档；旧数据 / 脏值一律当"没有"，绝不显示成奇怪标签 */
+const EFFORT_TIERS: ReadonlySet<string> = new Set(['light', 'heavy', 'critical'])
+
+/** 档位 → 文案 key（轻 / 重 / 关键） */
+const EFFORT_LABEL: Record<string, string> = {
+  light: 'effort_light',
+  heavy: 'effort_heavy',
+  critical: 'effort_critical',
+}
+
+/** 档位 → 推理等级（与 effort.ts 的档位映射保持一致） */
+const EFFORT_LEVEL: Record<string, string> = { light: 'low', heavy: 'high', critical: 'max' }
+
+function normalizeEffortTier(value: unknown): string {
+  const text = asText(value).trim()
+  return EFFORT_TIERS.has(text) ? text : ''
+}
+
+function effortLabelKey(tier: string): string {
+  return EFFORT_LABEL[tier] ?? 'st_unknown'
+}
+
+function effortLevelOf(tier: string): string {
+  return EFFORT_LEVEL[tier] ?? ''
+}
+
+interface EffortCounts {
+  light: number
+  heavy: number
+  critical: number
+  /** 带档位的子任务总数：0 表示旧数据，界面不显示"难度分布" */
+  total: number
+}
+
+/** 计划级难度分布：一条档位都没有就返回 null（旧数据正常显示、不报错） */
+function effortSummaryOf(subtasks: readonly SubtaskView[]): EffortCounts | null {
+  const counts: EffortCounts = { light: 0, heavy: 0, critical: 0, total: 0 }
+  for (const subtask of subtasks) {
+    const tier = subtask.effortTier ?? ''
+    if (!EFFORT_TIERS.has(tier)) continue
+    counts[tier as 'light' | 'heavy' | 'critical'] += 1
+    counts.total += 1
+  }
+  return counts.total > 0 ? counts : null
 }
 
 // ───────────────────────────── 展示辅助 ─────────────────────────────
@@ -779,7 +847,7 @@ function normalizeSubtasks(input: unknown): SubtaskView[] {
       if (!checkId) continue
       acceptance.push({ id: checkId, text: asText(check['text']) })
     }
-    out.push({
+    const view: SubtaskView = {
       id,
       title: asText(record['title']) || id,
       goal: asText(record['goal']),
@@ -788,7 +856,16 @@ function normalizeSubtasks(input: unknown): SubtaskView[] {
       acceptance,
       kind: asText(record['kind']),
       readOnly: asFlag(record['readOnly']),
-    })
+    }
+    // 第三次重写新增字段：有合法档位才带上，旧数据保持"没有这两个字段"的样子；
+    // 理由只解释档位，档位不合法时理由一并丢弃（不展示孤立理由）
+    const tier = normalizeEffortTier(record['effortTier'])
+    if (tier) {
+      view.effortTier = tier
+      const reason = asText(record['effortReason']).trim()
+      if (reason) view.effortReason = reason
+    }
+    out.push(view)
   }
   return out
 }
@@ -1206,6 +1283,9 @@ window.__ModuleLoader__?.load({
         subtask.dependsOn.length > 0 ? `${t('depends')}：${subtask.dependsOn.join('、')}` : '',
         subtask.readOnly ? t('readOnly') : '',
       ].filter((part) => part.length > 0)
+      // 档位标签：中性小字，紧挨状态标签；没有档位（旧数据）就完全不出现在 DOM 里
+      const effortTier = subtask.effortTier ?? ''
+      const showEffort = EFFORT_TIERS.has(effortTier)
 
       return h(
         'article',
@@ -1216,6 +1296,17 @@ window.__ModuleLoader__?.load({
           h('span', { className: 'wp9-subtask-id' }, subtask.id),
           h('span', { className: 'wp9-subtask-title' }, subtask.title),
           h(Pill, { text: t(subtaskLabelKey(state)), tone: toneOf(state) }),
+          showEffort
+            ? h(
+                'span',
+                {
+                  className: 'wp9-effort',
+                  'data-tier': effortTier,
+                  title: subtask.effortReason || undefined,
+                },
+                `${t(effortLabelKey(effortTier))} · ${effortLevelOf(effortTier)}`,
+              )
+            : null,
         ),
         meta.length > 0 ? h('div', { className: 'wp9-subtask-meta' }, meta.join(' · ')) : null,
         summary ? h('div', { className: 'wp9-subtask-summary' }, summary) : null,
@@ -1287,6 +1378,8 @@ window.__ModuleLoader__?.load({
       const usage = plan?.usage ?? null
       const usedTokens = usage ? usage.inputTokens + usage.outputTokens : 0
       const limitTokens = plan?.budget.maxTokens ?? 0
+      // 难度分布：只统计带合法档位的子任务；一条都没有（旧数据）就不显示这一行
+      const effort = plan ? effortSummaryOf(plan.subtasks) : null
       const questions = plan?.pendingQuestions ?? []
       const needsConfirm = state === 'awaiting-confirm' || questions.length > 0
       const issues = plan && state === 'blocked' ? planIssues(plan) : []
@@ -1349,6 +1442,13 @@ window.__ModuleLoader__?.load({
                   `${t('progress')} · ${percent}%${counts.skipped > 0 ? ` · ${t('st_skipped')} ${counts.skipped}` : ''}`,
                 ),
               ),
+              effort
+                ? h(
+                    'div',
+                    { className: 'wp9-note' },
+                    `${t('effort_dist')}：${t('effort_light')} ${effort.light} / ${t('effort_heavy')} ${effort.heavy} / ${t('effort_critical')} ${effort.critical}`,
+                  )
+                : null,
               needsConfirm ? h('div', { className: 'wp9-note', 'data-tone': 'busy' }, h('b', null, t('needConfirm'))) : null,
               questions.length > 0
                 ? h(
@@ -1628,6 +1728,9 @@ window.__ModuleLoader__?.load({
         planLabelKey,
         subtaskLabelKey,
         toneOf,
+        effortSummaryOf,
+        effortLabelKey,
+        effortLevelOf,
       },
       apply(ctx: PluginContext) {
         ctx.effect(() => injectStyles())

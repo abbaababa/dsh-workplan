@@ -1,4 +1,4 @@
-// 向用户提问（选择题协议，9.1.0 第二次全量重写）。
+// 向用户提问（选择题协议，9.1.0 第三次全量重写）。
 //
 // 三条铁律（契约 1.2）：
 //   1. 问题与选项都由会话模型读完任务后生成；代码只在中性兜底里出现"通用问题"，
@@ -10,6 +10,9 @@
 //
 // 解析纪律：JSON 只经 adapt/json.ts；字段类型不对按"没有"处理；解析不出就返回空数组，
 // 由上层决定重出一次或改用兜底问题，绝不生成"半个问题"。
+//
+// 与上一版相比，导出名、卡片的选项/推荐/多选语义、兜底选项文字全部保持一致；
+// 内部按"清洗 → 收窄 → 解析 → 出题 → 问卡 → 拼回"六段重排，单段可单独测试。
 
 import type { Agent, DshContext, QuestionAnswer, QuestionItem, QuestionRequest } from '../core/dsh-types.js'
 import type { Failure } from '../core/errors.js'
@@ -31,6 +34,7 @@ export interface AskQuestion {
 export const MAX_QUESTIONS = 3
 export const MIN_OPTIONS = 2
 export const MAX_OPTIONS = 4
+
 const MAX_QUESTION_CHARS = 160
 const MIN_QUESTION_CHARS = 6
 const MAX_OPTION_CHARS = 30
@@ -55,18 +59,22 @@ export const QUESTIONS_INSTRUCTION = [
   '7) 没有选项的问题会被直接丢弃：不要输出只有 question 没有 options 的问题。',
 ].join('\n')
 
+/** 空话问题：把"该问什么"又推回给用户 */
 const META_QUESTION =
   /(哪些地方需要我|你要我问|需要我先向你确认什么|告诉我要问什么|你想让我问|需要确认什么|还有什么要补充)/
+/** 是否题：答完等于没答 */
 const YES_NO_ONLY = /^(?:是|否|对|不对|要|不要|可以|不可以|好|不好|行|不行)[？?]?$/
+/** 空泛问法：没有指向任何具体内容 */
 const VAGUE_QUESTION = /^(?:你|您)?(?:希望|想要|需要)(?:我)?(?:怎么|如何)(?:做|处理|办|弄)[？?]?$/
+/** 占位选项："其他/随便/不知道"不是做法，选了也补不出信息 */
 const PLACEHOLDER_OPTION = /^(?:其他|其它|其它选项|以上都不是|自定义|随便|都行|无所谓|不知道|不清楚)$/
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
 /** 问题本身是否像一个"能回答、会改变交付物"的具体问题 */
-function goodQuestion(question: string): boolean {
+function isWorthAsking(question: string): boolean {
   if (question.length < MIN_QUESTION_CHARS || question.length > MAX_QUESTION_CHARS) return false
   if (META_QUESTION.test(question)) return false
   if (YES_NO_ONLY.test(question)) return false
@@ -74,10 +82,11 @@ function goodQuestion(question: string): boolean {
   return true
 }
 
+/** 把任意形状的选项收成一行短标签；空串/占位词/超长都按"没有"处理 */
 function cleanOption(value: unknown): string | null {
   let label: string | null = null
   if (typeof value === 'string') label = value.trim()
-  else if (isRecord(value)) label = readString(value.label, 80) ?? readString(value.text, 80)
+  else if (isPlainObject(value)) label = readString(value.label, 80) ?? readString(value.text, 80)
   if (!label) return null
   const flat = label.replace(/\s+/g, ' ').trim()
   if (!flat) return null
@@ -87,15 +96,24 @@ function cleanOption(value: unknown): string | null {
 
 /** 读取选项列表：去空、去重、最多 4 个；少于 2 个视为"没有选项" */
 function readOptions(value: unknown): string[] {
-  const list: string[] = []
+  const labels: string[] = []
   for (const item of Array.isArray(value) ? value : []) {
     const label = cleanOption(item)
     if (!label) continue
-    if (list.includes(label)) continue
-    list.push(label)
-    if (list.length >= MAX_OPTIONS) break
+    if (labels.includes(label)) continue
+    labels.push(label)
+    if (labels.length >= MAX_OPTIONS) break
   }
-  return list
+  return labels
+}
+
+/** 把推荐项下标收进 [0, count-1]；数字字符串也认（模型常把 2 写成 "2"） */
+function readRecommended(value: unknown, optionCount: number): number {
+  let raw: number | null = null
+  if (typeof value === 'number' && Number.isFinite(value)) raw = value
+  else if (typeof value === 'string' && /^\d+$/.test(value.trim())) raw = Number(value.trim())
+  if (raw === null) return 0
+  return Math.min(optionCount - 1, Math.max(0, Math.floor(raw)))
 }
 
 /**
@@ -111,29 +129,19 @@ export function isValidAskQuestion(value: unknown): value is AskQuestion {
  * 没有选项（或只有一个选项）→ null：这是"填空题"，按契约拒收。
  */
 export function normalizeAskQuestion(raw: unknown): AskQuestion | null {
-  if (!isRecord(raw)) return null
+  if (!isPlainObject(raw)) return null
   const question = readString(raw.question ?? raw.q ?? raw.text, MAX_QUESTION_CHARS)
-  if (!question || !goodQuestion(question)) return null
+  if (!question || !isWorthAsking(question)) return null
   const options = readOptions(raw.options ?? raw.choices)
   if (options.length < MIN_OPTIONS) return null
 
-  const optionCount = options.length
-  const rawRecommended = raw.recommended
-  let recommended = 0
-  if (typeof rawRecommended === 'number' && Number.isFinite(rawRecommended)) {
-    recommended = Math.min(optionCount - 1, Math.max(0, Math.floor(rawRecommended)))
-  } else if (typeof rawRecommended === 'string' && /^\d+$/.test(rawRecommended.trim())) {
-    recommended = Math.min(optionCount - 1, Math.max(0, Number(rawRecommended.trim())))
-  }
-
   const header = readString(raw.header, 20)
   // 多选只由模型判断：像"两者都要"这种选项本身就是一个互斥的单选项，不能自动改成多选
-  const multiSelect = raw.multiSelect === true
   return {
     question,
     options,
-    recommended,
-    multiSelect,
+    recommended: readRecommended(raw.recommended, options.length),
+    multiSelect: raw.multiSelect === true,
     ...(header ? { header } : {}),
   }
 }
@@ -156,11 +164,11 @@ export function parseQuestionsPayload(text: string, task = ''): AskQuestion[] {
       break
     }
   }
-  const objects = readObjectArray(raw, MAX_QUESTIONS * 2)
+
+  const taskText = String(task ?? '').trim()
   const accepted: AskQuestion[] = []
   const seen = new Set<string>()
-  const taskText = String(task ?? '').trim()
-  for (const item of objects) {
+  for (const item of readObjectArray(raw, MAX_QUESTIONS * 2)) {
     const question = normalizeAskQuestion(item)
     if (!question) continue
     if (seen.has(question.question)) continue
@@ -185,6 +193,27 @@ export interface GeneratedQuestions {
 }
 
 /**
+ * 调一次模型并解析问题。
+ *   null → 这次调用根本不可用（失败/抛异常）：调用方必须立刻停止，绝不换一次再花钱；
+ *   []   → 调通了但没有合格问题：允许按"重出一次"的规矩再试。
+ */
+async function tryGenerate(
+  callModel: GenerateQuestionsDeps['callModel'],
+  prompt: string,
+  taskText: string,
+): Promise<AskQuestion[] | null> {
+  let answer: { ok: true; text: string } | { ok: false; error: Failure } | null = null
+  try {
+    answer = await callModel(prompt)
+  } catch {
+    // 调用方本应返回 Result；实现违约抛异常时按"模型不可用"处理，不把异常抛给主流程
+    answer = null
+  }
+  if (!answer || !answer.ok) return null
+  return parseQuestionsPayload(answer.text, taskText)
+}
+
+/**
  * 让模型读任务后生成"带选项"的问题；校验不过最多重出一次（只一次）。
  * 只调用模型，不接触用户界面，也不缓存（同一任务只问一次由上层保证）。
  */
@@ -193,16 +222,10 @@ export async function generateQuestions(deps: GenerateQuestionsDeps): Promise<Ge
   if (!taskText) return { questions: [], source: 'fallback' }
   const prompt = `${QUESTIONS_INSTRUCTION}\n\n任务原文：\n${clampText(taskText, 1_500, '原文较长已截断')}`
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let answer: { ok: true; text: string } | { ok: false; error: Failure } | null = null
-    try {
-      answer = await deps.callModel(prompt)
-    } catch {
-      // 调用方本应返回 Result；实现违约抛异常时按"模型不可用"处理，不把异常抛给主流程
-      answer = null
-    }
-    if (!answer || !answer.ok) break
-    const parsed = parseQuestionsPayload(answer.text, taskText)
-    if (parsed.length > 0) return { questions: parsed, source: 'model' }
+    const questions = await tryGenerate(deps.callModel, prompt, taskText)
+    // 调用不可用就立刻收手；只有"调通了但没合格问题"才允许重出一次
+    if (questions === null) break
+    if (questions.length > 0) return { questions, source: 'model' }
   }
   return { questions: [], source: 'fallback' }
 }
@@ -268,6 +291,7 @@ function toQuestionItem(question: AskQuestion, index: number): QuestionItem {
   return item
 }
 
+/** 从宿主回传的答案里取一道题的回答：同 id 优先，其次按顺序；自定义优先于点选 */
 function readAnswer(answer: QuestionAnswer | null, index: number): string {
   const list = Array.isArray(answer?.answers) ? answer.answers : []
   const id = `q${index + 1}`
@@ -308,6 +332,9 @@ export async function askClarification(deps: AskDeps): Promise<AskOutcome> {
   const onAbort = (): void => controller.abort(deps.signal?.reason ?? new Error('CANCELLED'))
   deps.signal?.addEventListener('abort', onAbort, { once: true })
 
+  const failureReason = (): AskOutcome['reason'] =>
+    timedOut ? 'timeout' : deps.signal?.aborted ? 'cancelled' : 'unavailable'
+
   try {
     const request: QuestionRequest = {
       agent: deps.agent,
@@ -321,23 +348,13 @@ export async function askClarification(deps: AskDeps): Promise<AskOutcome> {
       else controller.signal.addEventListener('abort', () => resolve(null), { once: true })
     })
     const answer = await Promise.race([askPromise, aborted])
-    if (!answer) {
-      return {
-        ok: false,
-        answers: [],
-        reason: timedOut ? 'timeout' : deps.signal?.aborted ? 'cancelled' : 'unavailable',
-      }
-    }
+    if (!answer) return { ok: false, answers: [], reason: failureReason() }
     const values = questions.map((_, index) => readAnswer(answer, index))
     if (values.every((value) => !value)) return { ok: false, answers: [], reason: 'unavailable' }
     return { ok: true, answers: values, reason: 'answered' }
   } catch {
     // 宿主问答服务报错/被中途打断：如实返回"没拿到答案"，由上层保留待确认，绝不编造回答
-    return {
-      ok: false,
-      answers: [],
-      reason: timedOut ? 'timeout' : deps.signal?.aborted ? 'cancelled' : 'unavailable',
-    }
+    return { ok: false, answers: [], reason: failureReason() }
   } finally {
     clearTimeout(timer)
     deps.signal?.removeEventListener('abort', onAbort)

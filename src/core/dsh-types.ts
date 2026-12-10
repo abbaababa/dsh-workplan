@@ -1,5 +1,8 @@
-// DSH 宿主接口声明（9.1.0 第二次全量重写）。
-// 依据本机 @deepseek-ai/dsh 0.2.3-alpha.4 的公开 .d.ts 与实现逐项核对。
+// DSH 宿主接口声明（9.1.0 第三次全量重写）。
+// 只声明"我们真的会用到"的宿主契约；逐项对照本机 @deepseek-ai/dsh 的公开 .d.ts。
+// 全部为类型声明，运行时只导出 extractTextContent 一个纯函数，方便单测与 mock。
+
+/* ── 1. JSON Schema 与工具 ─────────────────────────────────────────── */
 
 export type JsonSchema = {
   type?: string
@@ -12,6 +15,7 @@ export type JsonSchema = {
   [key: string]: unknown
 }
 
+/** 模型输出内容块：文本块是唯一需要解析的形态，其它按宿主原文透传 */
 export type ContentBlock = { type: 'text'; text: string } | { type: string; [key: string]: unknown }
 
 export interface ToolRunContext {
@@ -36,6 +40,8 @@ export interface ToolDefinition {
   timeoutMs?: number
   [key: string]: unknown
 }
+
+/* ── 2. 会话与智能体 ───────────────────────────────────────────────── */
 
 export interface SessionHeader {
   parentSession?: string
@@ -63,6 +69,9 @@ export interface Agent {
   [key: string]: unknown
 }
 
+/* ── 3. 消息与模型调用 ─────────────────────────────────────────────── */
+
+/** 消息来源：只有真人消息（kind='user'）才允许触发计划，其它一律忽略 */
 export interface MessageSource {
   kind: string
   [key: string]: unknown
@@ -126,6 +135,8 @@ export interface LlmService {
   resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<unknown>
 }
 
+/* ── 4. 子代理 ─────────────────────────────────────────────────────── */
+
 export type SubagentStopReason = 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal'
 
 export interface SubagentResult {
@@ -152,6 +163,7 @@ export interface SubagentStartRequest {
   prompt: ContentBlock[]
   parent: Agent
   cwd?: string
+  /** 9.1.0：派活时用 { reasoningEffort } 按难度分配推理等级；宿主拒绝则去掉重试 */
   agentOptions?: Record<string, unknown>
   maxDepth?: number
   signal: AbortSignal
@@ -167,6 +179,8 @@ export interface SubagentsService {
   interrupt(targetSessionId: string, authority: SubagentInterruptAuthority): void
   [key: string]: unknown
 }
+
+/* ── 5. 宿主平台服务 ───────────────────────────────────────────────── */
 
 export interface SystemPromptService {
   section(input: {
@@ -225,6 +239,8 @@ export interface WorkingDirectoryService {
   environment?(session: Session): { id: string; cwd: string } | undefined
 }
 
+/* ── 6. 提问（先问后做硬闸门） ────────────────────────────────────── */
+
 export interface QuestionOption {
   label: string
   description?: string
@@ -254,6 +270,8 @@ export interface UserQuestionsService {
   askTimed?(request: QuestionRequest, callId: string, timeoutMs: number): Promise<QuestionAnswer | { pending: true; callId: string }>
 }
 
+/* ── 7. 回合前拦截（触发与去重入口） ──────────────────────────────── */
+
 export interface PreStepPayload {
   agent: Agent
   messages: readonly UserMessage[]
@@ -264,6 +282,8 @@ export interface PreStepPayload {
 }
 
 export type PreStepDecision = { kind: 'reject' } | { kind: 'enter'; messages: readonly UserMessage[] }
+
+/* ── 8. 日志与插件上下文 ───────────────────────────────────────────── */
 
 export interface DshLogger {
   debug?(...args: unknown[]): void
@@ -280,6 +300,7 @@ export interface DshContext {
   effect(fn: () => void | (() => void)): () => void
   inject(deps: readonly string[], callback: (scope: DshContext) => void): void
   on(event: 'agent/pre-step', handler: (payload: PreStepPayload, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): () => void
+  // 宿主事件很多，这里只保证"能挂监听"的最低契约；具体参数由调用方按事件自行收窄。
   on(event: string, handler: (...args: any[]) => unknown): () => void
   systemPrompt: SystemPromptService
   tools: ToolsService
@@ -289,16 +310,22 @@ export interface DshContext {
   logger?: DshLogger
 }
 
-/** ContentBlock[] → 纯文本 */
+/* ── 9. 纯函数 ─────────────────────────────────────────────────────── */
+
+/** 单个内容块是否文本块 */
+function isTextBlock(block: unknown): block is { type: 'text'; text: string } {
+  if (!block || typeof block !== 'object') return false
+  const record = block as { type?: unknown; text?: unknown }
+  return record.type === 'text' && typeof record.text === 'string'
+}
+
+/** ContentBlock[] → 纯文本。字符串原样返回；非数组返回空；文本块用换行拼接。 */
 export function extractTextContent(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
   for (const block of content) {
-    if (block && typeof block === 'object') {
-      const record = block as { type?: unknown; text?: unknown }
-      if (record.type === 'text' && typeof record.text === 'string') parts.push(record.text)
-    }
+    if (isTextBlock(block)) parts.push(block.text)
   }
   return parts.join('\n')
 }

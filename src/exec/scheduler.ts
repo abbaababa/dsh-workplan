@@ -1,20 +1,21 @@
-// 调度核心（9.1.0 第二次全量重写）：把计划真正跑完，并保证"没做完的绝不算完成"。
+// 调度核心（9.1.0 第三次全量重写）：把计划真正跑完，并保证"没做完的绝不算完成"。
 //
-// 9.0.0 的病根与这里的原生机制：
-//   1. skipped 被当"已结束"：暂停后恢复立刻判 done（done=0 却显示 100%）。
-//      → 终检只认 done，且必须"机器核验 + 独立评审"都通过；skipped/waiting 绝不算完成。
-//   2. 恢复时把已经做好的活重跑一遍，既烧钱又可能做坏。
-//      → 进入 running 后先重放旧证据（record.evidenceText + parseEvidence + verifyReport，
-//        必要时再评审），通过就直接 done，不重跑子代理。
-//   3. 上游失败就把下游一律标 blocked，用户看到一堆"自己的错"。
-//      → 失败隔离：自身失败标 blocked；只把依赖失败上游的下游标 waiting（等上游），
-//        不相关分支继续跑；上游恢复后 waiting 自动放回 pending。
-//   4. "先查后跑"的预算闸门在并发下被同时越过。
-//      → 派活前同一个同步片段里 canAfford + reserve，结束后 settle。
-//   5. 评审/返修这两个 await 之后不再检查取消，取消后还会再花一次模型调用。
-//      → 每个 await 之后都检查；取消 → 在途标 skipped、计划 paused。
-//   6. 返修失败被静默吞掉，唯一一次机会被消耗。
-//      → 返修一次（repairs < maxRepairs），还不过就如实 blocked 并写清缺口。
+// 本轮新增（docs/rewrite3-contract.md §1.4-§1.6）：
+//   A. 派活按难度档位给推理等级：tierOf(subtask) → effortForTier(policy)，写
+//      record.effortUsed 并透传给 executor；uniform（自适应关闭）时统一 critical/max。
+//   B. 失败升级：核验/评审失败、已失败 2 次（attempts>=2）、且从未升过档（escalations<1）
+//      时升一档（light→heavy、heavy→critical，critical 封顶），标 effortSource='escalated'，
+//      escalations+1，额外重试一次；仍失败才 blocked。
+//   C. 预算不足只暂停、不降档：暂停备注固定写明"预算不足（未降档）：请加预算、跳过或取消"；
+//      绝不自动降档、绝不超支。
+//
+// 保持不变的既有不变量（第二次重写确立）：
+//   1. 终检只认 done，且必须"机器核验 + 独立评审"都通过；skipped/waiting 绝不算完成。
+//   2. 恢复时先重放旧证据（evidenceText + parseEvidence + verifyReport），通过就直接 done。
+//   3. 失败隔离：自身失败标 blocked；只把依赖失败上游的下游标 waiting，上游恢复后自动放回。
+//   4. 派活前同一个同步片段里 canAfford + reserve，结束后 settle（并发下不越过预算闸门）。
+//   5. 每个 await 之后检查取消；取消 → 在途标 skipped、计划 paused。
+//   6. 返修一次（repairs < maxRepairs），还不过就如实 blocked 并写清缺口。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -35,6 +36,8 @@ import { downstreamOf, readySubtasks } from '../plan/graph.js'
 import { parseEvidence } from '../plan/evidence.js'
 import { planProgress, refreshReady, setSubtaskState, summarizePlan } from '../plan/plan.js'
 import { markWaiting, pushNote, resetRetryableSubtasks, setPlanState } from '../plan/state.js'
+import { DEFAULT_EFFORT_POLICY, effortForTier, escalateTier, tierOf } from '../plan/effort.js'
+import type { EffortPolicy, ReasoningEffort } from '../plan/effort.js'
 import { buildRepairBrief, decideRepair } from './repair.js'
 import { verifyReport } from './verify.js'
 import type { VerifyContext } from './verify.js'
@@ -63,6 +66,10 @@ export interface SchedulerDeps {
   maxRepairs: number
   /** 由 service 提供：把计划摘要、上游摘要、缺口拼成任务书；缺省时用内置任务书 */
   buildBrief?(subtask: Subtask, gaps: readonly string[]): string
+  /** 难度→推理等级的策略；缺省/undefined 时退回 DEFAULT_EFFORT_POLICY */
+  effortPolicy?: EffortPolicy
+  /** false = 统一最高档（复现旧行为，用于 A/B）；缺省按 true（自适应） */
+  adaptiveEffort?: boolean
   signal?: AbortSignal
 }
 
@@ -88,6 +95,9 @@ type AttemptResult =
     }
 
 const MAX_CONCURRENCY = 8
+/** 预算不足时唯一允许的动作：暂停问用户（绝不降档、绝不超支） */
+const BUDGET_PAUSE_NOTE = '预算不足（未降档）：请加预算、跳过或取消'
+const BUDGET_NOTE_MARK = '预算不足（未降档）'
 const ZERO_USAGE = {
   requests: 0,
   inputTokens: 0,
@@ -114,6 +124,22 @@ function errorMessage(error: unknown): string {
 
 function settle(ledger: Ledger, reserved: number, estimatedTokens: number): void {
   ledger.settle(reserved, { ...ZERO_USAGE, estimatedTokens: Math.max(0, Math.floor(estimatedTokens)) })
+}
+
+/** 推理等级策略：调用方没传（旧测试/旧调用）时退回默认策略，绝不因此崩 */
+function effortPolicyOf(deps: SchedulerDeps): EffortPolicy {
+  return deps.effortPolicy ?? DEFAULT_EFFORT_POLICY
+}
+
+/**
+ * 本次派活用哪个推理等级：
+ *   - adaptiveEffort === false 或 policy.enabled === false → critical/max（复现旧行为）；
+ *   - 否则按子任务档位映射（light→low、heavy→high、critical→max）。
+ */
+function effortOf(subtask: Subtask, deps: SchedulerDeps): ReasoningEffort {
+  const policy = effortPolicyOf(deps)
+  if (deps.adaptiveEffort === false || policy.enabled === false) return effortForTier('critical', policy)
+  return effortForTier(tierOf(subtask), policy)
 }
 
 /**
@@ -152,6 +178,13 @@ function collectStuck(plan: Plan): string[] {
   }
   return ids
 }
+
+function gapsOfResult(result: AttemptResult): string[] {
+  if (result.kind !== 'submitted') return []
+  return [...(result.verify.passed ? [] : result.verify.gaps), ...(result.judge && !result.judge.passed ? result.judge.gaps : [])]
+}
+
+// ——————————————————————— 失败隔离：waiting 不连坐 ———————————————————————
 
 /**
  * 失败隔离：只把「依赖失败上游」的下游标 waiting（不标 blocked）。
@@ -229,6 +262,8 @@ function summarize(plan: Plan): RunSummary {
   }
 }
 
+// ——————————————————————— 终检 / 暂停 / 取消 ———————————————————————
+
 /**
  * 终检（唯一允许计划变 done 的口径）：
  * 每个子任务都必须是 done，并且有机器核验记录（passed + 证据合规 + 验收逐条 pass）
@@ -290,6 +325,16 @@ function pausePlan(plan: Plan, note: string): void {
   if (!moved.ok) pushNote(plan, `计划状态未能置为 paused：${moved.error.message}`)
 }
 
+/** 预算不足的唯一收口：暂停（备注固定、可重复调用不重复刷备注） */
+function pauseForBudget(plan: Plan, deps: SchedulerDeps): void {
+  if (plan.state === 'running') {
+    pausePlan(plan, BUDGET_PAUSE_NOTE)
+  } else if (!plan.notes.some((note) => note.includes(BUDGET_NOTE_MARK))) {
+    pushNote(plan, BUDGET_PAUSE_NOTE)
+  }
+  save(plan, deps)
+}
+
 /** 取消时把在途（running/judging/repairing）标 skipped：它们没有完成，绝不能算 done */
 function markInFlightSkipped(plan: Plan): string[] {
   const skipped: string[] = []
@@ -311,6 +356,8 @@ function finishCancelled(plan: Plan, deps: SchedulerDeps): Result<RunSummary, Fa
   save(plan, deps)
   return ok(summarize(plan))
 }
+
+// ——————————————————————— 旧证据重放 ———————————————————————
 
 /**
  * 旧证据重放：只对"卡住（blocked）且留有交卷原文"的子任务，用当前解析器重新解析 + 核验。
@@ -375,6 +422,8 @@ async function replayOldEvidence(
   return { recovered, cancelled: aborted(signal) }
 }
 
+// ——————————————————————— 一次尝试：派活 → 结算 → 核验 → 评审 ———————————————————————
+
 /** 进入一次尝试：refreshing startedAt（只读核验靠它），并推进到 running */
 function beginAttempt(plan: Plan, subtask: Subtask, deps: SchedulerDeps): Result<void, Failure> {
   const record = plan.records[subtask.id]
@@ -426,12 +475,21 @@ async function attempt(
     const startedAt = record?.startedAt ?? null
     const attemptNo = record?.attempts ?? 1
 
+    // 本轮的实际推理等级：写进记录（界面可见），并透传给 executor
+    const effort = effortOf(subtask, deps)
+    if (record) {
+      record.effortUsed = effort
+      record.effortFallback = false
+    }
+    save(plan, deps)
+
     let output: Result<ExecutorRunOutput, Failure>
     try {
       output = await deps.executor.run({
         subtask,
         brief,
         attempt: attemptNo,
+        effort,
         ...(signal ? { signal } : {}),
         onChildStart: (childId: string) => {
           const current = plan.records[subtask.id]
@@ -450,6 +508,13 @@ async function attempt(
     release(spent)
     const spentRecord = plan.records[subtask.id]
     if (spentRecord && spent > 0) spentRecord.estimatedTokens += spent
+
+    // 宿主拒绝了推理等级参数：如实标记"已回退"，这本身不判失败
+    if (output.ok && output.value.effortFallback === true) {
+      if (spentRecord) spentRecord.effortFallback = true
+      pushNote(plan, `${subtask.id} 宿主不支持推理等级 ${effort}，已去掉该参数回退为继承值（不判失败）`)
+      save(plan, deps)
+    }
 
     if (aborted(signal)) return { kind: 'cancelled' }
     if (!output.ok) {
@@ -509,6 +574,113 @@ async function attempt(
     release(0)
   }
 }
+
+// ——————————————————————— 失败升级（本轮新增） ———————————————————————
+
+/**
+ * 是否允许升档：
+ *   - 必须真的失败过两次（attempts >= 2），且从未升过档（escalations < 1）；
+ *   - critical 已是最高档，没有可升的下一档；
+ *   - 只对"真正按难度定过档"的计划升档（source=rule/model/manual/escalated/economy）；
+ *     兜底档（source='fallback'，含 v9 旧档升级与未定档的默认重档）保持既有行为：
+ *     只返修、不升档，避免改变旧计划的执行次数与基线行为；
+ *   - uniform（adaptiveEffort=false）或自适应关闭时不升档（本来就统一最高档）。
+ */
+function canEscalate(plan: Plan, subtask: Subtask, deps: SchedulerDeps): boolean {
+  const record = plan.records[subtask.id]
+  if (!record) return false
+  if ((record.escalations ?? 0) >= 1) return false
+  if (record.attempts < 2) return false
+  if (subtask.effortTier === undefined) return false
+  if (subtask.effortSource === undefined || subtask.effortSource === 'fallback') return false
+  if (deps.adaptiveEffort === false) return false
+  if (effortPolicyOf(deps).enabled === false) return false
+  return escalateTier(tierOf(subtask)) !== null
+}
+
+/**
+ * 升一档并额外重试一次。返回 true 表示"已经收口"（done / blocked / paused / skipped），
+ * 调用方不要再走原来的 blocked 逻辑。
+ */
+async function escalateAndRetry(
+  plan: Plan,
+  subtask: Subtask,
+  deps: SchedulerDeps,
+  signal: AbortSignal | undefined,
+  gaps: readonly string[],
+): Promise<boolean> {
+  if (!canEscalate(plan, subtask, deps)) return false
+  const record = plan.records[subtask.id]
+  if (!record) return false
+  const from = tierOf(subtask)
+  const next = escalateTier(from)
+  if (!next) return false
+
+  // 升档重试需要额外预算：预算不足只暂停问用户，绝不降档、绝不超支
+  const estimate = estimateRunTokens(subtask)
+  if (!deps.ledger.canAfford(estimate)) {
+    blockSubtask(
+      plan,
+      subtask,
+      deps,
+      failure('PLAN_BUDGET_EXCEEDED', '预算不足（未降档）：升档重试需要额外预算，已暂停等用户决定', { retryable: false }),
+      gaps,
+    )
+    pauseForBudget(plan, deps)
+    return true
+  }
+
+  subtask.effortTier = next
+  subtask.effortSource = 'escalated'
+  const reason = typeof subtask.effortReason === 'string' && subtask.effortReason.trim() ? subtask.effortReason.trim() : '（未记录定档理由）'
+  subtask.effortReason = `${reason}；连续失败 ${record.attempts} 次后自动升档：${from} → ${next}（质量优先）`
+  record.escalations = (record.escalations ?? 0) + 1
+  const policy = effortPolicyOf(deps)
+  pushNote(
+    plan,
+    `${subtask.id} 连续失败 ${record.attempts} 次：难度档 ${from} → ${next}（推理等级 ${effortForTier(from, policy)} → ${effortForTier(next, policy)}），额外重试一次`,
+  )
+
+  // 状态机只能 judging → repairing → running：用 repairing 作为"这次额外重试"的载体（不增加 repairs 计数）
+  if (record.state !== 'repairing') {
+    const moved = setSubtaskState(plan, subtask.id, 'repairing', { finishedAt: null, failure: null })
+    if (!moved.ok) {
+      blockSubtask(plan, subtask, deps, moved.error, gaps)
+      return true
+    }
+  }
+  save(plan, deps)
+  if (aborted(signal)) {
+    markSkipped(plan, subtask, deps)
+    return true
+  }
+  deps.ledger.reserve(estimate)
+
+  const retried = await attempt(plan, subtask, deps, signal, estimate, buildAttemptBrief(plan, deps, subtask, gaps))
+  if (retried.kind === 'cancelled' || aborted(signal)) {
+    markSkipped(plan, subtask, deps)
+    return true
+  }
+  if (retried.kind === 'failed') {
+    blockSubtask(plan, subtask, deps, retried.failure, gaps, '升档重试没有完成')
+    return true
+  }
+  if (retried.verify.passed && retried.judge?.passed) {
+    markDone(plan, subtask, retried.report, retried.verify, retried.judge, deps)
+    return true
+  }
+  blockSubtask(
+    plan,
+    subtask,
+    deps,
+    verdictFailure(subtask, retried.verify, retried.judge, retried.judgeError, '升档重试后仍未通过'),
+    [...gaps, ...gapsOfResult(retried)],
+    '升档重试后仍未通过',
+  )
+  return true
+}
+
+// ——————————————————————— 结论落账 ———————————————————————
 
 function verdictFailure(
   subtask: Subtask,
@@ -614,6 +786,8 @@ function safeBlock(
   }
 }
 
+// ——————————————————————— 任务书 ———————————————————————
+
 function defaultBrief(subtask: Subtask): string {
   const acceptance = subtask.acceptance.map((item) => `${item.id}: ${item.text}`).join('\n') || '（没有验收项）'
   const inputs = subtask.inputs.join('、') || '（无）'
@@ -652,6 +826,8 @@ function buildAttemptBrief(plan: Plan, deps: SchedulerDeps, subtask: Subtask, ga
   return gaps.length > 0 ? buildRepairBrief(base, gaps) : base
 }
 
+// ——————————————————————— 单个子任务的完整处理 ———————————————————————
+
 async function runSubtask(
   plan: Plan,
   subtask: Subtask,
@@ -665,32 +841,51 @@ async function runSubtask(
       markSkipped(plan, subtask, deps)
       return
     }
-    if (first.kind === 'failed') {
-      blockSubtask(plan, subtask, deps, first.failure, [])
+    if (first.kind === 'submitted' && first.verify.passed && first.judge?.passed) {
+      markDone(plan, subtask, first.report, first.verify, first.judge, deps)
       return
     }
-    if (first.verify.passed && first.judge?.passed) {
-      markDone(plan, subtask, first.report, first.verify, first.judge, deps)
+
+    const firstGaps = gapsOfResult(first)
+
+    // 失败升级：核验/评审失败且已失败两次 → 升一档、额外重试一次（旧档不升，保持既有行为）
+    if (first.kind === 'submitted' && (await escalateAndRetry(plan, subtask, deps, signal, firstGaps))) return
+    if (aborted(signal)) {
+      markSkipped(plan, subtask, deps)
+      return
+    }
+
+    if (first.kind === 'failed') {
+      blockSubtask(plan, subtask, deps, first.failure, [])
       return
     }
 
     const record = plan.records[subtask.id]
     const repairs = record?.repairs ?? 0
     const estimate = estimateRunTokens(subtask)
+    const budgetOk = deps.ledger.canAfford(estimate)
     const decision = decideRepair({
       repairs,
       maxRepairs: deps.maxRepairs,
       // 同步查额：与随后的 reserve 在同一个同步片段里
-      budgetOk: deps.ledger.canAfford(estimate),
+      budgetOk,
       verify: first.verify,
       judge: first.judge,
     })
-    const firstGaps = [
-      ...(first.verify.passed ? [] : first.verify.gaps),
-      ...(first.judge && !first.judge.passed ? first.judge.gaps : []),
-    ]
 
     if (!decision.repair) {
+      // 预算不足是"暂停问用户"，不是"这个子任务做错了"
+      if (!budgetOk && firstGaps.length > 0 && repairs < deps.maxRepairs) {
+        blockSubtask(
+          plan,
+          subtask,
+          deps,
+          failure('PLAN_BUDGET_EXCEEDED', '预算不足（未降档）：返修需要额外预算，已暂停等用户决定', { retryable: false }),
+          firstGaps,
+        )
+        pauseForBudget(plan, deps)
+        return
+      }
       blockSubtask(
         plan,
         subtask,
@@ -722,9 +917,10 @@ async function runSubtask(
         plan,
         subtask,
         deps,
-        failure('PLAN_BUDGET_EXCEEDED', '预算不足，无法返修；已如实停下（可调高预算后继续）', { retryable: false }),
+        failure('PLAN_BUDGET_EXCEEDED', '预算不足（未降档）：无法返修，已暂停等用户决定', { retryable: false }),
         firstGaps,
       )
+      pauseForBudget(plan, deps)
       return
     }
     deps.ledger.reserve(estimate)
@@ -749,11 +945,16 @@ async function runSubtask(
       markDone(plan, subtask, repaired.report, repaired.verify, repaired.judge, deps)
       return
     }
-    const repairGaps = [
-      ...decision.gaps,
-      ...(repaired.verify.passed ? [] : repaired.verify.gaps),
-      ...(repaired.judge && !repaired.judge.passed ? repaired.judge.gaps : []),
-    ]
+
+    const repairGaps = [...decision.gaps, ...gapsOfResult(repaired)]
+
+    // 返修也失败、且已失败两次：升一档再试一次（最多一次）
+    if (await escalateAndRetry(plan, subtask, deps, signal, repairGaps)) return
+    if (aborted(signal)) {
+      markSkipped(plan, subtask, deps)
+      return
+    }
+
     blockSubtask(
       plan,
       subtask,
@@ -773,6 +974,8 @@ async function runSubtask(
     )
   }
 }
+
+// ——————————————————————— 跑完整份计划 ———————————————————————
 
 /**
  * 跑完整份计划。
@@ -833,7 +1036,7 @@ export async function runPlan(
   let rounds = 0
   let budgetLimited = false
 
-  while (!aborted(signal) && rounds < roundLimit) {
+  while (!aborted(signal) && plan.state === 'running' && rounds < roundLimit) {
     rounds += 1
     releaseWaiting(plan)
     refreshReady(plan)
@@ -871,6 +1074,8 @@ export async function runPlan(
       }),
     )
     if (aborted(signal)) break
+    // 运行中预算不足会由子任务内部暂停计划：不要再继续派活（更不许偷偷降档）
+    if (plan.state !== 'running') break
     save(plan, deps)
   }
 
@@ -883,13 +1088,15 @@ export async function runPlan(
   refreshReady(plan)
   save(plan, deps)
 
-  // 5) 终检：只有全部 done 且核验 + 评审都通过才允许 done
-  if (budgetLimited && !planHasAllDone(plan)) {
-    pausePlan(plan, '预算不足：已暂停，避免继续花钱（调高预算后可继续）')
+  // 5) 预算不足：只暂停（备注固定），绝不降档、绝不超支
+  if (budgetLimited && !planHasAllDone(plan) && plan.state === 'running') pauseForBudget(plan, deps)
+  // 子任务内部已经因预算暂停：保持 paused，不要被后面的 blocked 收口覆盖
+  if (plan.state === 'paused' && !planHasAllDone(plan)) {
     save(plan, deps)
     return ok(summarize(plan))
   }
 
+  // 6) 终检：只有全部 done 且核验 + 评审都通过才允许 done
   const final = finalizePlan(plan)
   if (final.ok) {
     const moved = setPlanState(plan, 'done', '全部子任务通过机器核验与独立评审')

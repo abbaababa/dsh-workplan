@@ -1,4 +1,4 @@
-// 计划模型（9.1.0 第二次全量重写）：创建、状态推进、进度、摘要、序列化。
+// 计划模型（9.1.0 第三次全量重写）：创建、状态推进、进度、摘要、序列化。
 //
 // 唯一事实来源原则：计划对象就是账本，状态只经 state.ts 迁移表变更，用量只经
 // economy/usage.ts 入账；这里负责把它们拼成一份可保存、可校验、可展示的数据。
@@ -8,6 +8,8 @@
 //   2. setSubtaskState 支持 RecordPatch：状态与记录字段一起改，迁移失败则字段一个都不动。
 //   3. 读档严格校验：非法状态/重复 id/没有子任务都报 STORE_CORRUPT，绝不静默改成 paused。
 //   4. v9 旧档只读升级：填默认值并写清"旧计划"，不冒充 9.1.0 计划。
+//   5. 9.1.0 新增难度分级：计划带 effortMode/economyMode/estimatedCost，记录带
+//      effortUsed/effortFallback/escalations；旧档缺这些字段一律补默认，绝不因此拒载。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -16,6 +18,9 @@ import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import { SCHEMA_VERSION } from '../core/types.js'
 import type {
+  EffortMode,
+  EffortSource,
+  EffortTier,
   Plan,
   PlanBudget,
   PlanFile,
@@ -50,6 +55,23 @@ export function defaultBudget(subtaskCount: number): PlanBudget {
   }
 }
 
+// ————————————————————————— 难度档的默认值 —————————————————————————
+//
+// 9.1.0 契约（docs/rewrite3-contract.md §2）：新字段全部可选，旧档可读。
+// 缺档位时按"重档"处理，与 plan/effort.ts 的 tierOf() 口径一致——读档、建计划、
+// 运行时三处必须是同一个默认值，否则同一个计划在内存里和磁盘上会给出不同答案。
+
+const EFFORT_TIERS: readonly EffortTier[] = ['light', 'heavy', 'critical']
+const EFFORT_SOURCES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy', 'fallback']
+const EFFORT_MODES: readonly EffortMode[] = ['adaptive', 'uniform']
+
+/** 旧档/未定档计划缺档位时用的默认值：一句人话，界面直接能显示 */
+export const DEFAULT_EFFORT_TIER: EffortTier = 'heavy'
+export const DEFAULT_EFFORT_SOURCE: EffortSource = 'fallback'
+export const DEFAULT_EFFORT_REASON = '旧计划默认'
+/** 新建计划时没带档位（例如测试或降级路径）用的理由：说清"没定档，按默认" */
+export const UNSET_EFFORT_REASON = '未定档，按默认重档处理'
+
 /** 新建一条子任务记录：所有计数字段从 0 开始，状态从 pending 开始 */
 export function createRecord(subtaskId: string): SubtaskRecord {
   return {
@@ -70,6 +92,9 @@ export function createRecord(subtaskId: string): SubtaskRecord {
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     estimatedTokens: 0,
+    effortUsed: null,
+    effortFallback: false,
+    escalations: 0,
   }
 }
 
@@ -86,12 +111,33 @@ export interface CreatePlanInput {
   pendingQuestions?: string[]
   budget?: Partial<PlanBudget>
   degradation?: string | null
+  /** 难度分配模式：adaptive=按难度（默认）；uniform=全部最高档（A/B 对照） */
+  effortMode?: EffortMode
+  /** 用户显式开启的"省钱模式"：降一档，critical 不降 */
+  economyMode?: boolean
+  /** 按档位估算的计划花费（null=未估算）；只用于提前算账，绝不参与定档 */
+  estimatedCost?: number | null
   now?: number
   planId?: string
 }
 
 function countOf(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
+}
+
+/** 估算花费：只接受非负有限数；脏值按"没估算"处理（null），绝不写 NaN 进档案 */
+function readEstimatedCost(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
+}
+
+/** 档位三件套：非法值一律回落到默认，绝不把脏字符串带进运行时 */
+function normalizeEffortFields(subtask: Subtask): Pick<Subtask, 'effortTier' | 'effortReason' | 'effortSource'> {
+  const tier = EFFORT_TIERS.includes(subtask.effortTier as EffortTier) ? (subtask.effortTier as EffortTier) : DEFAULT_EFFORT_TIER
+  const source = EFFORT_SOURCES.includes(subtask.effortSource as EffortSource)
+    ? (subtask.effortSource as EffortSource)
+    : DEFAULT_EFFORT_SOURCE
+  const reason = typeof subtask.effortReason === 'string' && subtask.effortReason.trim() ? subtask.effortReason : UNSET_EFFORT_REASON
+  return { effortTier: tier, effortReason: reason, effortSource: source }
 }
 
 function mergedBudget(partial: Partial<PlanBudget> | undefined, count: number): PlanBudget {
@@ -108,13 +154,19 @@ function mergedBudget(partial: Partial<PlanBudget> | undefined, count: number): 
   return budget
 }
 
-/** 建计划：复制子任务（补齐暗号）、建记录、算预算、按依赖刷新就绪 */
+/**
+ * 建计划：复制子任务（补齐暗号与档位默认值）、建记录、算预算、按依赖刷新就绪。
+ *
+ * 档位三件套在这里补齐，好处是"计划对象自己就是完整档案"：落盘再读回、
+ * 界面展示、调度派活都看同一份值，不用各自再猜默认。
+ */
 export function createPlan(input: CreatePlanInput): Plan {
   const now = input.now ?? Date.now()
   const subtasks: Subtask[] = input.subtasks.map((subtask) => ({
     ...subtask,
     nonce: subtask.nonce || newNonce(),
     dependsOn: [...subtask.dependsOn],
+    ...normalizeEffortFields(subtask),
   }))
   const records: Record<string, SubtaskRecord> = {}
   for (const subtask of subtasks) records[subtask.id] = createRecord(subtask.id)
@@ -146,6 +198,10 @@ export function createPlan(input: CreatePlanInput): Plan {
     notes: [],
     pendingQuestions: [...(input.pendingQuestions ?? [])],
     degradation: input.degradation ?? null,
+    // 预算只决定"跑不跑"，永不降档：这里只记录用户的模式选择与估算，不改任何档位
+    effortMode: input.effortMode ?? 'adaptive',
+    economyMode: input.economyMode === true,
+    estimatedCost: readEstimatedCost(input.estimatedCost),
   }
   refreshReady(plan)
   // 新建计划的时间戳以调用方给的 now 为准（refreshReady 只负责状态，不改"创建时刻"的语义）
@@ -186,7 +242,7 @@ export function nextReadyIds(plan: Plan): string[] {
   return readySubtasks(plan.subtasks, plan.records).map((item) => item.id)
 }
 
-/** 记录字段补丁：除了状态迁移自带的时间/次数，还包含交卷、核验、评审、暗号与用量 */
+/** 记录字段补丁：除了状态迁移自带的时间/次数，还包含交卷、核验、评审、暗号、用量与档位 */
 export interface RecordPatch extends SubtaskPatch {
   failure?: SubtaskRecord['failure']
   report?: SubtaskRecord['report']
@@ -198,6 +254,12 @@ export interface RecordPatch extends SubtaskPatch {
   cacheReadTokens?: number
   cacheWriteTokens?: number
   estimatedTokens?: number
+  /** 这次实际用的推理等级（null=没执行过） */
+  effortUsed?: string | null
+  /** 宿主拒绝该推理等级后回退为继承值 */
+  effortFallback?: boolean
+  /** 因连续失败升档的次数（最多 1） */
+  escalations?: number
 }
 
 function toStatePatch(patch: RecordPatch): SubtaskPatch {
@@ -221,6 +283,12 @@ function applyRecordPatch(record: SubtaskRecord, patch: RecordPatch): void {
   if ('cacheReadTokens' in patch) record.cacheReadTokens = countOf(patch.cacheReadTokens)
   if ('cacheWriteTokens' in patch) record.cacheWriteTokens = countOf(patch.cacheWriteTokens)
   if ('estimatedTokens' in patch) record.estimatedTokens = countOf(patch.estimatedTokens)
+  // 档位字段：只接受非空字符串（空串=没记录），布尔只认真 true
+  if ('effortUsed' in patch) {
+    record.effortUsed = typeof patch.effortUsed === 'string' && patch.effortUsed ? patch.effortUsed : null
+  }
+  if ('effortFallback' in patch) record.effortFallback = patch.effortFallback === true
+  if ('escalations' in patch) record.escalations = countOf(patch.escalations)
 }
 
 /**
@@ -527,6 +595,10 @@ function readRecord(raw: unknown, subtaskId: string, planId: string): Result<Sub
     cacheReadTokens: countOf(record.cacheReadTokens),
     cacheWriteTokens: countOf(record.cacheWriteTokens),
     estimatedTokens: countOf(record.estimatedTokens),
+    // 9.1.0 新增：旧档没有这三个字段，createRecord 已经给了默认值，这里只覆盖合法值
+    effortUsed: readTextOrNull(record.effortUsed),
+    effortFallback: record.effortFallback === true,
+    escalations: countOf(record.escalations),
   })
 }
 
@@ -556,6 +628,10 @@ function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
     readOnly: record.readOnly === true,
     nonce: readText(record.nonce),
     workload: isOneOf(record.workload, WORKLOADS) ? record.workload : 'medium',
+    // 9.1.0 新增：档位缺失/不合法时按契约 §2 的升级默认值补齐（旧档不许因此被拒载）
+    effortTier: isOneOf(record.effortTier, EFFORT_TIERS) ? record.effortTier : DEFAULT_EFFORT_TIER,
+    effortSource: isOneOf(record.effortSource, EFFORT_SOURCES) ? record.effortSource : DEFAULT_EFFORT_SOURCE,
+    effortReason: readText(record.effortReason).trim() || DEFAULT_EFFORT_REASON,
   })
 }
 
@@ -641,6 +717,10 @@ function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
     notes: readStringList(body.notes).slice(-40),
     pendingQuestions: readStringList(body.pendingQuestions),
     degradation: readTextOrNull(body.degradation),
+    // 9.1.0 新增：缺字段按默认补齐（旧 v10 档照样能读，不许因此拒载）
+    effortMode: isOneOf(body.effortMode, EFFORT_MODES) ? body.effortMode : 'adaptive',
+    economyMode: body.economyMode === true,
+    estimatedCost: readEstimatedCost(body.estimatedCost),
   }
   return ok(plan)
 }
@@ -653,7 +733,15 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
   const subtasksRaw = Array.isArray(body.subtasks) ? body.subtasks : []
   const subtasks = subtasksRaw.map((item) => {
     const record = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
-    return { ...record, nonce: '', workload: 'medium' }
+    // 契约 §2 的升级默认值：旧计划一律按"重档 + 旧计划默认"展示，不冒充新定档结果
+    return {
+      ...record,
+      nonce: '',
+      workload: 'medium',
+      effortTier: DEFAULT_EFFORT_TIER,
+      effortReason: DEFAULT_EFFORT_REASON,
+      effortSource: DEFAULT_EFFORT_SOURCE,
+    }
   })
   // 旧档记录里的状态名可能对不上 9.1.0：无法识别的按 blocked 展示（最安全，不会被当成可执行）
   const recordsRaw = body.records && typeof body.records === 'object' ? (body.records as Record<string, unknown>) : {}
@@ -684,5 +772,9 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
     notes: [],
     pendingQuestions: [],
     degradation,
+    // 旧档没有这些新字段：一律按契约默认值补齐，保证只读展示也不缺信息
+    effortMode: 'adaptive',
+    economyMode: false,
+    estimatedCost: null,
   })
 }

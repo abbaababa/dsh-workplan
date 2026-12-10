@@ -1,5 +1,12 @@
-// 总服务（9.1.0 第二次全量重写）：把判定/拆解/存储/执行/评审/账本接成一条线。
+// 总服务（9.1.0 第三次全量重写）：把判定/拆解/存储/执行/评审/账本接成一条线。
 // 唯一持有运行期状态的地方；工具层只做参数校验与格式化。
+//
+// 本次（rewrite3）只做"附加"：按难度分配推理等级。
+//   1. 建计划时给每个子任务定档（uniform=全 critical 复现旧行为；adaptive=规则定档 + 边界问一次模型）；
+//   2. 按档位估算花费写进 plan.estimatedCost，超过预算 90% 在备注里预警（绝不因此降档）；
+//   3. 辅助模型调用也分档：会诊/补问/边界定档=low，拆解=high，评审按子任务档；
+//   4. 执行时把档位策略交给调度（预算只决定"跑不跑"，降档只有用户显式开省钱模式）。
+// 其余不变：只认真人消息 + message.id 去重、先问再做硬闸门、答案融合、终态让位、取消贯穿。
 
 import type { Agent, DshContext, ModelSelection, UserMessage } from './core/dsh-types.js'
 import { extractTextContent } from './core/dsh-types.js'
@@ -10,7 +17,7 @@ import type { Result } from './core/result.js'
 import { newPlanId } from './core/ids.js'
 import { cleanTaskText, taskFingerprint } from './core/task-text.js'
 import { oneLine, safeJsonParse } from './core/text.js'
-import type { Plan, PlanState, Subtask, TriageResult } from './core/types.js'
+import type { EffortMode, Plan, PlanState, Subtask, TriageResult } from './core/types.js'
 import { SCHEMA_VERSION } from './core/types.js'
 import { callModel, modelSelectionOf } from './adapt/llm.js'
 import type { ModelCallResult } from './adapt/llm.js'
@@ -22,6 +29,15 @@ import { createSubagentExecutor } from './exec/subagent.js'
 import { buildRepairBrief } from './exec/repair.js'
 import { buildSessionNotice, buildSubtaskBrief } from './plan/brief.js'
 import { decomposeLocal, needsModelPlanning, normalizeModelPayload, plannerPrompt, shortenPaths } from './plan/decompose.js'
+import {
+  decideEffort,
+  effortLineForPlan,
+  effortPolicyFor,
+  estimatePlanTokens,
+  refineEfforts,
+  tierOf,
+} from './plan/effort.js'
+import type { EffortPolicy, ReasoningEffort } from './plan/effort.js'
 import { assessAmbiguity } from './plan/ambiguity.js'
 import { addNote, addUsage, createPlan, createRecord, isFinished, planProgress, refreshReady, setPlanState, summarizePlan } from './plan/plan.js'
 import { pushNote } from './plan/state.js'
@@ -43,6 +59,12 @@ export interface WorkplanConfig {
   plannerTimeoutMs?: number
   storeDir?: string
   cacheFile?: string | null
+  /** 按难度分配推理等级（默认 true）；false = 所有子任务都用 critical/max，复现旧行为 */
+  adaptiveEffort?: boolean
+  /** 边界任务是否允许问一次模型定档（默认 true）；false 只按规则定档，不多花调用 */
+  effortSmart?: boolean
+  /** 省钱模式（默认 false）：用户显式开启后降一档，关键档不降；这是唯一允许的降档途径 */
+  economyMode?: boolean
 }
 
 export interface PlanDecision {
@@ -91,6 +113,21 @@ export interface UiPlanRow {
   total: number
   updatedAt: number
   legacy?: boolean
+}
+
+/**
+ * 与调度模块（src/exec/scheduler.ts）的 9.1.0 契约：deps 里带档位策略。
+ * scheduler 侧声明为可选字段，缺省退回 DEFAULT_EFFORT_POLICY；
+ * 这里用独立接口收拢，避免两个文件并行落地时互相卡编译。
+ */
+interface SchedulerEffortDeps {
+  effortPolicy: EffortPolicy
+  adaptiveEffort: boolean
+}
+
+/** 契约 §1.7：评审也分档——轻任务 low 够用，重/关键任务 high 足够（深度靠证据门禁，不靠长空话） */
+function judgeEffortFor(subtask: Subtask): ReasoningEffort {
+  return tierOf(subtask) === 'light' ? 'low' : 'high'
 }
 
 /** 取最后一条"真人"消息：来源标签必须是 user；缺标签时只接受不像信封的文本 */
@@ -238,14 +275,21 @@ export class WorkplanService {
     return modelSelectionOf(agent)
   }
 
+  /**
+   * 一次文本调用。reasoningEffort 只改"这次用多深的脑子"，不改用户选的模型：
+   * 模型选择是用户的账，推理等级是本插件按任务难度省的钱。
+   */
   private async callText(
     selection: ModelSelection,
     prompt: string,
-    options: { maxTokens?: number; timeoutMs?: number; expectJson?: boolean; signal?: AbortSignal; purpose: string },
+    options: { maxTokens?: number; timeoutMs?: number; expectJson?: boolean; signal?: AbortSignal; purpose: string; reasoningEffort?: ReasoningEffort },
   ): Promise<Result<ModelCallResult, Failure>> {
+    const target: ModelSelection = options.reasoningEffort
+      ? { ...selection, reasoningEffort: options.reasoningEffort }
+      : { ...selection }
     return callModel({
       ctx: this.ctx,
-      selection,
+      selection: target,
       prompt,
       maxTokens: options.maxTokens ?? 800,
       timeoutMs: options.timeoutMs ?? 30_000,
@@ -253,6 +297,53 @@ export class WorkplanService {
       purpose: options.purpose,
       ...(options.signal ? { signal: options.signal } : {}),
     })
+  }
+
+  // ————————————————————————— 档位策略 —————————————————————————
+
+  /** 计划级策略：uniform 或全局关闭 → 不自适应；省钱模式只降一档且关键档不降 */
+  private policyFor(mode: EffortMode, economy: boolean): EffortPolicy {
+    return effortPolicyFor(this.config.adaptiveEffort !== false && mode !== 'uniform', economy, this.config.effortSmart !== false)
+  }
+
+  /** 执行期读计划里的模式（旧计划没有字段 → 按 adaptive，契约 §2） */
+  private policyForPlan(plan: Plan): EffortPolicy {
+    const mode: EffortMode = plan.effortMode === 'uniform' ? 'uniform' : 'adaptive'
+    const economy = plan.economyMode !== undefined ? plan.economyMode === true : this.config.economyMode === true
+    return this.policyFor(mode, economy)
+  }
+
+  /** 拆解定稿后统一定档：uniform 全 critical（复现旧行为），adaptive 逐个按规则定档 */
+  private assignEffortTiers(subtasks: readonly Subtask[], mode: EffortMode, policy: EffortPolicy): void {
+    for (const subtask of subtasks) {
+      if (mode === 'uniform') {
+        subtask.effortTier = 'critical'
+        subtask.effortSource = 'manual'
+        subtask.effortReason = '对照模式：统一最高档'
+        continue
+      }
+      const decision = decideEffort(subtask, policy)
+      subtask.effortTier = decision.tier
+      subtask.effortSource = decision.source
+      subtask.effortReason = decision.reason
+    }
+  }
+
+  /**
+   * 省钱模式补刀：只有"用户显式开启"才降一档，critical 永不降（契约 §1.4）。
+   * 幂等：已被规则/模型降过档的（source='economy'）不重复处理。
+   */
+  private applyEconomy(subtasks: readonly Subtask[]): number {
+    let changed = 0
+    for (const subtask of subtasks) {
+      const tier = subtask.effortTier ?? 'heavy'
+      if (tier !== 'heavy' || subtask.effortSource === 'economy') continue
+      subtask.effortTier = 'light'
+      subtask.effortSource = 'economy'
+      subtask.effortReason = `${subtask.effortReason ?? '按难度定档'}；省钱模式降一档`
+      changed += 1
+    }
+    return changed
   }
 
   // ————————————————————————— 自动触发 —————————————————————————
@@ -312,6 +403,7 @@ export class WorkplanService {
           timeoutMs: 40_000,
           expectJson: true,
           purpose: 'assess',
+          reasoningEffort: 'low',
           ...(payload.signal ? { signal: payload.signal } : {}),
         })
         return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
@@ -341,6 +433,7 @@ export class WorkplanService {
               timeoutMs: 40_000,
               expectJson: true,
               purpose: 'questions',
+              reasoningEffort: 'low',
               ...(payload.signal ? { signal: payload.signal } : {}),
             })
             return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
@@ -464,6 +557,10 @@ export class WorkplanService {
     pendingQuestions?: string[]
     sourceMessageId?: string | null
     selection?: ModelSelection | null
+    /** 对照模式：uniform=全部 critical（复现旧行为，用于 A/B）；默认 adaptive */
+    effortMode?: EffortMode
+    /** 本计划是否开启省钱模式（用户显式要求）；缺省用插件配置 */
+    economyMode?: boolean
   }): Promise<Result<PlanDecision, Failure>> {
     const text = cleanTaskText(String(input.task ?? '')).trim()
     if (!text) return fail(failure('CONFIG_INVALID', '任务内容是空的'))
@@ -487,6 +584,11 @@ export class WorkplanService {
       }
     }
 
+    // 档位模式在建计划时定死，后面拆解/估算/执行都读这一份（预算永远不改档）
+    const effortMode: EffortMode = input.effortMode === 'uniform' ? 'uniform' : 'adaptive'
+    const economyMode = input.economyMode !== undefined ? input.economyMode === true : this.config.economyMode === true
+    const effortPolicy = this.policyFor(effortMode, economyMode)
+
     const selection = input.selection ?? this.selectionOf(input.agent)
     const assessment =
       input.assessment ??
@@ -508,6 +610,7 @@ export class WorkplanService {
                       timeoutMs: 40_000,
                       expectJson: true,
                       purpose: 'assess',
+                      reasoningEffort: 'low',
                     })
                     return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
                   },
@@ -520,7 +623,7 @@ export class WorkplanService {
     }
 
     const local = decomposeLocal(text)
-    let subtasks = local.subtasks
+    let subtasks: Subtask[] = [...local.subtasks]
     let strategy = local.strategy
     let intent = shortenPaths(text.replace(/\s+/g, ' ')).slice(0, 60)
     let degradation: string | null = null
@@ -533,6 +636,7 @@ export class WorkplanService {
         timeoutMs: this.config.plannerTimeoutMs ?? 60_000,
         expectJson: true,
         purpose: 'decompose',
+        reasoningEffort: 'high',
       })
       if (answer.ok) {
         planningUsage = answer.value
@@ -543,11 +647,12 @@ export class WorkplanService {
             timeoutMs: this.config.plannerTimeoutMs ?? 60_000,
             expectJson: true,
             purpose: 'decompose-retry',
+            reasoningEffort: 'high',
           })
           if (retry.ok) normalized = normalizeModelPayload(safeJsonParse(retry.value.text), text)
         }
         if (normalized.ok) {
-          subtasks = normalized.value.subtasks
+          subtasks = [...normalized.value.subtasks]
           strategy = 'model'
           intent = safeIntent(normalized.value.intent, text)
           warnings = normalized.value.warnings
@@ -561,6 +666,34 @@ export class WorkplanService {
     }
 
     if (strategy !== 'model' && degradation === null) degradation = local.degradation
+
+    // 拆解定稿 → 统一定档 → （可选）边界批量问一次模型 → 省钱模式补刀
+    this.assignEffortTiers(subtasks, effortMode, effortPolicy)
+    const effortNotes: string[] = []
+    if (effortMode === 'adaptive' && effortPolicy.enabled && effortPolicy.smart && selection) {
+      const refined = await refineEfforts(subtasks, {
+        policy: effortPolicy,
+        callModel: async (prompt: string) => {
+          const answer = await this.callText(selection, prompt, {
+            maxTokens: 1_024,
+            timeoutMs: 20_000,
+            expectJson: true,
+            purpose: 'refine-effort',
+            reasoningEffort: 'low',
+          })
+          return answer.ok ? ok(answer.value.text) : fail(answer.error)
+        },
+      })
+      if (refined.error) effortNotes.push(`边界定档未生效（${refined.error.publicMessage}），已保持规则档`)
+      else if (refined.refined > 0) effortNotes.push(`边界任务由模型定档 ${refined.refined} 个`)
+    }
+    if (economyMode) {
+      const downgraded = this.applyEconomy(subtasks)
+      if (downgraded > 0) effortNotes.push(`省钱模式降档 ${downgraded} 个（关键档不降）`)
+    }
+    const estimatedCost = estimatePlanTokens(subtasks, effortPolicy)
+
+    // 档位模式与预估花费随计划一起落档（createPlan 负责默认值与校验，单一事实来源）
     const plan = createPlan({
       task: text,
       intent,
@@ -573,8 +706,12 @@ export class WorkplanService {
       cwd: this.resolveCwd(input.agent),
       pendingQuestions: input.pendingQuestions ?? [],
       degradation,
+      effortMode,
+      economyMode,
+      estimatedCost,
       ...(this.config.maxTokens ? { budget: { maxTokens: Math.max(2_000, this.config.maxTokens) } } : {}),
     })
+
     if (planningUsage) {
       addUsage(plan, {
         requests: planningUsage.requests,
@@ -585,9 +722,16 @@ export class WorkplanService {
       })
     }
     addNote(plan, `拆解策略：${strategy}；子任务 ${subtasks.length} 个`)
+    addNote(plan, effortLineForPlan(subtasks))
+    for (const note of effortNotes) addNote(plan, note)
     for (const note of local.notes) addNote(plan, note)
     for (const warning of warnings) addNote(plan, warning)
     for (const note of assessAmbiguity(text).notes) addNote(plan, note)
+    // 只预警、不降档：钱不够就跑到那一步暂停问用户（契约 §1.4）
+    const overBudgetAt = Math.floor(plan.budget.maxTokens * 0.9)
+    if (estimatedCost > overBudgetAt) {
+      addNote(plan, `预计花费 ${estimatedCost} 超过预算 90%，可能中途暂停`)
+    }
     if (plan.pendingQuestions.length > 0) {
       const moved = setPlanState(plan, 'awaiting-confirm', `等待用户确认 ${plan.pendingQuestions.length} 个问题`)
       if (!moved.ok) plan.state = 'awaiting-confirm'
@@ -600,7 +744,15 @@ export class WorkplanService {
     this.updateSession(input.sessionId, (entry) => {
       entry.currentPlanId = plan.planId
     })
-    this.store.appendEvent(plan.planId, { kind: 'plan-created', strategy, triage: assessment.triage.kind, degradation })
+    this.store.appendEvent(plan.planId, {
+      kind: 'plan-created',
+      strategy,
+      triage: assessment.triage.kind,
+      degradation,
+      effortMode,
+      economyMode,
+      estimatedCost,
+    })
 
     return ok({
       decision: 'plan',
@@ -644,15 +796,22 @@ export class WorkplanService {
 
   // ————————————————————————— 执行 —————————————————————————
 
-  private buildJudge(plan: Plan, agent: Agent | undefined, selection: ModelSelection | null): JudgeFn {
+  private buildJudge(plan: Plan, agent: Agent | undefined, selection: ModelSelection | null, effortPolicy: EffortPolicy): JudgeFn {
     const ledger = new Ledger(plan)
     return async (subtask, report, verify) => {
       if (!selection) {
         return ok({ passed: false, score: 0, gaps: ['没有可用的会话模型，无法独立评审'], reason: '模型不可用' })
       }
+      const effort = judgeEffortFor(subtask)
       return judgeReport(
         async (prompt) => {
-          const answer = await this.callText(selection, prompt, { maxTokens: 4_096, timeoutMs: 60_000, expectJson: true, purpose: 'judge' })
+          const answer = await this.callText(selection, prompt, {
+            maxTokens: 4_096,
+            timeoutMs: 60_000,
+            expectJson: true,
+            purpose: 'judge',
+            reasoningEffort: effort,
+          })
           if (!answer.ok) return fail(answer.error)
           ledger.add({
             requests: answer.value.requests,
@@ -712,6 +871,10 @@ export class WorkplanService {
     const selection = this.selectionOf(input.agent)
     if (!selection) return fail(failure('MODEL_UNAVAILABLE', '当前会话没有可用的模型选择，无法执行计划'))
 
+    // 执行期档位策略：旧计划没有字段按 adaptive；预算从不改档（只决定跑不跑）
+    const effortPolicy = this.policyForPlan(plan)
+    const effortDeps: SchedulerEffortDeps = { effortPolicy, adaptiveEffort: effortPolicy.enabled }
+
     const ledger = new Ledger(plan)
     const executor = createSubagentExecutor({
       ctx: this.ctx,
@@ -739,7 +902,7 @@ export class WorkplanService {
         plan,
         {
           executor,
-          judge: this.buildJudge(plan, input.agent, selection),
+          judge: this.buildJudge(plan, input.agent, selection, effortPolicy),
           verifyContext: { cwd: plan.cwd ?? this.resolveCwd(input.agent), signal: controller.signal, ignorePaths: [this.store.dir] },
           persist: (item) => {
             this.store.save(item)
@@ -748,6 +911,7 @@ export class WorkplanService {
           concurrency: this.config.maxConcurrency ?? 2,
           maxRepairs: this.config.maxRepairs ?? 1,
           buildBrief: this.buildBrief(plan),
+          ...effortDeps,
         },
         { signal: controller.signal },
       )
@@ -872,6 +1036,9 @@ export class WorkplanService {
         task: plan.task,
         mode: 'force',
         selection: this.selectionOf(input.agent),
+        // 重拆沿用原计划的对照/省钱模式：A/B 或省钱口径不能因为重拆就被悄悄改掉
+        effortMode: plan.effortMode === 'uniform' ? 'uniform' : 'adaptive',
+        economyMode: plan.economyMode !== undefined ? plan.economyMode === true : this.config.economyMode === true,
       })
       if (!decision.ok) return fail(decision.error)
       const newPlanId = decision.value.plan?.planId ?? plan.planId

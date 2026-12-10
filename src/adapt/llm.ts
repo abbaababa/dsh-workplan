@@ -1,4 +1,4 @@
-// 模型调用唯一入口（9.1.0 第二次全量重写）。
+// 模型调用唯一入口（9.1.0 第三次全量重写）。
 //
 // 为什么只留一个入口：9.0.0 有多个 adapt 模块各自重试、各自解析、各自吞异常，
 // 于是出现"取消被当超时重试""截断被当成功""缓存 token 漏记""一次抖动永久降级"。
@@ -48,19 +48,20 @@ export interface ModelCallOptions {
   expectJson?: boolean
 }
 
-const DEFAULT_MAX_TOKENS = 800
-const MIN_MAX_TOKENS = 64
+const TOKENS_DEFAULT = 800
+const TOKENS_FLOOR = 64
 /** 契约上限：额度翻倍最多到 16384 */
-const MAX_TOKENS_CAP = 16_384
+const TOKENS_CEILING = 16_384
 /** 可重试错误最多重试 1 次（总请求数 ≤ 2） */
-const MAX_ERROR_RETRIES = 1
+const ERROR_RETRY_LIMIT = 1
 /** JSON 截断时的加额度重试最多 2 次（契约 1.7） */
-const MAX_ESCALATIONS = 2
-const DEFAULT_TIMEOUT_MS = 30_000
-const MIN_TIMEOUT_MS = 5_000
-const DEFAULT_RETRY_WAIT_MS = 400
+const TOKEN_ESCALATION_LIMIT = 2
+const TIMEOUT_DEFAULT_MS = 30_000
+const TIMEOUT_FLOOR_MS = 5_000
+const TIMEOUT_CEILING_MS = 10 * 60_000
+const RETRY_WAIT_MS = 400
 /** 重试前的总等待上限：宁可早点失败，也不把用户挂在这里 */
-const MAX_WAIT_MS = 5_000
+const RETRY_WAIT_CEILING_MS = 5_000
 
 /**
  * 从"代理对象"里读会话当前模型选择。
@@ -91,13 +92,13 @@ export function modelSelectionOf(agent: unknown): ModelSelection | null {
 }
 
 function clampTokens(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_MAX_TOKENS
-  return Math.min(MAX_TOKENS_CAP, Math.max(MIN_MAX_TOKENS, Math.floor(value)))
+  if (typeof value !== 'number' || !Number.isFinite(value)) return TOKENS_DEFAULT
+  return Math.min(TOKENS_CEILING, Math.max(TOKENS_FLOOR, Math.floor(value)))
 }
 
 function clampTimeout(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS
-  return Math.min(10 * 60_000, Math.max(MIN_TIMEOUT_MS, Math.floor(value)))
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return TIMEOUT_DEFAULT_MS
+  return Math.min(TIMEOUT_CEILING_MS, Math.max(TIMEOUT_FLOOR_MS, Math.floor(value)))
 }
 
 function toCount(value: unknown): number {
@@ -131,9 +132,9 @@ interface SignalGuard {
  */
 function guardSignals(external: AbortSignal | undefined, timeoutMs: number): SignalGuard {
   const controller = new AbortController()
-  let timedOut = false
+  let expired = false
   const timer = setTimeout(() => {
-    timedOut = true
+    expired = true
     controller.abort(new Error('MODEL_TIMEOUT'))
   }, timeoutMs)
   const onAbort = (): void => {
@@ -145,7 +146,7 @@ function guardSignals(external: AbortSignal | undefined, timeoutMs: number): Sig
   }
   return {
     signal: controller.signal,
-    timedOut: () => timedOut,
+    timedOut: () => expired,
     dispose: () => {
       clearTimeout(timer)
       external?.removeEventListener('abort', onAbort)
@@ -159,11 +160,19 @@ interface AttemptValue {
   stopReason: 'stop' | 'max-tokens'
 }
 
+function timeoutFailure(purpose: string, maxTokens: number): Failure {
+  return failure('MODEL_TIMEOUT', `模型调用超时（${purpose}，${maxTokens} tokens 额度）`, { retryable: true })
+}
+
+function cancelledFailure(purpose: string): Failure {
+  return failure('CANCELLED', `模型调用被取消（${purpose}）`, { retryable: false })
+}
+
 /**
  * 发一次流式请求并读完。任何异常都转成 Failure，绝不向上抛。
- * 取消/超时的判定放在 catch 与 finish 统一处理：宿主用 finish.reason 报告，也可能直接抛。
+ * 取消/超时的判定放在 catch 与流结束统一处理：宿主用 finish.reason 报告，也可能直接抛。
  */
-async function streamOnce(
+async function attemptStream(
   options: ModelCallOptions,
   maxTokens: number,
   guard: SignalGuard,
@@ -175,8 +184,8 @@ async function streamOnce(
   const usage = emptyUsage()
   let text = ''
   let stopReason: AttemptValue['stopReason'] = 'stop'
-  let abortFailure: Failure | null = null
-  let errorFailure: Failure | null = null
+  let abortedByHost: Failure | null = null
+  let hostError: Failure | null = null
 
   const request: LlmStreamOptions = {
     provider: options.selection.provider,
@@ -217,47 +226,34 @@ async function streamOnce(
         const reason = record.reason as { kind?: unknown; failure?: Record<string, unknown> } | undefined
         const kind = reason?.kind
         if (kind === 'max-tokens') stopReason = 'max-tokens'
-        else if (kind === 'aborted') abortFailure = failure('CANCELLED', '模型调用被中止', { retryable: false })
+        else if (kind === 'aborted') abortedByHost = failure('CANCELLED', '模型调用被中止', { retryable: false })
         else if (kind === 'error') {
           const detail = reason?.failure ?? {}
-          errorFailure = classifyError({ ...detail, message: typeof detail.message === 'string' ? detail.message : 'model error' })
+          hostError = classifyError({ ...detail, message: typeof detail.message === 'string' ? detail.message : 'model error' })
         }
       }
     }
   } catch (error) {
     // 用户取消优先于我们自己的超时：哪怕两者同时发生，也按"用户要求停"报，不诱导上层重试
-    if (options.signal?.aborted) {
-      return fail(failure('CANCELLED', `模型调用被取消（${options.purpose}）`, { retryable: false }))
-    }
-    if (guard.timedOut()) {
-      return fail(
-        failure('MODEL_TIMEOUT', `模型调用超时（${options.purpose}，${maxTokens} tokens 额度）`, { retryable: true }),
-      )
-    }
-    if (guard.signal.aborted) {
-      return fail(failure('CANCELLED', `模型调用被取消（${options.purpose}）`, { retryable: false }))
-    }
+    if (options.signal?.aborted) return fail(cancelledFailure(options.purpose))
+    if (guard.timedOut()) return fail(timeoutFailure(options.purpose, maxTokens))
+    if (guard.signal.aborted) return fail(cancelledFailure(options.purpose))
     return fail(classifyError(error))
   }
 
+  // 流正常结束也要复核一遍：宿主可能中途 abort，却仍把 finish 事件发完了
   if (guard.signal.aborted) {
-    if (options.signal?.aborted) {
-      return fail(failure('CANCELLED', `模型调用被取消（${options.purpose}）`, { retryable: false }))
-    }
-    if (guard.timedOut()) {
-      return fail(
-        failure('MODEL_TIMEOUT', `模型调用超时（${options.purpose}，${maxTokens} tokens 额度）`, { retryable: true }),
-      )
-    }
-    return fail(failure('CANCELLED', `模型调用被取消（${options.purpose}）`, { retryable: false }))
+    if (options.signal?.aborted) return fail(cancelledFailure(options.purpose))
+    if (guard.timedOut()) return fail(timeoutFailure(options.purpose, maxTokens))
+    return fail(cancelledFailure(options.purpose))
   }
-  if (abortFailure) return fail(abortFailure)
-  if (errorFailure) return fail(errorFailure)
+  if (abortedByHost) return fail(abortedByHost)
+  if (hostError) return fail(hostError)
   return ok({ text, usage, stopReason })
 }
 
 /** 可被取消打断的等待：取消时立刻返回，让主循环检查 signal 后退出 */
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve()
@@ -291,17 +287,17 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
   let maxTokens = clampTokens(options.maxTokens)
   let requests = 0
   let errorRetries = 0
-  let escalations = 0
+  let tokenEscalations = 0
   let lastFailure: Failure | null = null
 
   // 总请求上限：1 次正常 + 1 次错误重试 + 2 次截断加额度 = 4；每个分支各自还有闸门
-  const maxRequests = 1 + MAX_ERROR_RETRIES + MAX_ESCALATIONS
-  while (requests < maxRequests) {
+  const requestCap = 1 + ERROR_RETRY_LIMIT + TOKEN_ESCALATION_LIMIT
+  while (requests < requestCap) {
     if (options.signal?.aborted) return fail(failure('CANCELLED', '模型调用被取消', { retryable: false }))
     const guard = guardSignals(options.signal, timeoutMs)
     let outcome: Result<AttemptValue, Failure>
     try {
-      outcome = await streamOnce(options, maxTokens, guard)
+      outcome = await attemptStream(options, maxTokens, guard)
     } finally {
       guard.dispose()
     }
@@ -311,10 +307,10 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
       lastFailure = outcome.error
       // 取消永不重试；不可重试的错误（配额/鉴权/上下文超长）立刻返回
       if (outcome.error.code === 'CANCELLED' || !outcome.error.retryable) return fail(outcome.error)
-      if (errorRetries >= MAX_ERROR_RETRIES) return fail(outcome.error)
+      if (errorRetries >= ERROR_RETRY_LIMIT) return fail(outcome.error)
       errorRetries += 1
-      const waitMs = Math.min(MAX_WAIT_MS, outcome.error.retryAfterMs ?? DEFAULT_RETRY_WAIT_MS * errorRetries)
-      await sleep(waitMs, options.signal)
+      const waitMs = Math.min(RETRY_WAIT_CEILING_MS, outcome.error.retryAfterMs ?? RETRY_WAIT_MS * errorRetries)
+      await pause(waitMs, options.signal)
       continue
     }
 
@@ -325,9 +321,9 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
 
     if (empty) {
       // 空正文通常是额度被思考吃光；允许加额度重试一次，仍空就如实报 MODEL_EMPTY_OUTPUT
-      if (errorRetries < MAX_ERROR_RETRIES && maxTokens < MAX_TOKENS_CAP) {
+      if (errorRetries < ERROR_RETRY_LIMIT && maxTokens < TOKENS_CEILING) {
         errorRetries += 1
-        maxTokens = Math.min(MAX_TOKENS_CAP, maxTokens * 2)
+        maxTokens = Math.min(TOKENS_CEILING, maxTokens * 2)
         lastFailure = failure('MODEL_EMPTY_OUTPUT', `模型没有返回正文（${options.purpose}），已加大额度重试`, {
           retryable: true,
         })
@@ -343,9 +339,9 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
 
     if (truncated && options.expectJson) {
       // 要 JSON 却被截断：半截 JSON 解析不出对象，加额度重试而不是交给解析器猜
-      if (escalations < MAX_ESCALATIONS && maxTokens < MAX_TOKENS_CAP) {
-        escalations += 1
-        maxTokens = Math.min(MAX_TOKENS_CAP, maxTokens * 2)
+      if (tokenEscalations < TOKEN_ESCALATION_LIMIT && maxTokens < TOKENS_CEILING) {
+        tokenEscalations += 1
+        maxTokens = Math.min(TOKENS_CEILING, maxTokens * 2)
         lastFailure = failure('MODEL_BAD_OUTPUT', `输出被截断（${options.purpose}），已加大额度重试`, {
           retryable: true,
         })

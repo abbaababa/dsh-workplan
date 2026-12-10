@@ -1,5 +1,8 @@
-// 插件入口（9.1.0 第二次全量重写）：只做接线。
+// 插件入口（9.1.0 第三次全量重写）：只做接线。
 // 注册：常驻提示段、动态上下文、6 个工具、网页接口、自动触发。
+//
+// 本次（rewrite3）只多接三个开关：adaptiveEffort / effortSmart / economyMode，
+// 原样透传给 service；提示段、工具、路由、外观一律不动。
 
 import type { Agent, DshContext, HttpRequest, HttpResponse, PreStepDecision, PreStepPayload } from './core/dsh-types.js'
 import { WorkplanService } from './service.js'
@@ -40,6 +43,18 @@ function numberSetting(value: unknown, fallback: number, min: number): number {
   return Number.isFinite(parsed) && parsed >= min ? Math.floor(parsed) : fallback
 }
 
+/** 布尔开关：配置文件里常见 true/false、"true"/"false"、1/0，全都认；认不出就用默认值 */
+function boolSetting(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value !== 0 : fallback
+  if (typeof value === 'string') {
+    const clean = value.trim().toLowerCase()
+    if (['true', '1', 'yes', 'on'].includes(clean)) return true
+    if (['false', '0', 'no', 'off', ''].includes(clean)) return false
+  }
+  return fallback
+}
+
 function jsonResponse(res: HttpResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
   res.statusCode = status
@@ -57,6 +72,10 @@ export function apply(ctx: DshContext, config: WorkplanConfig = {}): WorkplanSer
     ...(config.maxTokens !== undefined ? { maxTokens: numberSetting(config.maxTokens, 0, 2_000) } : {}),
     ...(config.subtaskTimeoutMs !== undefined ? { subtaskTimeoutMs: numberSetting(config.subtaskTimeoutMs, 600_000, 30_000) } : {}),
     ...(config.plannerTimeoutMs !== undefined ? { plannerTimeoutMs: numberSetting(config.plannerTimeoutMs, 60_000, 5_000) } : {}),
+    // 按难度分配推理等级的三个开关（默认：自适应开、边界问模型开、省钱模式关）
+    adaptiveEffort: boolSetting(config.adaptiveEffort, true),
+    effortSmart: boolSetting(config.effortSmart, true),
+    economyMode: boolSetting(config.economyMode, false),
   })
 
   // interpolate:false —— 文本里出现 {{...}} 时不能把装配搞崩

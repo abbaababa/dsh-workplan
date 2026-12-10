@@ -1,4 +1,4 @@
-// 领域模型（9.1.0 第二次全量重写）。
+// 领域模型（9.1.0 第三次全量重写）。
 // 纯数据、可 JSON 序列化；行为在各自模块里，便于状态机校验与单测。
 
 import type { Failure } from './errors.js'
@@ -8,6 +8,11 @@ export const SCHEMA_VERSION = 10 as const
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type TaskKind = 'analysis' | 'code' | 'data' | 'doc' | 'mixed'
 export type Workload = 'small' | 'medium' | 'large'
+
+/** 难度档：只由任务本身决定；预算永不改档 */
+export type EffortTier = 'light' | 'heavy' | 'critical'
+/** 档位来源：规则/模型/人工/失败升级/省钱模式/旧档默认 */
+export type EffortSource = 'rule' | 'model' | 'manual' | 'escalated' | 'economy' | 'fallback'
 
 export interface AcceptanceCriterion {
   id: string
@@ -28,6 +33,10 @@ export interface Subtask {
   /** 防回显暗号：交卷证据块必须原样带回 */
   nonce: string
   workload: Workload
+  /** 可选：旧档/测试构造可缺省，运行时用默认档补 */
+  effortTier?: EffortTier
+  effortReason?: string
+  effortSource?: EffortSource
 }
 
 export type ArtifactKind = 'file' | 'url' | 'note'
@@ -116,6 +125,12 @@ export interface SubtaskRecord {
   cacheReadTokens: number
   cacheWriteTokens: number
   estimatedTokens: number
+  /** 这次实际用的推理等级（null=未执行过） */
+  effortUsed: string | null
+  /** 宿主拒绝该推理等级后回退为继承值 */
+  effortFallback: boolean
+  /** 因连续失败升档的次数（最多 1） */
+  escalations: number
 }
 
 export type PlanState = 'draft' | 'awaiting-confirm' | 'ready' | 'running' | 'paused' | 'blocked' | 'done' | 'cancelled'
@@ -146,6 +161,9 @@ export interface TriageResult {
   source: TriageSource
 }
 
+/** adaptive=按难度分配；uniform=全部 critical（复现旧行为，用于 A/B） */
+export type EffortMode = 'adaptive' | 'uniform'
+
 export interface Plan {
   schemaVersion: typeof SCHEMA_VERSION
   planId: string
@@ -171,6 +189,12 @@ export interface Plan {
   notes: string[]
   pendingQuestions: string[]
   degradation: string | null
+  /** 可选：旧档/测试构造可缺省，运行时按 adaptive 处理 */
+  effortMode?: EffortMode
+  /** 用户显式开启"省钱模式"：降一档，critical 不降 */
+  economyMode?: boolean
+  /** 计划创建时按档位估算的 token 花费（null=未估算） */
+  estimatedCost?: number | null
 }
 
 export interface PlanFile {
