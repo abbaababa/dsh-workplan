@@ -417,7 +417,8 @@ export const PLANNER_INSTRUCTION = [
   '3) deliverable 是文件时 readOnly 必须 false；纯只读调研才 true；',
   '4) workload=large 表示单个子代理做不完，必须拆小；',
   '5) acceptance 写"怎么算过"，必须可核验（文件存在/命令退出码/数字出处）；',
-  '6) 不要输出解释，不要 Markdown 代码围栏。',
+  '6) 任务里已有【用户补充确认】时，不要再拆"确认口径/确认需求"类子任务，直接按已确认内容执行；',
+  '7) 不要输出解释，不要 Markdown 代码围栏。',
 ].join('\n')
 
 interface ModelSubtask {

@@ -260,3 +260,83 @@ test('控制：取消后状态不可再被后台改写；预算与重拆都可�
   const tooSmall = await service.control({ sessionId: 's1', agent, planId: plan.planId, action: 'budget', value: 100 })
   assert.equal(tooSmall.ok, false)
 })
+test('用户回答后：答案拼进原任务、问题清空、计划继续（不再二次提问）', async () => {
+  const { ctx, questions } = makeCtx({
+    respond: (prompt) => {
+      if (prompt.includes('任务会诊器')) return '{"complex":true,"ask":true,"questions":[],"reason":"用户要求先确认"}'
+      if (prompt.includes('补问')) return JSON.stringify({ questions: [{ header: '时间', question: '这份数据要覆盖哪段时间？', options: ['最近一周', '最近一个月'], recommended: 0 }] })
+      return defaultRespond(prompt)
+    },
+  })
+  let askCalls = 0
+  ctx.get = (key) => {
+    if (key === 'subagents') return ctx.subagents
+    if (key === 'workingDirectory') return { get: () => CWD }
+    if (key === 'userQuestions') {
+      return {
+        ask: async () => {
+          askCalls += 1
+          return { answers: [] }
+        },
+      }
+    }
+    return undefined
+  }
+  const service = new WorkplanService(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-s-')), autoRun: false, cacheFile: null })
+  const agent = { id: 'a1', session: { id: 's1', header: {} }, model: { current: () => ({ provider: 'p', model: 'm' }) } }
+  const task = '帮我做个数据分析报告。对以上内容有任何不清楚的地方必须先询问用户得到明确答复后才能开始！'
+
+  await service.onPreStep({ agent, messages: [userMessage(task, 'm-ask')] }, async () => ({ kind: 'enter', messages: [] }))
+  let plan = service.planDetail(service.payload().plans[0].planId)
+  assert.equal(plan.state, 'awaiting-confirm')
+  assert.equal(askCalls, 1)
+
+  // 用户在对话里直接回答（没有点卡片）：插件必须把它当作回答吸收，而不是再问一遍或另建计划
+  await service.onPreStep({ agent, messages: [userMessage('最近一个月', 'm-answer')] }, async () => ({ kind: 'enter', messages: [] }))
+  plan = service.planDetail(plan.planId)
+  assert.equal(plan.state, 'ready')
+  assert.equal(plan.pendingQuestions.length, 0)
+  assert.match(plan.task, /【用户补充确认】/)
+  assert.match(plan.task, /A1: 最近一个月/)
+  assert.equal(askCalls, 1, '同一任务不得二次提问')
+  assert.equal(service.payload().plans.length, 1, '不得另建计划')
+  assert.match(service.notice('s1'), /已确认，不要再问用户/)
+})
+
+test('已有计划在跑/就绪时，用户补充会被并进任务（供后续子任务使用）', async () => {
+  const { ctx } = makeCtx()
+  const service = new WorkplanService(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-s-')), autoRun: false, cacheFile: null })
+  const agent = { id: 'a1', session: { id: 's1', header: {} }, model: { current: () => ({ provider: 'p', model: 'm' }) } }
+  const created = await service.planTask({ sessionId: 's1', agent, task: '把资料整理成报告并生成文件', mode: 'force' })
+  const plan = created.value.plan
+  await service.onPreStep({ agent, messages: [userMessage('只要提到 9.1.0 与工作计划两个词就行', 'm-extra')] }, async () => ({ kind: 'enter', messages: [] }))
+  const loaded = service.planDetail(plan.planId)
+  assert.match(loaded.task, /【用户补充确认·追加】/)
+  assert.match(loaded.task, /9\.1\.0 与工作计划/)
+  assert.equal(loaded.pendingQuestions.length, 0)
+})
+
+test('模型给的"概括"出现任务里没有的日期 → 丢弃，改用任务原文', async () => {
+  const { ctx } = makeCtx({
+    respond: (prompt) => {
+      if (prompt.includes('任务会诊器')) return '{"complex":true,"ask":false,"questions":[],"reason":"多步任务"}'
+      if (prompt.includes('任务拆解器')) {
+        return JSON.stringify({
+          intent: '2026年5月8日至12月31日的走势研究',
+          subtasks: [
+            { title: '整理事实', goal: '整理事实。', inputs: [], deliverable: '事实清单', acceptance: ['至少 3 条'], dependsOn: [], kind: 'analysis', readOnly: true },
+            { title: '写成报告', goal: '写出报告文件。', inputs: ['上游清单'], deliverable: 'out.md', acceptance: ['文件存在'], dependsOn: [1], kind: 'doc', readOnly: false },
+          ],
+        })
+      }
+      return defaultRespond(prompt)
+    },
+  })
+  const service = new WorkplanService(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-s-')), autoRun: false, cacheFile: null })
+  const agent = { id: 'a1', session: { id: 's1', header: {} }, model: { current: () => ({ provider: 'p', model: 'm' }) } }
+  const created = await service.planTask({ sessionId: 's1', agent, task: '把 12月11日至12月31日 的走势整理成报告文件', mode: 'auto' })
+  assert.equal(created.ok, true, created.ok ? '' : created.error.message)
+  const plan = created.value.plan
+  assert.ok(plan, '应该建出计划')
+  assert.ok(!String(plan.intent).includes('5月8日'), `概括不能带任务里没有的日期：${plan.intent}`)
+})

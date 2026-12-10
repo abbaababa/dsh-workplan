@@ -33,11 +33,26 @@ import { decomposeLocal, needsModelPlanning, normalizeModelPayload, plannerPromp
 import { assessAmbiguity } from './plan/ambiguity.js'
 import { addNote, addUsage, createPlan, createRecord, isFinished, planProgress, refreshReady, setPlanState, summarizePlan } from './plan/plan.js'
 import { pushNote, resetRetryableSubtasks } from './plan/state.js'
-import { askClarification, generateQuestions, spliceAnswers } from './plan/ask.js'
+import { askClarification, generateQuestions, spliceAnswers, toAskQuestions } from './plan/ask.js'
+import type { AskQuestion } from './plan/ask.js'
 import { PlanStore } from './persist/store.js'
 import { TriageCache } from './triage/cache.js'
 import { assessTask } from './triage/classify.js'
 import type { TaskAssessment } from './triage/classify.js'
+
+
+/**
+ * 校验模型给的一句話概括：出现任务里没有的年份/日期/数字（模型幻觉）就丢弃，
+ * 改用任务原文，避免"摘要漂移"污染界面与后续判断。
+ */
+function safeIntent(value: string, task: string): string {
+  const clean = value.trim()
+  if (!clean) return oneLine(task, 60)
+  const tokens = clean.match(/\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|\d+(?:\.\d+)?/g) ?? []
+  const flatTask = task.replace(/\s+/g, '')
+  const bad = tokens.some((token) => !flatTask.includes(token.replace(/\s+/g, '')))
+  return bad ? oneLine(task, 60) : clean.slice(0, 80)
+}
 
 export interface WorkplanConfig {
   /** 收到可能复杂的真人消息时自动会诊（默认开）；关掉后只能手动调工具 */
@@ -286,7 +301,10 @@ export class WorkplanService {
     this.seen.set(seenKey, now)
     if (message.id && this.hasHandled(sessionId, message.id)) return
 
-    if (this.currentPlanFor(sessionId)) {
+    const livePlan = this.currentPlanFor(sessionId)
+    if (livePlan) {
+      // 已有活计划：后续真人消息优先当作"对计划的确认/补充"，而不是另建计划
+      this.harvestConfirmation(livePlan, text, agent)
       this.markHandled(sessionId, message.id ?? '')
       return
     }
@@ -299,8 +317,8 @@ export class WorkplanService {
       modelKey: `${selection.provider}/${selection.model}`,
       callModel: async (prompt) => {
         const answer = await this.callText(selection, prompt, {
-          maxTokens: 700,
-          timeoutMs: 25_000,
+          maxTokens: 4_096,
+          timeoutMs: 40_000,
           expectJson: true,
           purpose: 'assess',
           ...(payload.signal ? { signal: payload.signal } : {}),
@@ -323,14 +341,14 @@ export class WorkplanService {
     let pendingQuestions: string[] = []
     let finalText = text
     if (assessment.intent.kind === 'ask') {
-      let questions = assessment.questions
+      let questions: AskQuestion[] = assessment.questions
       if (questions.length === 0) {
         const generated = await generateQuestions({
           task: text,
           callModel: async (prompt) => {
             const answer = await this.callText(selection, prompt, {
-              maxTokens: 400,
-              timeoutMs: 25_000,
+              maxTokens: 3_072,
+              timeoutMs: 40_000,
               expectJson: true,
               purpose: 'questions',
               ...(payload.signal ? { signal: payload.signal } : {}),
@@ -340,8 +358,8 @@ export class WorkplanService {
         })
         questions = generated.questions
       }
-      if (questions.length === 0) questions = assessAmbiguity(text).questions
-      pendingQuestions = questions
+      if (questions.length === 0) questions = toAskQuestions(assessAmbiguity(text).questions)
+      pendingQuestions = questions.map((item) => item.question)
 
       const asked = await askClarification({
         ctx: this.ctx,
@@ -355,7 +373,7 @@ export class WorkplanService {
           agent,
           task: text,
           mode: 'auto',
-          assessment: { triage: assessment.triage, intent: { kind: 'ask', questions, reason: assessment.intent.reason, source: assessment.intent.source }, questions, source: assessment.source },
+          assessment: { triage: assessment.triage, intent: { kind: 'ask', questions: questions.map((item) => item.question), reason: assessment.intent.reason, source: assessment.intent.source }, questions, source: assessment.source },
           pendingQuestions,
           sourceMessageId: message.id,
           selection,
@@ -395,6 +413,51 @@ export class WorkplanService {
     addNote(plan, '已自动开始执行（可用 dsh_workplan_control hold 暂停）')
     this.store.save(plan)
     void this.runPlanFor({ sessionId, planId: plan.planId, agent, mode: 'async' })
+  }
+
+
+  // ————————————————————————— 吸收用户确认 —————————————————————————
+
+  /**
+   * 已有活计划时，后续真人消息按"对计划的确认/补充"处理：
+   *   - 计划在"待确认"：这条消息就是回答，按原问题顺序拼回任务，清空问题并继续跑；
+   *   - 计划已就绪/在跑/暂停：把短的补充并进任务（后续任务书会用到），不重复提问。
+   */
+  private harvestConfirmation(plan: Plan, text: string, agent: Agent): void {
+    const clean = text.trim()
+    if (!clean || clean.length > 400) return
+    if (plan.state === 'done' || plan.state === 'cancelled') return
+    if (plan.task.includes(clean)) return
+
+    if (plan.pendingQuestions.length > 0) {
+      const questions = [...plan.pendingQuestions]
+      plan.task = spliceAnswers(plan.task, questions, [clean])
+      plan.taskSummary = oneLine(plan.task, 200)
+      plan.pendingQuestions = []
+      const moved = setPlanState(plan, 'ready', '用户已确认，问题清单清空')
+      if (!moved.ok) plan.state = 'ready'
+      refreshReady(plan)
+      addNote(plan, `已吸收用户确认：${oneLine(clean, 80)}`)
+      this.store.save(plan)
+      this.active.set(plan.planId, plan)
+      if (this.config.autoRun !== false && plan.triage.source !== 'fallback') {
+        void this.runPlanFor({
+          sessionId: plan.sessionId ?? agent.session?.id ?? '',
+          planId: plan.planId,
+          agent,
+          mode: 'async',
+        })
+      }
+      return
+    }
+
+    if (clean.length <= 200 && !/^(你好|您好|谢谢|多谢|好的|ok|收到)[\s!！。.]*$/i.test(clean)) {
+      plan.task = `${plan.task}\n\n【用户补充确认·追加】\n${clean}`
+      plan.taskSummary = oneLine(plan.task, 200)
+      addNote(plan, `已吸收用户补充：${oneLine(clean, 80)}`)
+      this.store.save(plan)
+      this.active.set(plan.planId, plan)
+    }
   }
 
   // ————————————————————————— 建计划 —————————————————————————
@@ -449,8 +512,8 @@ export class WorkplanService {
               ? {
                   callModel: async (prompt: string) => {
                     const answer = await this.callText(selection, prompt, {
-                      maxTokens: 700,
-                      timeoutMs: 25_000,
+                      maxTokens: 4_096,
+                      timeoutMs: 40_000,
                       expectJson: true,
                       purpose: 'assess',
                     })
@@ -474,8 +537,8 @@ export class WorkplanService {
 
     if (selection && needsModelPlanning(text, local)) {
       const answer = await this.callText(selection, plannerPrompt(text), {
-        maxTokens: 4_000,
-        timeoutMs: this.config.plannerTimeoutMs ?? 45_000,
+        maxTokens: 6_144,
+        timeoutMs: this.config.plannerTimeoutMs ?? 60_000,
         expectJson: true,
         purpose: 'decompose',
       })
@@ -485,8 +548,8 @@ export class WorkplanService {
         if (!normalized.ok) {
           // 只自纠一次：把失败原因告诉模型，让它改，而不是整份作废
           const retry = await this.callText(selection, plannerPrompt(text, normalized.error.message), {
-            maxTokens: 4_000,
-            timeoutMs: this.config.plannerTimeoutMs ?? 45_000,
+            maxTokens: 6_144,
+            timeoutMs: this.config.plannerTimeoutMs ?? 60_000,
             expectJson: true,
             purpose: 'decompose-retry',
           })
@@ -495,7 +558,7 @@ export class WorkplanService {
         if (normalized.ok) {
           subtasks = normalized.value.subtasks
           strategy = 'model'
-          intent = normalized.value.intent
+          intent = safeIntent(normalized.value.intent, text)
         } else {
           degradation = `模型拆解未通过（${normalized.error.publicMessage}），已退回本地规则拆解`
         }
@@ -593,7 +656,7 @@ export class WorkplanService {
       }
       const outcome = await judgeReport(
         async (prompt) => {
-          const answer = await this.callText(selection, prompt, { maxTokens: 3_200, timeoutMs: 45_000, expectJson: true, purpose: 'judge' })
+          const answer = await this.callText(selection, prompt, { maxTokens: 4_096, timeoutMs: 60_000, expectJson: true, purpose: 'judge' })
           if (!answer.ok) return fail(answer.error)
           ledger.add({
             requests: answer.value.requests,
@@ -875,6 +938,8 @@ export class WorkplanService {
     if (!plan) return ''
     if (plan.state === 'done' || plan.state === 'cancelled') return ''
     const progress = planProgress(plan)
+    const confirmed = plan.task.includes('【用户补充确认')
+    const noAsk = confirmed ? '（用户已确认，不要再问用户）' : ''
     if (plan.state === 'awaiting-confirm') {
       const questions = plan.pendingQuestions.slice(0, 2).join('；') || '有信息需要确认'
       return `【工作计划】${plan.planId} 需要先向你确认：${questions}。得到明确答复后再用 dsh_workplan_run 执行。`
@@ -884,10 +949,10 @@ export class WorkplanService {
       return `【工作计划】${plan.planId} 卡住了（${blockedIds.join('、') || '未完成'}）；用 dsh_workplan_status 看原因，用 control resume 重试或 control cancel 取消。`
     }
     if (plan.state === 'paused') {
-      return `【工作计划】${plan.planId} 已暂停，进度 ${progress.done}/${progress.total}；用 control(action:"resume") 继续。`
+      return `【工作计划】${plan.planId} 已暂停，进度 ${progress.done}/${progress.total}${noAsk}；用 control(action:"resume") 继续。`
     }
     if (plan.state === 'running') {
-      return `【工作计划】${plan.planId} 正在执行，进度 ${progress.done}/${progress.total}；用 dsh_workplan_run(mode:"wait") 等结果，不要重复做同样的活。`
+      return `【工作计划】${plan.planId} 正在执行，进度 ${progress.done}/${progress.total}${noAsk}；用 dsh_workplan_run(mode:"wait") 等结果，不要重复做同样的活。`
     }
     const next = plan.subtasks.filter((item) => plan.records[item.id]?.state === 'ready').map((item) => item.id)
     return buildSessionNotice({
@@ -896,7 +961,7 @@ export class WorkplanService {
       next,
       done: progress.done,
       total: progress.total,
-    })
+    }) + noAsk
   }
 
   lessons(limit = 8): string[] {

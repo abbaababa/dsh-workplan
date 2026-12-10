@@ -16,9 +16,10 @@
 import type { Failure } from '../core/errors.js'
 import type { TriageResult } from '../core/types.js'
 import { clampText } from '../core/text.js'
-import { parseJsonObject, pickString, readBoolean, readStringArray } from '../adapt/json.js'
+import { parseJsonObject, pickString, readBoolean } from '../adapt/json.js'
+import { parseQuestionsPayload } from '../plan/ask.js'
+import type { AskQuestion } from '../plan/ask.js'
 import type { CachedAssessment, TriageCache } from './cache.js'
-import { validateQuestions } from './intent.js'
 import type { IntentResult } from './intent.js'
 import { hasClarifyDirective, directExecuteRequested } from '../plan/ambiguity.js'
 import { normalizeTaskText, ruleTriage } from './rules.js'
@@ -26,7 +27,7 @@ import { normalizeTaskText, ruleTriage } from './rules.js'
 export interface TaskAssessment {
   triage: TriageResult
   intent: IntentResult
-  questions: string[]
+  questions: AskQuestion[]
   /** rule=规则定案（0 调用）；model=模型定案；cache=缓存；fallback=模型不可用 */
   source: 'rule' | 'model' | 'cache' | 'fallback'
 }
@@ -39,22 +40,22 @@ export interface AssessDeps {
 
 export const ASSESS_INSTRUCTION = [
   '你是任务会诊器。读完用户消息，只输出一个 JSON：',
-  '{"complex":true,"ask":false,"questions":[],"reason":"不超过30字"}',
+  '{"complex":true,"ask":false,"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2"],"recommended":0}],"reason":"不超过30字"}',
   'complex：需要多步骤、读写文件、多个产物、专业分析或验证才为 true；一句话能答完、不读写文件为 false。',
   'ask：只有"不问就会做错"时才为 true；用户明确要求"先问再开始"时必须为 true。',
-  'questions：ask 为 true 时给 1-3 个具体问题，每条必须引用任务里的具体内容（对象/数据/时间/格式/验收口径）。',
-  '禁止问"你要我问什么""哪些地方需要确认"这类空话；任务里已写明的不要问。',
+  'questions：ask 为 true 时给 1-3 个问题；每个问题 2-4 个互斥、具体、能直接点选的选项（每个不超过 30 字），推荐项由 recommended 指定；',
+  '禁止问"你要我问什么""哪些地方需要确认"这类空话；任务里已写明的不要问；不要问"是/否"这种废话题。',
 ].join('\n')
 
 export interface ParsedAssessment {
   complex: boolean | null
   ask: boolean
-  questions: string[]
+  questions: AskQuestion[]
   meta: boolean
   reason: string
 }
 
-export function parseAssessmentPayload(text: string): ParsedAssessment | null {
+export function parseAssessmentPayload(text: string, task = ''): ParsedAssessment | null {
   const record = parseJsonObject(text)
   if (!record) return null
   const kind = (pickString(record, ['kind'], 20) ?? '').toLowerCase()
@@ -64,7 +65,7 @@ export function parseAssessmentPayload(text: string): ParsedAssessment | null {
   if (complex === null && kind === 'complex') complex = true
   if (complex === null && kind === 'simple') complex = false
   const ask = meta ? false : readBoolean(record.ask, kind === 'ask')
-  const questions = readStringArray(record.questions, 3, 200)
+  const questions = parseQuestionsPayload(text, task)
   const reason = (pickString(record, ['reason', 'why'], 60) ?? '模型判定').slice(0, 60)
   return { complex, ask, questions, meta, reason }
 }
@@ -126,7 +127,7 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
     const cached = deps.cache.get(cacheKey)
     if (cached) {
       const intent = directive ? { ...cached.intent, kind: 'ask' as const } : cached.intent
-      return { triage: cached.triage, intent, questions: cached.intent.questions, source: 'cache' }
+      return { triage: cached.triage, intent, questions: [], source: 'cache' }
     }
   }
 
@@ -134,14 +135,13 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
     const prompt = `${ASSESS_INSTRUCTION}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
     const answer = await deps.callModel(prompt)
     if (answer.ok) {
-      const parsed = parseAssessmentPayload(answer.text)
+      const parsed = parseAssessmentPayload(answer.text, text)
       if (parsed) {
         const meta = parsed.meta
         const complex = parsed.complex ?? (rule?.kind === 'complex')
-        let questions = validateQuestions(parsed.questions, text)
+        const questions = parsed.questions
         let ask = parsed.ask
         if (directive) ask = true
-        if (ask && questions.length === 0) questions = [] // 交给上层再用模型生成一次
         const triage: TriageResult = meta
           ? { kind: 'simple', confidence: 0.9, reason: parsed.reason, source: 'model' }
           : {
@@ -153,7 +153,7 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
         const intent: IntentResult = meta
           ? { kind: 'meta', questions: [], reason: parsed.reason, source: 'model' }
           : ask || directive
-            ? { kind: 'ask', questions, reason: parsed.reason, source: 'model' }
+            ? { kind: 'ask', questions: questions.map((item) => item.question), reason: parsed.reason, source: 'model' }
             : { kind: 'clear', questions: [], reason: parsed.reason, source: 'model' }
         const assessment: CachedAssessment = { triage, intent }
         if (cacheKey && deps.cache) deps.cache.set(cacheKey, assessment)
