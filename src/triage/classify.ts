@@ -56,9 +56,13 @@ export interface TaskAssessment {
 
 export interface AssessDeps {
   callModel?: (prompt: string) => Promise<{ ok: true; text: string } | { ok: false; error: Failure }>
+  /** 二次研判（高档）：只在模型把握处于中间地带时调用 */
+  callModelHigh?: (prompt: string) => Promise<{ ok: true; text: string } | { ok: false; error: Failure }>
   cache?: TriageCache
   /** 会话当前模型标识（provider/model），进缓存键 */
   modelKey?: string
+  /** 最近几条用户消息（仅作语境参考，不当作任务内容） */
+  context?: string
 }
 
 /** 会诊提示词：原文与上一版逐字一致（提示词也是行为的一部分，不能顺手改） */
@@ -292,8 +296,10 @@ async function modelVerdict(
   rule: TriageResult | null,
   directive: boolean,
   cacheKey: string | null,
+  second = false,
 ): Promise<TaskAssessment | null> {
-  const prompt = `${ASSESS_INSTRUCTION}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
+  const context = deps.context && deps.context.trim() ? `\n\n最近用户消息（仅作语境参考，不是本次任务内容）：\n${clampText(deps.context, 600, '语境已截断')}` : ''
+  const prompt = `${ASSESS_INSTRUCTION}${second ? '\n\n这是二次研判：请更谨慎地区分“任务”与“讨论/确认”，把握不足就把 intentConfidence 写低。' : ''}${context}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
   const parsed = await consultModel(deps, prompt, text)
   if (!parsed) return null
 
@@ -419,7 +425,28 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
   const modelKey = deps.modelKey ?? 'unknown'
   const cacheKey = deps.cache ? deps.cache.keyFor(text, modelKey) : null
   const byModel = await modelVerdict(deps, text, rule, directive, cacheKey)
-  if (byModel) return byModel
+  if (byModel) {
+    // 二次研判：任务判定但把握在 0.55-0.75 之间，用高档再问一次；仍不确定就不自动建计划
+    const band = byModel.intentConfidence !== undefined && byModel.intentConfidence >= 0.55 && byModel.intentConfidence < 0.75
+    if (band && byModel.intentKind === 'task' && !directive && typeof deps.callModelHigh === 'function') {
+      const second = await modelVerdict({ ...deps, callModel: deps.callModelHigh }, text, rule, directive, null, true)
+      if (second && second.intentKind && second.intentKind !== 'task') return second
+      if (second && second.intentConfidence !== undefined && second.intentConfidence >= 0.75) return second
+      return {
+        triage: { kind: 'simple', confidence: 0.6, reason: '二次研判仍未确认是任务，保守不建计划', source: 'model' },
+        intent: { kind: 'meta', questions: [], reason: '把握不足：二次研判未确认', source: 'model' },
+        questions: [],
+        source: 'model',
+        intentKind: 'discussion',
+        ...(second?.intentConfidence !== undefined
+          ? { intentConfidence: second.intentConfidence }
+          : byModel.intentConfidence !== undefined
+            ? { intentConfidence: byModel.intentConfidence }
+            : {}),
+      }
+    }
+    return byModel
+  }
 
   return fallbackVerdict(text, rule, directive)
 }

@@ -100,3 +100,50 @@ test('服务层：语义讨论消息不建计划', async () => {
   assert.equal(service.payload().plans.length, 0)
   assert.ok(calls.length >= 1, '语义判定允许花一次低档调用')
 })
+
+test('二次研判：首次把握 0.6，第二次高档确认任务 → 建计划', async () => {
+  const a = await assessTask('把方案整理成一页说明', {
+    modelKey: 'p/m',
+    callModel: async () => ({ ok: true, text: JSON.stringify({ intentKind: 'task', intentConfidence: 0.6, complex: true, ask: false }) }),
+    callModelHigh: async () => ({
+      ok: true,
+      text: JSON.stringify({ intentKind: 'task', intentConfidence: 0.9, complex: true, ask: true, questions: [{ question: '交付成什么形式？', options: ['文档', '网页'], recommended: 0 }] }),
+    }),
+  })
+  assert.equal(a.triage.kind, 'complex')
+  assert.equal(a.intent.kind, 'ask')
+})
+
+test('二次研判：第二次说是讨论 → 不建计划', async () => {
+  const a = await assessTask('把方案整理成一页说明', {
+    modelKey: 'p/m',
+    callModel: async () => ({ ok: true, text: JSON.stringify({ intentKind: 'task', intentConfidence: 0.6, complex: true, ask: false }) }),
+    callModelHigh: async () => ({ ok: true, text: JSON.stringify({ intentKind: 'discussion', intentConfidence: 0.9, complex: false, ask: false }) }),
+  })
+  assert.equal(a.triage.kind, 'simple')
+  assert.equal(a.intent.kind, 'meta')
+})
+
+test('二次研判：第二次仍不确定 → 保守不建计划', async () => {
+  const a = await assessTask('把方案整理成一页说明', {
+    modelKey: 'p/m',
+    callModel: async () => ({ ok: true, text: JSON.stringify({ intentKind: 'task', intentConfidence: 0.6, complex: true, ask: false }) }),
+    callModelHigh: async () => ({ ok: true, text: JSON.stringify({ intentKind: 'task', intentConfidence: 0.6, complex: true, ask: false }) }),
+  })
+  assert.equal(a.triage.kind, 'simple')
+  assert.equal(a.intent.kind, 'meta')
+})
+
+test('语境参考：最近用户消息会进入会诊提示词', async () => {
+  let captured = ''
+  await assessTask('把方案整理成一页说明', {
+    modelKey: 'p/m',
+    context: '之前问过：这套机制怎么运转的',
+    callModel: async (prompt) => {
+      captured = prompt
+      return { ok: true, text: JSON.stringify({ intentKind: 'task', intentConfidence: 0.9, complex: true, ask: false }) }
+    },
+  })
+  assert.match(captured, /语境参考/)
+  assert.match(captured, /这套机制怎么运转/)
+})

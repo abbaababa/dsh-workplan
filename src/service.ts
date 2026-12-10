@@ -203,6 +203,8 @@ export class WorkplanService {
   private readonly running = new Map<string, Promise<Result<RunResult, Failure>>>()
   private readonly aborts = new Map<string, AbortController>()
   private readonly seen = new Map<string, number>()
+  /** 每个会话最近 3 条用户消息：只作语义判定的语境参考 */
+  private readonly recent = new Map<string, string[]>()
 
   constructor(
     private readonly ctx: DshContext,
@@ -494,9 +496,23 @@ export class WorkplanService {
     const selection = this.selectionOf(agent, payload.modelSelection)
     if (!selection) return
 
+    const context = (this.recent.get(sessionId) ?? []).slice(-3).join('\n---\n')
+    this.pushRecent(sessionId, text)
     const assessment = await assessTask(text, {
       cache: this.cache,
       modelKey: `${selection.provider}/${selection.model}`,
+      ...(context ? { context } : {}),
+      callModelHigh: async (prompt) => {
+        const answer = await this.callText(selection, prompt, {
+          maxTokens: 4_096,
+          timeoutMs: 40_000,
+          expectJson: true,
+          purpose: 'assess-second',
+          reasoningEffort: 'high',
+          ...(payload.signal ? { signal: payload.signal } : {}),
+        })
+        return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
+      },
       callModel: async (prompt) => {
         const answer = await this.callText(selection, prompt, {
           maxTokens: 4_096,
@@ -880,6 +896,13 @@ export class WorkplanService {
       strategy,
       note: `已建计划 ${plan.planId}，共 ${plan.subtasks.length} 个子任务`,
     })
+  }
+
+  private pushRecent(sessionId: string, text: string): void {
+    const list = this.recent.get(sessionId) ?? []
+    list.push(text.slice(0, 200))
+    if (list.length > 3) list.splice(0, list.length - 3)
+    this.recent.set(sessionId, list)
   }
 
   private resolveCwd(agent: Agent | undefined): string {
