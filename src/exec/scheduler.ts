@@ -285,11 +285,14 @@ export async function runPlan(
   if (options.signal?.aborted) markAborted()
   const done = plan.subtasks.filter((subtask) => plan.records[subtask.id]?.state === 'done').length
   const blocked = plan.subtasks.filter((subtask) => plan.records[subtask.id]?.state === 'blocked').map((subtask) => subtask.id)
-  const state: RunSummary['state'] = options.signal?.aborted
-    ? (plan.state === 'cancelled' ? 'cancelled' : 'paused')
-    : blocked.length > 0 || !isFinished(plan)
-      ? 'blocked'
-      : 'done'
+  // 用户已经取消的计划，绝不能被"迟到的执行结果"改回 blocked/done
+  const state: RunSummary['state'] = plan.state === 'cancelled'
+    ? 'cancelled'
+    : options.signal?.aborted
+      ? 'paused'
+      : blocked.length > 0 || !isFinished(plan)
+        ? 'blocked'
+        : 'done'
   setPlanState(plan, state)
   persist()
 

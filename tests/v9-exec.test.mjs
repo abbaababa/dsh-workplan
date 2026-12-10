@@ -291,6 +291,20 @@ test('调度器：取消信号真的中断执行，在途子任务标为跳过',
   assert.equal(plan.records.T1.state, 'skipped', '在途子任务必须标为跳过，不能留在"正在做"')
 })
 
+test('调度器：执行中途被用户取消，迟到的结果不能把状态改回 blocked/done', async () => {
+  const plan = makePlan()
+  const executor = {
+    async run(item) {
+      plan.state = 'cancelled' // 模拟"执行期间用户点了取消"
+      return { ok: true, value: { report: report({ acceptance: item.acceptance.map((a) => ({ id: a.id, result: 'pass', evidence: 'ok' })) }), requests: 1, inputTokens: 1, outputTokens: 1 } }
+    },
+  }
+  const judge = async () => ({ ok: true, value: { passed: true, score: 90, gaps: [], reason: '好' } })
+  const result = await runPlan(plan, { executor, judge, verifyContext: { cwd: '/tmp', exists: () => true, size: () => 10 } })
+  assert.equal(result.value.state, 'cancelled')
+  assert.equal(plan.state, 'cancelled')
+})
+
 test('调度器：预算不足 → 立刻暂停且不执行', async () => {
   const plan = makePlan()
   plan.budget.maxTokens = 100
