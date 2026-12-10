@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "7.3.2",
-  "description": "Single-layer evidence-verified workplans with domain-aware quality gates, unified token/request budgets, clarify-first triggering, and adaptive free-model execution.",
+  "version": "9.0.0",
+  "description": "TypeScript rewrite: adaptive decomposition with atomic subtasks, model-aware protocol adaptation, machine-verified evidence, independent review, and strict token budgets.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -38,7 +38,6 @@
   "files": [
     "src",
     "lib",
-    "vendor",
     "client.js",
     "tsconfig.json",
     "cordis.patch.yml",
@@ -49,12 +48,11 @@
     "README.en.md",
     "README.zh.md",
     "LICENSE",
-    "SECURITY.md",
-    "docs",
-    "scripts/repair-malformed-user-messages.mjs"
+    "SECURITY.md"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "^0.2.3-alpha.4"
   },
   "dsh": {
     "bundle": {
@@ -68,11 +66,11 @@
   "scripts": {
     "dev": "node server.mjs",
     "start": "node server.mjs",
-    "lint": "node scripts/check-js.mjs",
+    "lint": "node scripts/check-layers.mjs",
     "clean": "rm -rf dist dist-tests",
-    "build": "node scripts/build-js.mjs",
-    "check": "node scripts/check-js.mjs",
-    "test": "npm run build && node --test --test-reporter=spec tests/v7-*.test.mjs",
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/check-layers.mjs && node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test --test-reporter=spec tests/v9-*.test.mjs",
     "test:legacy": "node --import ./tests/setup-event-loop-anchor.ts --test --test-reporter=spec tests/event-loop-anchor-global.test.ts tests/release-sha256.test.ts",
     "verify": "npm run check && npm test",
     "verify:live-catalog": "npm run build && node scripts/verify-live-catalog.mjs",

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * [2.2.1] One-time repair for sessions corrupted by dsh-workplan <= 2.2.0.
+ * [2.2.1 / 7.4.0] One-time repair for sessions corrupted by earlier dsh-workplan versions.
  *
  * What went wrong: the plugin appended plain strings as `user/message` data.
  * DSH stores non-record payloads without complaint, but projections assume the
@@ -25,9 +25,14 @@
  * Refuses to write while any process holds the log open (for example a live
  * DSH server). Stop DSH first, run with --write, then start DSH again.
  *
+ * 7.4.0 mode: pass `--missing-ids-only` to repair the sessions corrupted by
+ * dsh-workplan <= 7.3.2, whose `user/message` payloads are otherwise valid
+ * records but lack the required stable `id`. This mode never guesses a shape:
+ * it only adds a missing id, and refuses files with any other malformation.
+ *
  * Usage:
- *   node scripts/repair-malformed-user-messages.mjs <session-id|session-dir|.zstd> [...] [--write] [--force]
- *   node scripts/repair-malformed-user-messages.mjs --scan-recent [--hours 24] [--write]
+ *   node scripts/repair-malformed-user-messages.mjs <session-id|session-dir|.zstd> [...] [--write] [--force] [--missing-ids-only]
+ *   node scripts/repair-malformed-user-messages.mjs --scan-recent [--hours 24] [--write] [--missing-ids-only]
  *
  * `--scan-recent` repairs every session log modified within the last N hours
  * (default 24), which is the safe post-incident blast-radius check.
@@ -60,6 +65,7 @@ const rawArgs = process.argv.slice(2)
 const write = rawArgs.includes('--write')
 const force = rawArgs.includes('--force')
 const scanRecent = rawArgs.includes('--scan-recent')
+const missingIdsOnly = rawArgs.includes('--missing-ids-only')
 const hoursIndex = rawArgs.indexOf('--hours')
 const scanHours = hoursIndex === -1 ? 24 : Number(rawArgs[hoursIndex + 1])
 const targets = []
@@ -74,8 +80,8 @@ for (let index = 0; index < rawArgs.length; index += 1) {
 }
 
 if (targets.length === 0 && !scanRecent) {
-  console.error('usage: node scripts/repair-malformed-user-messages.mjs <session-id|session-dir|.zstd> [...] [--write] [--force]')
-  console.error('       node scripts/repair-malformed-user-messages.mjs --scan-recent [--hours 24] [--write]')
+  console.error('usage: node scripts/repair-malformed-user-messages.mjs <session-id|session-dir|.zstd> [...] [--write] [--force] [--missing-ids-only]')
+  console.error('       node scripts/repair-malformed-user-messages.mjs --scan-recent [--hours 24] [--write] [--missing-ids-only]')
   process.exit(2)
 }
 if (scanRecent && (!Number.isFinite(scanHours) || scanHours <= 0 || scanHours > 24 * 365)) {
@@ -185,6 +191,7 @@ function repairOne(target) {
   const sessionId = String(header.id ?? basename(dirname(file)))
   const beforeCounts = new Map()
   const repairedSeqs = []
+  const skipped = []
   let firstRepairedSeq = Number.POSITIVE_INFINITY
 
   for (let index = 1; index < parsed.length; index += 1) {
@@ -195,6 +202,23 @@ function repairOne(target) {
     const problem = shapeProblem(event.data)
     if (problem === null) continue
     beforeCounts.set(problem, (beforeCounts.get(problem) ?? 0) + 1)
+    if (missingIdsOnly) {
+      const data = event.data
+      const idOnly = typeof data === 'object' && data !== null && !Array.isArray(data)
+        && data.role === 'user'
+        && Array.isArray(data.content) && data.content.length > 0
+        && typeof data.source === 'object' && data.source !== null
+        && typeof data.source.kind === 'string' && data.source.kind.trim().length > 0
+        && (typeof data.id !== 'string' || data.id.length === 0)
+      if (!idOnly) {
+        skipped.push({ seq: event.seq, problem })
+        continue
+      }
+      event.data = { ...data, id: randomUUID() }
+      repairedSeqs.push(event.seq)
+      firstRepairedSeq = Math.min(firstRepairedSeq, event.seq)
+      continue
+    }
     if (typeof event.data !== 'string') {
       throw new Error(`seq ${event.seq}: unsupported malformed user/message (${problem}); refusing to guess a repair`)
     }
@@ -217,8 +241,14 @@ function repairOne(target) {
   log(`session: ${sessionId}`)
   log(`events: ${parsed.length - 1}; malformed user/message: ${repairedSeqs.length}`)
   if (repairedSeqs.length === 0) {
+    if (skipped.length > 0) {
+      throw new Error(`${skipped.length} user/message event(s) need a non-id repair; this mode refuses to guess (first: seq ${skipped[0].seq}, ${skipped[0].problem})`)
+    }
     log('result: clean, nothing to repair')
     return { file, sessionId, repaired: 0 }
+  }
+  if (skipped.length > 0) {
+    throw new Error(`seq ${skipped[0].seq}: non-id malformation (${skipped[0].problem}); refusing to touch it in --missing-ids-only mode`)
   }
   log(`repaired seqs: ${repairedSeqs.slice(0, 20).join(', ')}${repairedSeqs.length > 20 ? ' …' : ''}`)
   log(`payload kinds: ${[...beforeCounts.entries()].map(([key, value]) => `${key}=${value}`).join(', ')}`)
@@ -245,12 +275,20 @@ function repairOne(target) {
   const verifyEvents = verifyLines.map((line) => JSON.parse(line))
   const verifyHeader = verifyEvents[0]
   if (verifyHeader?.id !== sessionId) throw new Error('verification failed: session id changed')
+  let residual = 0
+  let firstResidual = null
   for (let index = 1; index < verifyEvents.length; index += 1) {
     if (verifyEvents[index].seq !== index - 1) throw new Error(`verification failed: seq discontinuity at ${index}`)
     if (verifyEvents[index].type === 'user/message') {
       const problem = shapeProblem(verifyEvents[index].data)
-      if (problem !== null) throw new Error(`verification failed: seq ${verifyEvents[index].seq} (${problem})`)
+      if (problem !== null) {
+        residual += 1
+        if (firstResidual === null) firstResidual = { seq: verifyEvents[index].seq, problem }
+      }
     }
+  }
+  if (residual > 0) {
+    throw new Error(`verification failed: ${residual} user/message event(s) still malformed (first: seq ${firstResidual.seq}, ${firstResidual.problem})`)
   }
 
   if (!write) {

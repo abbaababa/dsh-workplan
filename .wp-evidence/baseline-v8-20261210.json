@@ -1,0 +1,106 @@
+{
+  "measuredAt": "2026-12-10T03:32:16.298Z",
+  "pluginVersion": "8.0.0",
+  "promptSectionChars": 1114,
+  "promptSectionLines": 11,
+  "toolCount": 14,
+  "toolSchemaCharsTotal": 4619,
+  "tools": [
+    {
+      "factory": "createDispatchTool",
+      "name": "dsh_workplan_dispatch",
+      "schemaChars": 1104,
+      "descriptionChars": 196
+    },
+    {
+      "factory": "createUpdateTool",
+      "name": "dsh_workplan_update",
+      "schemaChars": 636,
+      "descriptionChars": 49
+    },
+    {
+      "factory": "createDelegateTool",
+      "name": "dsh_workplan_delegate",
+      "schemaChars": 386,
+      "descriptionChars": 49
+    },
+    {
+      "factory": "createVerifyTool",
+      "name": "dsh_workplan_verify",
+      "schemaChars": 328,
+      "descriptionChars": 38
+    },
+    {
+      "factory": "createHandoffTool",
+      "name": "dsh_workplan_handoff",
+      "schemaChars": 319,
+      "descriptionChars": 17
+    },
+    {
+      "factory": "createReplanTool",
+      "name": "dsh_workplan_replan",
+      "schemaChars": 283,
+      "descriptionChars": 49
+    },
+    {
+      "factory": "createReleaseTool",
+      "name": "dsh_workplan_release",
+      "schemaChars": 254,
+      "descriptionChars": 45
+    },
+    {
+      "factory": "createInstructTool",
+      "name": "dsh_workplan_instruct",
+      "schemaChars": 227,
+      "descriptionChars": 15
+    },
+    {
+      "factory": "createLessonsTool",
+      "name": "dsh_workplan_lessons",
+      "schemaChars": 223,
+      "descriptionChars": 30
+    },
+    {
+      "factory": "createEscalateTool",
+      "name": "dsh_workplan_escalate",
+      "schemaChars": 202,
+      "descriptionChars": 26
+    },
+    {
+      "factory": "createFollowupTool",
+      "name": "dsh_workplan_followup",
+      "schemaChars": 201,
+      "descriptionChars": 15
+    },
+    {
+      "factory": "createStatusTool",
+      "name": "dsh_workplan_status",
+      "schemaChars": 171,
+      "descriptionChars": 61
+    },
+    {
+      "factory": "createHoldTool",
+      "name": "dsh_workplan_hold",
+      "schemaChars": 146,
+      "descriptionChars": 12
+    },
+    {
+      "factory": "createCancelTool",
+      "name": "dsh_workplan_cancel",
+      "schemaChars": 139,
+      "descriptionChars": 31
+    }
+  ],
+  "src": {
+    "files": 17,
+    "lines": 12525
+  },
+  "lib": {
+    "files": 17,
+    "lines": 12525
+  },
+  "srcLibDuplication": {
+    "compared": 17,
+    "identical": 17
+  }
+}

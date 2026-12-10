@@ -1,0 +1,58 @@
+{
+  "measuredAt": "2026-12-10T03:52:28.193Z",
+  "pluginVersion": "9.0.0",
+  "promptSectionChars": 216,
+  "promptSectionLines": 3,
+  "toolCount": 6,
+  "toolSchemaCharsTotal": 1920,
+  "tools": [
+    {
+      "factory": "createWorkplanSubtaskTool",
+      "name": "dsh_workplan_subtask",
+      "schemaChars": 472,
+      "descriptionChars": 38
+    },
+    {
+      "factory": "createWorkplanControlTool",
+      "name": "dsh_workplan_control",
+      "schemaChars": 410,
+      "descriptionChars": 56
+    },
+    {
+      "factory": "createWorkplanPlanTool",
+      "name": "dsh_workplan_plan",
+      "schemaChars": 331,
+      "descriptionChars": 59
+    },
+    {
+      "factory": "createWorkplanRunTool",
+      "name": "dsh_workplan_run",
+      "schemaChars": 313,
+      "descriptionChars": 44
+    },
+    {
+      "factory": "createWorkplanStatusTool",
+      "name": "dsh_workplan_status",
+      "schemaChars": 198,
+      "descriptionChars": 28
+    },
+    {
+      "factory": "createWorkplanLearnTool",
+      "name": "dsh_workplan_learn",
+      "schemaChars": 196,
+      "descriptionChars": 30
+    }
+  ],
+  "src": {
+    "files": 19,
+    "lines": 13148
+  },
+  "lib": {
+    "files": 2,
+    "lines": 500
+  },
+  "srcLibDuplication": {
+    "compared": 3,
+    "identical": 0
+  }
+}

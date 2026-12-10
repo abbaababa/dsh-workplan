@@ -1,9 +1,17 @@
-# dsh-workplan 7.3.2
+# dsh-workplan 8.0.0
 
-> **Single source of truth on this machine**: `/Users/open/Documents/Stocks/dsh-workplan` (local tag `v7.3.2`).
+> **Single source of truth on this machine**: `/Users/open/Documents/Stocks/dsh-workplan` (local tag `v8.0.0`).
 > Both the `web` and `headless` DSH profiles symlink to this checkout; the older 3.3.2 copy was moved (not deleted) into `~/.dsh/workplan/archived-versions/`.
 
 A single-layer, evidence-verified workplan planner and executor for DeepSeek Harness (DSH), with domain-aware quality gates, unified request/token budgets, and a live Task progress dashboard.
+
+## What 7.6.0 fixes
+
+- **Repair money is reserved from day one**: the plan budget is split into execution / review / repair / recheck shares, so an executor cannot spend the repair reserve before the review even runs.
+- **Repair is gated by affordability**: after a review finds issues, the plugin first checks whether the remaining budget can pay for the repair plus the independent recheck. If not, it pauses at zero cost and tells the user exactly how much more is needed.
+- **Two-phase delivery**: one turn may only write the artifact, and the next turn may only write the final answer with every tool denied. Each turn has its own reserved output budget, so the last allowance can no longer be spent on a second file write.
+- **Honest overage display**: replayed ledgers are normalized (billed is capped, excess goes to `overageTokens`), so the UI no longer shows `280272/240000`.
+- **Blocked edits are named**: if a blocked repair changed files, the completion notice lists those files and marks them unverified.
 
 ## What is new in 7.2.0
 

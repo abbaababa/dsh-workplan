@@ -1,38 +1,28 @@
 {
   "compilerOptions": {
     "target": "ES2022",
+    "lib": ["ES2022"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": [
-      "ES2022",
-      "DOM",
-      "DOM.Iterable"
-    ],
-    "types": [
-      "node"
-    ],
+    "types": ["node"],
     "rootDir": "src",
-    "outDir": "dist",
-    "allowJs": true,
-    "checkJs": false,
-    "noEmit": true,
+    "outDir": "lib",
     "strict": true,
-    "noImplicitAny": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
     "noUnusedLocals": false,
     "noUnusedParameters": false,
-    "skipLibCheck": true,
-    "esModuleInterop": true,
+    "useUnknownInCatchVariables": true,
     "forceConsistentCasingInFileNames": true,
-    "sourceMap": false,
+    "skipLibCheck": true,
     "declaration": false,
-    "moduleDetection": "legacy"
+    "sourceMap": false,
+    "noEmitOnError": true,
+    "verbatimModuleSyntax": true
   },
-  "include": [
-    "src/**/*.js"
-  ],
-  "exclude": [
-    "node_modules",
-    "dist",
-    "tests"
-  ]
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "lib", "dist", "dist-tests", "tests", "src/client.ts"]
 }
