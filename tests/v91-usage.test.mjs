@@ -1,5 +1,11 @@
-// 9.1.0 用量账本单测：并发占额、结算退款、缓存入账、估算与实测分离、脏值清洗、耗尽判定。
-// 覆盖 9.0.0 的四个病根（先查后跑 / 估算实账两张皮 / 缓存不记账 / 估算冒充实测）。
+// 9.1.0 用量账本测试（第二次全量重写）：并发占额、结算退款、缓存入账、估算与实测分离、脏值清洗、耗尽判定。
+//
+// 锁住 9.0.0 的四个病根：
+//   1. "先查后跑" → 并发任务一起越过预算闸门；
+//   2. 估算与实账两张皮 → 假数字；
+//   3. 缓存命中的输入不记账 → 少算钱；
+//   4. 估算冒充 inputTokens → 假实测。
+
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -47,11 +53,15 @@ function usage(overrides = {}) {
   }
 }
 
-test('账本：used 把输入、输出、缓存读、缓存写、估算五部分相加（缓存命中也是钱）', () => {
+// ————————————————————————— 记账口径 —————————————————————————
+
+test('used 把输入、输出、缓存读、缓存写、估算五部分相加（缓存命中也是钱）', () => {
   const plan = makePlan()
   const ledger = new Ledger(plan)
 
-  ledger.add(usage({ requests: 1, inputTokens: 100, outputTokens: 25, cacheReadTokens: 1_000, cacheWriteTokens: 200, estimatedTokens: 500 }))
+  ledger.add(
+    usage({ requests: 1, inputTokens: 100, outputTokens: 25, cacheReadTokens: 1_000, cacheWriteTokens: 200, estimatedTokens: 500 }),
+  )
 
   assert.equal(ledger.used(), 1_825)
   assert.equal(plan.usage.requests, 1)
@@ -62,41 +72,73 @@ test('账本：used 把输入、输出、缓存读、缓存写、估算五部分
   assert.equal(plan.usage.estimatedTokens, 500)
 })
 
-test('账本：估算与实测分开记，估算永远不会混进 inputTokens（不再有假实测）', () => {
+test('估算与实测分开记，估算永远不会混进 inputTokens（不再有假实测）', () => {
   const plan = makePlan()
   const ledger = new Ledger(plan)
 
   ledger.add(usage({ requests: 1, inputTokens: 100, outputTokens: 20, estimatedTokens: 3_000 }))
 
-  assert.equal(plan.usage.inputTokens, 100)
-  assert.equal(plan.usage.estimatedTokens, 3_000)
+  assert.equal(plan.usage.inputTokens, 100, 'inputTokens 只装实测值')
+  assert.equal(plan.usage.estimatedTokens, 3_000, '估算单独一项')
   assert.equal(ledger.used(), 3_120)
-  // 子代理那部分只能估算，账本把它单独放在 estimatedTokens，不冒充模型返回的实测值
-  assert.equal(plan.usage.inputTokens, 100)
+  assert.equal(ledger.snapshot().usage.estimatedTokens, 3_000)
 })
 
-test('账本：canAfford 先扣除必须留住的 reserveTokens', () => {
+test('每次记账都原地写回 plan.usage 并同步 updatedAt（别处引用不会过期）', () => {
+  const plan = makePlan()
+  const originalUsage = plan.usage
+  plan.updatedAt = 1
+
+  const ledger = new Ledger(plan)
+  ledger.add(usage({ inputTokens: 10 }))
+
+  assert.equal(plan.usage, originalUsage, 'plan.usage 必须是同一个对象')
+  assert.equal(plan.usage.inputTokens, 10)
+  assert.ok(plan.updatedAt > 1, 'add 必须同步 plan.updatedAt')
+})
+
+test('snapshot 给出完整视图，且 usage 是副本（改快照不影响计划）', () => {
+  const plan = makePlan({ maxTokens: 4_000, reserveTokens: 500 })
+  const ledger = new Ledger(plan)
+  ledger.add(usage({ requests: 2, inputTokens: 300, outputTokens: 100 }))
+  ledger.reserve(700)
+
+  const snapshot = ledger.snapshot()
+  assert.equal(snapshot.used, 400)
+  assert.equal(snapshot.reserved, 700)
+  assert.equal(snapshot.max, 4_000)
+  assert.equal(snapshot.reserveTokens, 500)
+  assert.equal(snapshot.remaining, 4_000 - 400 - 700 - 500)
+
+  snapshot.usage.inputTokens = 999_999
+  assert.equal(plan.usage.inputTokens, 300)
+})
+
+// ————————————————————————— 预算闸门 —————————————————————————
+
+test('canAfford 先扣除必须留住的 reserveTokens', () => {
   const ledger = new Ledger(makePlan({ maxTokens: 10_000, reserveTokens: 3_000 }))
 
   assert.equal(ledger.canAfford(7_000), true)
   assert.equal(ledger.canAfford(7_001), false)
   assert.equal(ledger.remaining(), 7_000)
 
-  // 花掉 1 token 后，只剩 6999 可以派新活
   ledger.add(usage({ inputTokens: 1 }))
   assert.equal(ledger.canAfford(6_999), true)
   assert.equal(ledger.canAfford(7_000), false)
   assert.equal(ledger.remaining(), 6_999)
 })
 
-test('账本：并发 4 个同时占额，超额的那个被闸门拒绝（旧"先查后跑"回归）', async () => {
+test('并发 4 个同时占额：超额的那个被闸门拒绝（旧"先查后跑"回归）', async () => {
   const ledger = new Ledger(makePlan({ maxTokens: 10_000, reserveTokens: 2_000 }))
 
-  // 旧实现只 canAfford 不占额：4 个都以为付得起，然后一起去跑 —— 这就是超支的病根
-  const checks = [1, 2, 3, 4].map(() => ledger.canAfford(2_500))
-  assert.deepEqual(checks, [true, true, true, true])
+  // 旧实现只查不占：4 个都以为付得起，然后一起去跑 —— 这就是超支病根
+  assert.deepEqual(
+    [1, 2, 3, 4].map(() => ledger.canAfford(2_500)),
+    [true, true, true, true],
+  )
 
-  // 新实现：查与占额在同一个同步片段里完成，第 4 个看得到前 3 个的在途占额
+  // 新实现：查与占在同一个同步片段里完成，第 4 个看得到前 3 个的在途占额
   const outcomes = await Promise.all(
     [1, 2, 3, 4].map(async () => {
       if (!ledger.canAfford(2_500)) return 'rejected'
@@ -112,7 +154,7 @@ test('账本：并发 4 个同时占额，超额的那个被闸门拒绝（旧"�
   assert.equal(ledger.canAfford(500), true)
 })
 
-test('账本：tryReserve 一次完成"查 + 占"，并发下不会同时越过闸门', async () => {
+test('tryReserve 一次完成"查 + 占"，并发下不会同时越过闸门', async () => {
   const ledger = new Ledger(makePlan({ maxTokens: 10_000, reserveTokens: 2_000 }))
 
   const results = await Promise.all([1, 2, 3, 4].map(async () => ledger.tryReserve(2_500)))
@@ -120,9 +162,38 @@ test('账本：tryReserve 一次完成"查 + 占"，并发下不会同时越过�
   assert.deepEqual(results, [true, true, true, false])
   assert.equal(ledger.snapshot().reserved, 7_500)
   assert.equal(ledger.canAfford(2_500), false)
+  assert.equal(ledger.tryReserve(2_500), false, '被拒绝时不得偷偷占额')
+  assert.equal(ledger.snapshot().reserved, 7_500)
 })
 
-test('账本：settle 按实际结算，多余的预留自动退回', () => {
+test('reserveTokens 是硬下限：子任务不能把最后一笔钱花光', () => {
+  const ledger = new Ledger(makePlan({ maxTokens: 5_000, reserveTokens: 4_000 }))
+
+  assert.equal(ledger.canAfford(1_000), true)
+  assert.equal(ledger.canAfford(1_001), false)
+
+  ledger.add(usage({ inputTokens: 1_001 }))
+  assert.equal(ledger.remaining(), 0)
+  assert.equal(ledger.exhausted(), true)
+  assert.equal(ledger.canAfford(1), false)
+})
+
+test('exhausted 在可用额度归零时判定（预留额度不算可用）', () => {
+  const ledger = new Ledger(makePlan({ maxTokens: 2_000, reserveTokens: 500 }))
+
+  assert.equal(ledger.exhausted(), false)
+  ledger.add(usage({ inputTokens: 1_499 }))
+  assert.equal(ledger.exhausted(), false)
+
+  ledger.add(usage({ inputTokens: 1 }))
+  assert.equal(ledger.remaining(), 0)
+  assert.equal(ledger.exhausted(), true)
+  assert.equal(ledger.canAfford(1), false)
+})
+
+// ————————————————————————— 结算 —————————————————————————
+
+test('settle 按实际结算，多余的预留自动退回', () => {
   const plan = makePlan({ maxTokens: 10_000, reserveTokens: 0 })
   const ledger = new Ledger(plan)
 
@@ -141,7 +212,7 @@ test('账本：settle 按实际结算，多余的预留自动退回', () => {
   assert.ok(plan.updatedAt > 1, 'settle 必须同步 plan.updatedAt')
 })
 
-test('账本：实际超预估也如实入账（账本不粉饰超支）', () => {
+test('实际超预估也如实入账（账本不粉饰超支）', () => {
   const ledger = new Ledger(makePlan({ maxTokens: 10_000 }))
 
   ledger.reserve(1_000)
@@ -152,7 +223,7 @@ test('账本：实际超预估也如实入账（账本不粉饰超支）', () =>
   assert.equal(ledger.remaining(), 8_400)
 })
 
-test('账本：settle 只会退还在途占额，绝不让 reserved 变成负数', () => {
+test('settle 只会退还在途占额，绝不让 reserved 变成负数', () => {
   const ledger = new Ledger(makePlan({ maxTokens: 10_000 }))
 
   ledger.reserve(2_000)
@@ -167,30 +238,29 @@ test('账本：settle 只会退还在途占额，绝不让 reserved 变成负数
   assert.equal(ledger.snapshot().reserved, 0)
 })
 
-test('账本：reserveTokens 是硬下限，子任务不能把最后一笔钱花光', () => {
-  const ledger = new Ledger(makePlan({ maxTokens: 5_000, reserveTokens: 4_000 }))
-
-  assert.equal(ledger.canAfford(1_000), true)
-  assert.equal(ledger.canAfford(1_001), false)
-
-  ledger.add(usage({ inputTokens: 1_001 }))
-  assert.equal(ledger.remaining(), 0)
-  assert.equal(ledger.exhausted(), true)
-  assert.equal(ledger.canAfford(1), false)
+test('settle(0, usage) 等价于纯记账：没有预留也要能入账', () => {
+  const ledger = new Ledger(makePlan({ maxTokens: 10_000 }))
+  ledger.settle(0, usage({ requests: 1, inputTokens: 40, outputTokens: 6 }))
+  assert.equal(ledger.used(), 46)
+  assert.equal(ledger.snapshot().reserved, 0)
 })
 
-test('账本：负数、NaN、小数、Infinity 都被清洗，脏值进不了账', () => {
+// ————————————————————————— 脏值清洗 —————————————————————————
+
+test('负数、NaN、小数、Infinity 都被清洗，脏值进不了账', () => {
   const plan = makePlan()
   const ledger = new Ledger(plan)
 
-  ledger.add(usage({
-    requests: 1.9,
-    inputTokens: Number.NaN,
-    outputTokens: -100,
-    cacheReadTokens: Number.POSITIVE_INFINITY,
-    cacheWriteTokens: Number.NEGATIVE_INFINITY,
-    estimatedTokens: -7,
-  }))
+  ledger.add(
+    usage({
+      requests: 1.9,
+      inputTokens: Number.NaN,
+      outputTokens: -100,
+      cacheReadTokens: Number.POSITIVE_INFINITY,
+      cacheWriteTokens: Number.NEGATIVE_INFINITY,
+      estimatedTokens: -7,
+    }),
+  )
 
   assert.equal(plan.usage.requests, 1)
   assert.equal(plan.usage.inputTokens, 0)
@@ -206,7 +276,7 @@ test('账本：负数、NaN、小数、Infinity 都被清洗，脏值进不了�
   ledger.reserve(Number.POSITIVE_INFINITY)
   assert.equal(ledger.snapshot().reserved, 0)
 
-  // 非法估算按 0 处理：不装作付得起，也不算负数
+  // 非法估算按 0 处理：不装作付不起，也不算负数
   assert.equal(ledger.canAfford(Number.NaN), true)
   assert.equal(ledger.canAfford(-1_000), true)
 
@@ -216,7 +286,7 @@ test('账本：负数、NaN、小数、Infinity 都被清洗，脏值进不了�
   assert.equal(ledger.snapshot().reserved, 1_000)
 })
 
-test('账本：加法溢出一律安全截断，绝不出现 Infinity/NaN', () => {
+test('加法溢出一律安全截断，绝不出现 Infinity/NaN', () => {
   const plan = makePlan({ maxTokens: Number.MAX_SAFE_INTEGER })
   const ledger = new Ledger(plan)
 
@@ -230,50 +300,9 @@ test('账本：加法溢出一律安全截断，绝不出现 Infinity/NaN', () =
   assert.equal(ledger.remaining(), 0)
 })
 
-test('账本：exhausted 在可用额度归零时判定（预留额度不算可用）', () => {
-  const ledger = new Ledger(makePlan({ maxTokens: 2_000, reserveTokens: 500 }))
+// ————————————————————————— 估算 —————————————————————————
 
-  assert.equal(ledger.exhausted(), false)
-  ledger.add(usage({ inputTokens: 1_499 }))
-  assert.equal(ledger.exhausted(), false)
-
-  ledger.add(usage({ inputTokens: 1 }))
-  assert.equal(ledger.remaining(), 0)
-  assert.equal(ledger.exhausted(), true)
-  assert.equal(ledger.canAfford(1), false)
-})
-
-test('账本：snapshot 给出完整视图，且 usage 是副本（改快照不影响计划）', () => {
-  const plan = makePlan({ maxTokens: 4_000, reserveTokens: 500 })
-  const ledger = new Ledger(plan)
-  ledger.add(usage({ requests: 2, inputTokens: 300, outputTokens: 100 }))
-  ledger.reserve(700)
-
-  const snapshot = ledger.snapshot()
-  assert.equal(snapshot.used, 400)
-  assert.equal(snapshot.reserved, 700)
-  assert.equal(snapshot.max, 4_000)
-  assert.equal(snapshot.reserveTokens, 500)
-  assert.equal(snapshot.remaining, 4_000 - 400 - 700 - 500)
-
-  snapshot.usage.inputTokens = 999_999
-  assert.equal(plan.usage.inputTokens, 300)
-})
-
-test('账本：每次记账都原地写回 plan.usage 并同步 updatedAt', () => {
-  const plan = makePlan()
-  const originalUsage = plan.usage
-  plan.updatedAt = 1
-
-  const ledger = new Ledger(plan)
-  ledger.add(usage({ inputTokens: 10 }))
-
-  assert.equal(plan.usage, originalUsage, 'plan.usage 必须是同一个对象，别处持有的引用不会过期')
-  assert.equal(plan.usage.inputTokens, 10)
-  assert.ok(plan.updatedAt > 1, 'add 必须同步 plan.updatedAt')
-})
-
-test('估算：空任务书也保底 800，超大任务封顶 8000，且永远是整数', () => {
+test('estimateRunTokens：空任务书保底 800，超大任务封顶 8000，永远是整数', () => {
   const empty = subtask({
     title: '',
     goal: '',
@@ -301,7 +330,7 @@ test('估算：空任务书也保底 800，超大任务封顶 8000，且永远�
   }
 })
 
-test('估算：任务书越长、验收越多、任务越重，估算越高（单调且确定）', () => {
+test('estimateRunTokens：任务书越长、验收越多、任务越重，估算越高（单调且确定）', () => {
   const base = estimateRunTokens(subtask({ acceptance: [], inputs: [] }))
   const moreAcceptance = estimateRunTokens(
     subtask({
@@ -310,7 +339,6 @@ test('估算：任务书越长、验收越多、任务越重，估算越高（�
     }),
   )
   assert.ok(moreAcceptance > base, `验收越多估算越高：${moreAcceptance} > ${base}`)
-
   assert.ok(
     estimateRunTokens(subtask({ kind: 'code' })) > estimateRunTokens(subtask({ kind: 'analysis' })),
     '代码类应比分析类更贵',
@@ -319,12 +347,10 @@ test('估算：任务书越长、验收越多、任务越重，估算越高（�
     estimateRunTokens(subtask({ workload: 'large' })) > estimateRunTokens(subtask({ workload: 'small' })),
     'large 应比 small 更贵',
   )
-
-  // 同样的任务书必须得到同样的估算（可复现，不随机）
-  assert.equal(estimateRunTokens(subtask()), estimateRunTokens(subtask()))
+  assert.equal(estimateRunTokens(subtask()), estimateRunTokens(subtask()), '同样任务书必须同样估算（不随机）')
 })
 
-test('估算：脏 kind/workload 不会算出 NaN，仍落在合法区间', () => {
+test('estimateRunTokens：脏 kind/workload 不会算出 NaN，仍落在合法区间', () => {
   const dirty = subtask({ kind: 'bogus-kind', workload: 'bogus-workload', inputs: [] })
   const value = estimateRunTokens(dirty)
   assert.ok(Number.isFinite(value))

@@ -1,12 +1,7 @@
-// 失败分类（9.1.0 重写）。
-// 设计原则：
-//   1. 每种失败都必须能回答两个问题：能不能重试、要不要让用户看到。
-//   2. "用户/宿主主动取消"必须与"网络超时"分开——混在一起会导致取消后还在重试、继续烧钱。
-//   3. 网络类错误必须可重试；文件系统类错误不得重试；未知错误不得伪装成可重试。
-//   4. 给日志的 message 与给用户看的一句话严格分离，内部路径/参数不得进入 publicMessage。
+// 失败分类（9.1.0 第二次全量重写）。
+// 每个失败都要能回答：能不能重试、要不要让用户看见、给日志与给用户的话严格分开。
 
 export type FailureCode =
-  // —— 模型调用 ——
   | 'MODEL_RATE_LIMITED'
   | 'MODEL_QUOTA_EXCEEDED'
   | 'MODEL_TIMEOUT'
@@ -15,16 +10,13 @@ export type FailureCode =
   | 'MODEL_UNAVAILABLE'
   | 'MODEL_BAD_OUTPUT'
   | 'MODEL_EMPTY_OUTPUT'
-  // —— 中止与网络 ——
   | 'CANCELLED'
   | 'NETWORK_ERROR'
-  // —— 判定与拆解 ——
   | 'TRIAGE_FAILED'
   | 'DECOMPOSE_EMPTY'
   | 'DECOMPOSE_TOO_MANY'
   | 'DECOMPOSE_NOT_ATOMIC'
   | 'DECOMPOSE_INVALID'
-  // —— 计划与子任务 ——
   | 'PLAN_NOT_FOUND'
   | 'PLAN_STATE_INVALID'
   | 'PLAN_BUDGET_EXCEEDED'
@@ -34,12 +26,10 @@ export type FailureCode =
   | 'SUBTASK_BLOCKED'
   | 'SUBTASK_TIMEOUT'
   | 'SUBTASK_PARTIAL'
-  // —— 质检 ——
   | 'VERIFY_FAILED'
   | 'JUDGE_FAILED'
   | 'EVIDENCE_MISSING'
   | 'EVIDENCE_INVALID'
-  // —— 基础设施 ——
   | 'STORE_IO'
   | 'STORE_CORRUPT'
   | 'CONFIG_INVALID'
@@ -48,12 +38,9 @@ export type FailureCode =
 
 export interface Failure {
   code: FailureCode
-  /** 只给日志/排查用的原始描述（可能含内部细节） */
   message: string
-  /** 只给用户看的一句话（中文、不含路径与参数） */
   publicMessage: string
   retryable: boolean
-  /** 服务端要求的等待时间（毫秒），429 时可能提供 */
   retryAfterMs?: number
   detail?: unknown
 }
@@ -125,12 +112,11 @@ export function isRetryable(value: Failure): boolean {
   return value.retryable
 }
 
-/** 统一的中止判定：AbortSignal、AbortError、宿主取消原因都算取消，不算超时 */
+/** 取消判定：AbortSignal/AbortError/宿主取消原因都算取消，不算超时 */
 export function isAbortLike(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const record = error as Record<string, unknown>
-  if (record.name === 'AbortError') return true
-  if (record.code === 'ABORT_ERR' || record.code === 'CANCELLED') return true
+  if (record.name === 'AbortError' || record.code === 'ABORT_ERR' || record.code === 'CANCELLED') return true
   const message = typeof record.message === 'string' ? record.message.toLowerCase() : ''
   return message.includes('aborted by') || message.includes('cancelled by') || message.includes('canceled by')
 }
@@ -171,10 +157,7 @@ function messageOf(error: unknown): string {
   }
 }
 
-/**
- * 把任意异常翻译成失败分类。
- * 顺序很重要：先判"取消"，再判 HTTP 状态，再判错误码，最后才看文本关键词。
- */
+/** 顺序：先判取消，再判 HTTP 状态，再判错误码，最后才看文本关键词 */
 export function classifyError(error: unknown): Failure {
   const message = messageOf(error)
   const lower = message.toLowerCase()
@@ -182,7 +165,6 @@ export function classifyError(error: unknown): Failure {
   const retryAfterMs = readRetryAfter(error)
 
   if (isAbortLike(error)) return failure('CANCELLED', message, { retryable: false })
-
   if (status === 429) {
     return failure('MODEL_RATE_LIMITED', message, {
       retryable: true,

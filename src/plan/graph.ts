@@ -1,15 +1,17 @@
-// 依赖图（9.1.0 重写）：子任务之间的"谁先谁后"。
-// 没有它，调度只能靠猜；有了它，就绪集合、循环检测、失败传播都能精确计算。
+// 依赖图（9.1.0 第二次全量重写）：子任务之间"谁先谁后"的唯一算法来源。
 //
-// 修复 9.0.0 的隐蔽缺陷：
-//   - 依赖只认 done（skipped/blocked 永不放行，避免"暂停一次下游永久卡死"却又不报错）；
-//   - 新增 blockDownstream：上游失败时把下游明确标成 blocked，而不是让它们永远 pending。
+// 三条与旧实现不同的硬规矩：
+//   1. 依赖只认 `done`。pending/ready/waiting/running/blocked/skipped 都不放行。
+//   2. 上游失败时，下游标 `waiting`（在等上游，不是自己的错），绝不标 `blocked`。
+//      blocked 留给"自己失败、需要返修或人工处理"的分支，界面与恢复逻辑才分得清。
+//   3. 上游恢复后，等待它的下游由调度器（或 plan.refreshReady）放回 pending，自动继续。
 
 import { failure } from '../core/errors.js'
-import type { Failure } from '../core/errors.js'
 import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
-import type { Subtask, SubtaskRecord } from '../core/types.js'
+import type { Failure } from '../core/errors.js'
+import type { Plan, Subtask, SubtaskRecord } from '../core/types.js'
+import { markWaiting } from './state.js'
 
 export interface GraphProblem {
   code: 'UNKNOWN_DEPENDENCY' | 'SELF_DEPENDENCY' | 'CYCLE' | 'DUPLICATE_ID'
@@ -17,6 +19,7 @@ export interface GraphProblem {
   message: string
 }
 
+/** 静态校验依赖图：重复 id、自依赖、未知依赖、成环。空数组 = 图合法 */
 export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem[] {
   const problems: GraphProblem[] = []
   const seen = new Set<string>()
@@ -31,13 +34,17 @@ export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem
     const localSeen = new Set<string>()
     for (const dependency of subtask.dependsOn) {
       if (dependency === subtask.id) {
-        problems.push({ code: 'SELF_DEPENDENCY', subtaskId: subtask.id, message: '不能依赖自己' })
+        problems.push({ code: 'SELF_DEPENDENCY', subtaskId: subtask.id, message: '子任务不能依赖自己' })
         continue
       }
       if (localSeen.has(dependency)) continue
       localSeen.add(dependency)
       if (!ids.has(dependency)) {
-        problems.push({ code: 'UNKNOWN_DEPENDENCY', subtaskId: subtask.id, message: `依赖了不存在的子任务 ${dependency}` })
+        problems.push({
+          code: 'UNKNOWN_DEPENDENCY',
+          subtaskId: subtask.id,
+          message: `依赖了不存在的子任务 ${dependency}`,
+        })
       }
     }
   }
@@ -47,25 +54,31 @@ export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem
   return problems
 }
 
+/** 三色标记找环：1=访问中，2=已完成 */
 export function detectsCycle(subtasks: readonly Subtask[]): boolean {
   const byId = new Map(subtasks.map((item) => [item.id, item]))
-  const state = new Map<string, 0 | 1 | 2>()
+  const color = new Map<string, 0 | 1 | 2>()
   const visit = (id: string): boolean => {
-    const current = state.get(id) ?? 0
+    const current = color.get(id) ?? 0
     if (current === 1) return true
     if (current === 2) return false
-    state.set(id, 1)
+    color.set(id, 1)
     const node = byId.get(id)
     for (const dependency of node?.dependsOn ?? []) {
       if (byId.has(dependency) && visit(dependency)) return true
     }
-    state.set(id, 2)
+    color.set(id, 2)
     return false
   }
   return subtasks.some((item) => visit(item.id))
 }
 
-/** 拓扑序：同层按 id 自然顺序，保证展示稳定 */
+function numericId(id: string): number {
+  const match = /^T(\d+)$/.exec(id)
+  return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER
+}
+
+/** 拓扑序：同层按 T 序号升序，保证展示与调度稳定 */
 export function topologicalOrder(subtasks: readonly Subtask[]): Result<string[], Failure> {
   const problems = validateDependencies(subtasks)
   if (problems.length > 0) {
@@ -73,12 +86,12 @@ export function topologicalOrder(subtasks: readonly Subtask[]): Result<string[],
   }
   const remaining = new Map(subtasks.map((item) => [item.id, new Set(item.dependsOn)]))
   const order: string[] = []
-  const numeric = (id: string): number => Number(id.replace(/^\D+/, '')) || 0
   while (remaining.size > 0) {
     const ready = [...remaining.entries()]
       .filter(([, deps]) => deps.size === 0)
       .map(([id]) => id)
-      .sort((a, b) => numeric(a) - numeric(b))
+      .sort((left, right) => numericId(left) - numericId(right) || left.localeCompare(right))
+    // 校验过无环，这里理论上不会为空；万一为空也如实失败，不返回半个顺序
     if (ready.length === 0) return fail(failure('DECOMPOSE_NOT_ATOMIC', '依赖关系成环，无法排序'))
     for (const id of ready) {
       order.push(id)
@@ -89,7 +102,7 @@ export function topologicalOrder(subtasks: readonly Subtask[]): Result<string[],
   return ok(order)
 }
 
-/** 还没完成、且所有前置都已完成 → 可以立刻执行 */
+/** 可以立刻执行：pending/ready 且所有前置都是 done。waiting 不算就绪（在等上游） */
 export function readySubtasks(
   subtasks: readonly Subtask[],
   records: Readonly<Record<string, SubtaskRecord>>,
@@ -102,7 +115,7 @@ export function readySubtasks(
   })
 }
 
-/** 上游没完成时，告诉调用方到底在等谁（用于暂停原因与看板展示） */
+/** 上游没完成时，告诉调用方到底在等谁（暂停原因与看板展示都用它） */
 export function pendingDependencies(
   subtask: Subtask,
   records: Readonly<Record<string, SubtaskRecord>>,
@@ -110,41 +123,73 @@ export function pendingDependencies(
   return subtask.dependsOn.filter((dependency) => records[dependency]?.state !== 'done')
 }
 
-/** 失败传播：某个子任务 blocked 后，哪些下游永远等不到 */
+/** 失败传播的计算：某个子任务的下游（传递闭包），不含自己 */
 export function downstreamOf(subtasks: readonly Subtask[], rootId: string): string[] {
   const result = new Set<string>()
-  const queue = [rootId]
+  const queue: string[] = [rootId]
   while (queue.length > 0) {
     const current = queue.shift()
-    if (!current) break
+    if (current === undefined) break
     for (const subtask of subtasks) {
-      if (subtask.dependsOn.includes(current) && !result.has(subtask.id)) {
-        result.add(subtask.id)
-        queue.push(subtask.id)
-      }
+      if (!subtask.dependsOn.includes(current) || result.has(subtask.id)) continue
+      result.add(subtask.id)
+      queue.push(subtask.id)
     }
   }
   return [...result]
 }
 
 /**
- * 上游失败时明确"连坐"：把还停在 pending/ready 的下游标成 blocked，并写清原因。
- * 为什么要做：9.0.0 只让下游"永远 pending"，用户看到的是"卡住但没原因"。
+ * 上游失败 → 下游"等待"（不是 blocked）。
+ * 只动 pending/ready/waiting：running/judging 的不打断，done/skipped/blocked 的不覆盖。
+ * 返回被标记为 waiting 的子任务 id，便于调度器写备注与界面展示。
  */
+export function markWaitingDownstream(plan: Plan, rootId: string, reason: string): string[] {
+  const text = reason.trim() || `上游 ${rootId} 未完成，正在等待`
+  const waiting: string[] = []
+  for (const id of downstreamOf(plan.subtasks, rootId)) {
+    const record = plan.records[id]
+    if (!record) continue
+    if (record.state !== 'pending' && record.state !== 'ready' && record.state !== 'waiting') continue
+    markWaiting(plan, id, text)
+    if (plan.records[id]?.state === 'waiting') waiting.push(id)
+  }
+  return waiting
+}
+
+/**
+ * 9.0.0 的历史名称。语义已按 9.1.0 契约改成"等待上游"（不再标 blocked），
+ * 保留它是为了让还没改到新名字的调用点也走同一条正确路径。
+ * 新代码请直接用 `markWaitingDownstream(plan, rootId, reason)`。
+ */
+export function blockDownstream(plan: Plan, rootId: string, reason: string): string[]
 export function blockDownstream(
   subtasks: readonly Subtask[],
   records: Record<string, SubtaskRecord>,
   rootId: string,
   reason: string,
+): string[]
+export function blockDownstream(
+  first: Plan | readonly Subtask[],
+  second: string | Record<string, SubtaskRecord>,
+  third: string,
+  fourth?: string,
 ): string[] {
-  const blocked: string[] = []
-  for (const id of downstreamOf(subtasks, rootId)) {
+  if ('planId' in first) return markWaitingDownstream(first, second as string, third)
+  // 旧签名：没有 plan 对象，只能就地把下游记录改成 waiting（与 markWaiting 同一条迁移规则：
+  // 只有 pending/ready/waiting 可以进入 waiting，其余保持原状）
+  const reason = fourth ?? `上游 ${third} 未完成，正在等待`
+  const text = reason.trim() || `上游 ${third} 未完成，正在等待`
+  const records = second as Record<string, SubtaskRecord>
+  const waiting: string[] = []
+  for (const id of downstreamOf(first, third)) {
     const record = records[id]
     if (!record) continue
-    if (record.state !== 'pending' && record.state !== 'ready') continue
-    records[id] = { ...record, state: 'blocked', finishedAt: Date.now() }
-    blocked.push(id)
-    void reason
+    if (record.state !== 'pending' && record.state !== 'ready' && record.state !== 'waiting') continue
+    record.state = 'waiting'
+    // 统一用"上游未完成"的失败码：等待不是自己的错，调度器据此区分 blocked 与 waiting
+    record.failure = failure('SUBTASK_BLOCKED', text)
+    waiting.push(id)
   }
-  return blocked
+  return waiting
 }

@@ -1,70 +1,119 @@
-// 机器核验（9.1.0 重写）。
+// 机器核验（9.1.0 第二次全量重写）：只信"可复核的事实"，不信子代理的自述。
 //
-// 9.0.0 的"机器核验"实际上只信任子代理的自述：命令退出码是它自己写的，分析类任务
-// 连产物都不要求，evidence 写"已核对"也算通过。这不是核验，是盖章。
+// 设计口径（docs/rewrite2-contract.md §1.3 / §1.6、architecture §5.2）：
+//   1. 证据块不合规（暗号错/回显模板/缺 status）→ 直接不通过；
+//   2. 交卷状态必须是 done；partial / blocked 一律按未完成处理；
+//   3. 验收必须逐条回应且 pass；判了 pass 却没写证据，同样算缺口；
+//   4. 主产物看起来是路径就必须真实存在；目录存在即通过；文件必须非空；
+//   5. 声明的字节数、sha256 指纹必须与磁盘一致（指纹格式不对也算缺口）；
+//   6. 只读任务用 mtime 判断"是不是这次被改写"（只读任务偷偷写文件 = 违规）；
+//   7. 安全允许清单内的命令由本模块真实执行，真实退出码覆盖自报值，其余如实保留
+//      source='self'（自报就写自报，绝不把自报当实测）。
 //
-// 9.1.0 的口径（只信可复核的事实）：
-//   1. 交卷状态必须是 done；partial/blocked 一律按未完成处理。
-//   2. 每个验收项必须被逐条回应且 result=pass；fail/unverified 都算缺口。
-//   3. 声明的主产物必须真实存在、非空；声明了字节数/指纹就必须一致。
-//   4. 代码类任务必须有命令；命令要么在安全允许清单内被"真跑"并拿到退出码，
-//      要么如实标成"自报"，绝不把自报当实测。
-//   5. 只读任务不允许把"新写的文件"当产物（写文件就说明它违规了）。
+// 为什么不用 shell：execFile/spawnSync 不经过 shell，引号、空格、中文文件名都按字节
+// 传参；同时显式拒绝 `; | & > <`、反引号、`$`、`{ } [ ] ( )` 与换行，避免任何展开。
 
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
 import { readFileSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import type { CommandProof, Subtask, SubtaskReport, VerifyOutcome } from '../core/types.js'
+import type { Check, CommandProof, Subtask, SubtaskReport, VerifyOutcome } from '../core/types.js'
 import { cleanPathRef, coverAcceptance } from '../plan/evidence.js'
 
-const FORBIDDEN_SHELL = /[;&|><`$(){}[\]\n]/
-const HASH = /^[a-f0-9]{64}$/i
-
+/** 核验上下文：cwd 解析相对路径；startedAt 判只读任务是否被改写；runCommands=false 时只核验自报 */
 export interface VerifyContext {
   cwd: string
-  /** 子任务开始时间（ms）：只读任务用它判断"文件是不是这次被改的" */
+  /** 本次尝试的开始时间（ms）：只读任务用它判断文件是否在这次被改写 */
   startedAt?: number
-  /** 是否允许真实执行命令（默认允许；测试可关） */
+  /** 是否允许真实执行命令（默认允许；测试/离线场景可关） */
   runCommands?: boolean
+  /** 单条命令超时（默认 60s，最多 60s） */
   timeoutMs?: number
   signal?: AbortSignal
 }
 
+/** 核验输入：证据块是否合规 + 解析出来的交卷 */
 export interface VerifyInput {
   report: SubtaskReport
-  /** 证据块是否合规（暗号/格式）；不合规直接不过 */
   evidenceOk: boolean
+}
+
+export interface CommandTokens {
+  bin: string
+  args: string[]
+}
+
+const DEFAULT_TIMEOUT_MS = 60_000
+const MAX_TIMEOUT_MS = 60_000
+const MAX_OUTPUT_CHARS = 400
+const MAX_GAPS = 12
+const MTIME_TOLERANCE_MS = 1_000
+const MAX_BUFFER = 2 * 1024 * 1024
+const SHA256_HEX = /^[a-f0-9]{64}$/i
+/** shell 元字符：本模块自己分词、不经 shell，这些都一律拒绝（含引号内） */
+const SHELL_META = /[;|&><`${}\[\]()\n\r]/
+/** 交付物"看起来像路径"才做存在性检查；像"代码改动""结论"这种描述不做 */
+const PATH_HINT = /[\\/]|\.[A-Za-z0-9]{1,8}$/
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    // 目录不存在/无权访问：当作"不能在这里执行命令"，由调用方按自报处理
+    return false
+  }
 }
 
 function resolvePath(cwd: string, ref: string): string {
   return isAbsolute(ref) ? ref : join(cwd, ref)
 }
 
-function digest(path: string): string | null {
+function sha256Of(path: string): string | null {
   try {
     return createHash('sha256').update(readFileSync(path)).digest('hex')
   } catch {
+    // 读不到就算不出指纹：核验按缺口处理，不编造一个值
     return null
   }
 }
 
-function looksLikeFile(value: string): boolean {
-  return /(\.(ts|tsx|js|mjs|json|md|csv|xlsx|docx|pdf|html|py|png|jpg)\b|\/)/.test(value)
+type PathInfo =
+  | { kind: 'missing' }
+  | { kind: 'dir' }
+  | { kind: 'other' }
+  | { kind: 'file'; bytes: number; mtimeMs: number }
+
+function inspectPath(path: string): PathInfo {
+  try {
+    const stat = statSync(path)
+    if (stat.isDirectory()) return { kind: 'dir' }
+    if (!stat.isFile()) return { kind: 'other' }
+    return { kind: 'file', bytes: stat.size, mtimeMs: stat.mtimeMs }
+  } catch {
+    // 不存在与读不到在核验上等价：都拿不到"真实存在"这一事实
+    return { kind: 'missing' }
+  }
+}
+
+function clampTimeout(timeoutMs: number): number {
+  const value = Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_TIMEOUT_MS
+  return Math.max(1, Math.min(MAX_TIMEOUT_MS, value))
 }
 
 /**
- * 解析命令：支持引号（文件名里有空格/中文也不怕），禁止 shell 展开。
- * 为什么要自己解析：之前直接按空格切，`wc -l "某文件.csv"` 会把引号当成文件名的一部分，
- * 导致真实存在的文件被判定"命令失败"——这是把真交付误杀成 blocked 的根因。
+ * 自己分词（不经过 shell）：支持 `"…"`、`'…'` 与反斜杠转义，
+ * 拒绝 `; | & > <`、反引号、`$`、`{ } [ ] ( )` 与换行；引号没闭合返回 null。
  */
-export function tokenizeCommand(cmd: string): { bin: string; args: string[] } | null {
+export function tokenizeCommand(cmd: string): CommandTokens | null {
   const text = cmd.trim()
   if (!text) return null
-  if (/[\n\r;|&<>]/.test(text)) return null
+  // 换行/回车不是"参数分隔"，而是另一条命令：整体拒绝，绝不拆成两条执行
+  if (/[\n\r]/.test(text)) return null
   const tokens: string[] = []
   let current = ''
+  let hasToken = false
   let quote: '"' | "'" | null = null
+
   for (let index = 0; index < text.length; index += 1) {
     const char = text.charAt(index)
     if (quote) {
@@ -73,177 +122,272 @@ export function tokenizeCommand(cmd: string): { bin: string; args: string[] } | 
         continue
       }
       if (char === '\\' && quote === '"' && index + 1 < text.length) {
-        current += text.charAt((index += 1))
+        index += 1
+        current += text.charAt(index)
+        hasToken = true
         continue
       }
+      if (SHELL_META.test(char)) return null
       current += char
+      hasToken = true
       continue
     }
     if (char === '"' || char === "'") {
       quote = char
+      hasToken = true
       continue
     }
     if (/\s/.test(char)) {
-      if (current) {
+      if (hasToken) {
         tokens.push(current)
         current = ''
+        hasToken = false
       }
       continue
     }
     if (char === '\\' && index + 1 < text.length) {
-      current += text.charAt((index += 1))
+      index += 1
+      current += text.charAt(index)
+      hasToken = true
       continue
     }
-    if (/[()${}[\]]/.test(char)) return null
+    if (SHELL_META.test(char)) return null
     current += char
+    hasToken = true
   }
   if (quote) return null
-  if (current) tokens.push(current)
-  if (tokens.length === 0) return null
-  const [bin, ...args] = tokens
+  if (hasToken) tokens.push(current)
+  const bin = tokens[0]
   if (!bin) return null
-  return { bin, args }
+  return { bin, args: tokens.slice(1) }
 }
 
-/** 安全允许清单：只允许"只读/测试/构建"类命令，且不许任何 shell 元字符 */
+/**
+ * 安全允许清单：只允许"只读/测试/构建"类命令。
+ *   npm test / npm run test|check|build|lint；node --test / --version；npx tsc；
+ *   pytest；python3 -m pytest；git status|diff|log；ls/wc/head/tail/cat/shasum/sha256sum/find。
+ */
 export function commandAllowed(cmd: string): boolean {
   const parsed = tokenizeCommand(cmd)
   if (!parsed) return false
   const { bin, args } = parsed
-  const rest = args.join(' ')
-  if (bin === 'npm') return /^(test|run (test|check|build|lint))$/.test(rest)
-  if (bin === 'node') return /^--(test|version)$/.test(rest) || /^--test\s+\S/.test(rest)
-  if (bin === 'npx') return /^tsc(\s+--noEmit)?$/.test(rest)
-  if (bin === 'pytest') return true
-  if (bin === 'python3' || bin === 'python') return /^-m pytest(\s+\S+)?$/.test(rest)
-  if (bin === 'git') return /^(status|diff|log)(\s|$)/.test(rest)
-  if (['ls', 'wc', 'head', 'tail', 'cat', 'shasum', 'sha256sum', 'find'].includes(bin)) return true
-  return false
+  switch (bin) {
+    case 'npm': {
+      const first = args[0]
+      if (first === 'test') return args.length === 1
+      if (first === 'run') {
+        const script = args[1]
+        if (script !== 'test' && script !== 'check' && script !== 'build' && script !== 'lint') return false
+        return args.length === 2
+      }
+      return false
+    }
+    case 'node': {
+      const first = args[0]
+      if (first === '--version') return args.length === 1
+      // --test 后面允许跟测试文件与过滤参数（都不含 shell 元字符，tokenizer 已拒绝）
+      if (first === '--test') return true
+      return false
+    }
+    case 'npx': {
+      if (args[0] !== 'tsc') return false
+      return args.slice(1).every((arg) => /^--[A-Za-z][A-Za-z0-9-]*$/.test(arg))
+    }
+    case 'pytest':
+      return true
+    case 'python3':
+      return args[0] === '-m' && args[1] === 'pytest'
+    case 'git': {
+      const sub = args[0]
+      return sub === 'status' || sub === 'diff' || sub === 'log'
+    }
+    case 'ls':
+    case 'wc':
+    case 'head':
+    case 'tail':
+    case 'cat':
+    case 'shasum':
+    case 'sha256sum':
+    case 'find':
+      return true
+    default:
+      return false
+  }
 }
 
-/** 真实执行允许清单内的命令；返回真实退出码与输出摘要；失败返回 null */
-export function runCommand(cmd: string, cwd: string, timeoutMs = 60_000, signal?: AbortSignal): CommandProof | null {
-  if (!commandAllowed(cmd) || signal?.aborted) return null
+/**
+ * 真实执行允许清单内的命令，返回真实退出码与输出摘要。
+ * - 不在清单内 / 工作目录无效 / 已取消 → 返回 null（调用方按"自报"处理）；
+ * - 超时 → 退出码 124；命令不存在 → 127；无执行权限 → 126；
+ * - 输出只保留末尾 400 字，够判断"是否真的跑过"，不把整屏日志塞进计划。
+ */
+export function runCommand(
+  cmd: string,
+  cwd: string,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal?: AbortSignal,
+): CommandProof | null {
+  if (signal?.aborted === true) return null
+  if (!commandAllowed(cmd)) return null
   const parsed = tokenizeCommand(cmd)
   if (!parsed) return null
-  const { bin, args } = parsed
-  try {
-    const output = execFileSync(bin, args, {
-      cwd,
-      timeout: timeoutMs,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 2 * 1024 * 1024,
-    })
-    return { cmd, exit: 0, source: 'executed', output: String(output).slice(-400) }
-  } catch (error) {
-    const record = (error ?? {}) as { status?: unknown; stdout?: unknown; stderr?: unknown; signal?: unknown }
-    const status = typeof record.status === 'number' ? record.status : record.signal ? 124 : 1
-    const output = `${String(record.stdout ?? '')}${String(record.stderr ?? '')}`.slice(-400)
-    return { cmd, exit: status, source: 'executed', output }
+  if (!isDirectory(cwd)) return null
+
+  const result = spawnSync(parsed.bin, parsed.args, {
+    cwd,
+    timeout: clampTimeout(timeoutMs),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: MAX_BUFFER,
+    windowsHide: true,
+  })
+
+  const stdout = typeof result.stdout === 'string' ? result.stdout : ''
+  const stderr = typeof result.stderr === 'string' ? result.stderr : ''
+  const errorCode = (result.error as NodeJS.ErrnoException | undefined)?.code
+  let exit: number
+  if (result.error) {
+    if (errorCode === 'ENOENT') exit = 127
+    else if (errorCode === 'EACCES') exit = 126
+    else if (errorCode === 'ETIMEDOUT') exit = 124
+    else exit = 1
+  } else if (typeof result.status === 'number') {
+    exit = result.status
+  } else if (result.signal) {
+    // 被信号杀掉（含超时）：统一记 124，便于上层判断"没跑完"
+    exit = 124
+  } else {
+    exit = 1
+  }
+
+  return {
+    cmd,
+    exit,
+    source: 'executed',
+    output: `${stdout}${stderr}`.slice(-MAX_OUTPUT_CHARS),
   }
 }
 
-/** 核验一份子任务交卷；返回结构化结论（通过/缺口） */
-export function verifyReport(subtask: Subtask, input: VerifyInput | SubtaskReport, context: VerifyContext): VerifyOutcome {
-  const report = 'report' in input ? input.report : input
-  const evidenceOk = 'evidenceOk' in input ? input.evidenceOk : true
-  const checks = coverAcceptance(subtask, report)
-  const gaps: string[] = []
+/** 真实执行声明里的命令；真实结果写回交卷，评审与看板看到的都是"真跑"结果 */
+function verifyCommands(report: SubtaskReport, ctx: VerifyContext): CommandProof[] {
+  const canRun = ctx.runCommands !== false && ctx.signal?.aborted !== true
+  const proofs: CommandProof[] = []
+  for (const command of report.commands) {
+    const cmd = typeof command.cmd === 'string' ? command.cmd.trim() : ''
+    const executed =
+      canRun && cmd && commandAllowed(cmd)
+        ? runCommand(cmd, ctx.cwd, ctx.timeoutMs ?? DEFAULT_TIMEOUT_MS, ctx.signal)
+        : null
+    const proof: CommandProof =
+      executed ?? {
+        ...command,
+        cmd: cmd || command.cmd,
+        // 没真跑就如实写"自报"，绝不伪造成实测
+        source: 'self',
+      }
+    proofs.push(proof)
+  }
+  for (let index = 0; index < proofs.length; index += 1) {
+    const proof = proofs[index]
+    if (proof) report.commands[index] = proof
+  }
+  return proofs
+}
 
-  if (!evidenceOk) gaps.push('证据块不合规（缺暗号/格式错误/疑似回显模板）')
-  if (report.status !== 'done') gaps.push(report.status === 'partial' ? '子任务只完成了一部分（partial 按未完成处理）' : '子任务被卡住（blocked）')
-
-  for (const check of checks) {
-    if (check.result !== 'pass') gaps.push(`${check.id} 没有通过（${check.result}）`)
+/** 主产物与声明产物：存在性、非空、字节、指纹、只读改写 */
+function verifyArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyContext, gaps: string[]): void {
+  const mainRef = cleanPathRef(subtask.deliverable)
+  if (mainRef && PATH_HINT.test(mainRef)) {
+    const info = inspectPath(resolvePath(ctx.cwd, mainRef))
+    if (info.kind === 'missing') gaps.push(`主产物不存在：${mainRef}`)
+    else if (info.kind === 'file' && info.bytes === 0) gaps.push(`主产物是空文件：${mainRef}`)
+    else if (info.kind === 'other') gaps.push(`主产物不是普通文件：${mainRef}`)
   }
 
-  // 主产物：交付物看起来是文件，就必须真实存在且非空
-  const deliverableRef = cleanPathRef(subtask.deliverable)
-  if (looksLikeFile(deliverableRef)) {
-    const path = resolvePath(context.cwd, deliverableRef)
-    try {
-      const stat = statSync(path)
-      if (!stat.isFile()) gaps.push(`主产物不是文件：${deliverableRef}`)
-      else if (stat.size === 0) gaps.push(`主产物是空文件：${deliverableRef}`)
-    } catch {
-      gaps.push(`主产物不存在：${deliverableRef}`)
-    }
-  }
-
-  // 声明的产物：存在 + 非空 + 字节/指纹一致
   for (const artifact of report.artifacts) {
     if (artifact.kind !== 'file') continue
     const ref = cleanPathRef(artifact.ref)
-    const path = resolvePath(context.cwd, ref)
-    let size = 0
-    try {
-      const stat = statSync(path)
-      if (stat.isDirectory()) continue // 目录产物：存在即可（不核对字节/指纹）
-      if (!stat.isFile()) {
-        gaps.push(`产物不是文件：${ref}`)
-        continue
-      }
-      size = stat.size
-      if (size === 0) gaps.push(`产物是空文件：${artifact.ref}`)
-    } catch {
+    if (!ref) {
+      gaps.push('产物路径是空的')
+      continue
+    }
+    const path = resolvePath(ctx.cwd, ref)
+    const info = inspectPath(path)
+    if (info.kind === 'missing') {
       gaps.push(`产物不存在：${ref}`)
       continue
     }
-    if (artifact.bytes !== null && artifact.bytes !== size) {
-      gaps.push(`产物大小不符：${ref}（声明 ${artifact.bytes}，实际 ${size}）`)
+    // 目录产物：存在即通过（不核对字节/指纹，也不要求非空）
+    if (info.kind === 'dir') continue
+    if (info.kind !== 'file') {
+      gaps.push(`产物不是普通文件：${ref}`)
+      continue
+    }
+    if (info.bytes === 0) gaps.push(`产物是空文件：${ref}`)
+    if (artifact.bytes !== null && artifact.bytes !== info.bytes) {
+      gaps.push(`产物大小不符：${ref}（声明 ${artifact.bytes} 字节，实际 ${info.bytes} 字节）`)
     }
     if (artifact.sha256 !== null) {
-      if (!HASH.test(artifact.sha256)) {
-        gaps.push(`产物指纹格式不对：${ref}`)
+      if (!SHA256_HEX.test(artifact.sha256)) {
+        gaps.push(`产物指纹格式不对（应为 64 位十六进制）：${ref}`)
       } else {
-        const actual = digest(path)
-        if (actual === null) gaps.push(`产物无法计算指纹：${ref}`)
-        else if (actual.toLowerCase() !== artifact.sha256.toLowerCase()) gaps.push(`产物指纹不一致：${ref}`)
+        const actual = sha256Of(path)
+        if (actual === null) gaps.push(`产物无法读取，算不出指纹：${ref}`)
+        else if (actual !== artifact.sha256.toLowerCase()) gaps.push(`产物指纹不一致：${ref}`)
       }
     }
-  }
-
-  if (subtask.readOnly) {
-    for (const artifact of report.artifacts) {
-      if (artifact.kind !== 'file') continue
-      const ref = cleanPathRef(artifact.ref)
-      const path = resolvePath(context.cwd, ref)
-      try {
-        const stat = statSync(path)
-        if (context.startedAt !== undefined && stat.mtimeMs > context.startedAt + 1_000) {
-          gaps.push(`只读任务改写了文件：${ref}`)
-        }
-      } catch {
-        // 不存在的问题上面已经记过
-      }
+    if (subtask.readOnly && ctx.startedAt !== undefined && info.mtimeMs > ctx.startedAt + MTIME_TOLERANCE_MS) {
+      gaps.push(`只读任务改写了文件：${ref}`)
     }
   }
+}
 
-  // 命令：真实执行优先；不允许执行的如实标"自报"
-  const commands: CommandProof[] = report.commands.map((command) => {
-    if (context.runCommands === false) return { ...command, source: 'self' }
-    const executed = runCommand(command.cmd, context.cwd, context.timeoutMs ?? 60_000, context.signal)
-    return executed ?? { ...command, source: 'self' }
-  })
-
+/** 命令证据：代码类必须有命令；任何命令的真实退出码非 0 都是缺口 */
+function verifyCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], gaps: string[]): void {
   if (subtask.kind === 'code') {
-    if (commands.length === 0) gaps.push('代码类任务没有给出任何命令证据')
-    for (const command of commands) {
-      if (command.exit === null) gaps.push(`命令没有退出码：${command.cmd}`)
-      else if (command.exit !== 0) gaps.push(`命令退出码非 0：${command.cmd}（${command.exit}）`)
+    if (proofs.length === 0) gaps.push('代码类任务没有给出任何命令证据')
+    for (const proof of proofs) {
+      if (proof.exit === null) gaps.push(`命令没有退出码：${proof.cmd}`)
+      else if (proof.exit !== 0) gaps.push(`命令退出码非 0：${proof.cmd}（${proof.exit}）`)
     }
-  } else {
-    for (const command of commands) {
-      if (command.exit !== null && command.exit !== 0) gaps.push(`命令退出码非 0：${command.cmd}（${command.exit}）`)
+    return
+  }
+  for (const proof of proofs) {
+    if (proof.exit !== null && proof.exit !== 0) gaps.push(`命令退出码非 0：${proof.cmd}（${proof.exit}）`)
+  }
+}
+
+/**
+ * 核验一份子任务交卷：返回结构化结论（是否通过 + 逐条结果 + 缺口）。
+ * `evidenceOk=false` 时直接判不通过（证据不合规，后面的产物检查只作为补充说明）。
+ */
+export function verifyReport(subtask: Subtask, input: VerifyInput, ctx: VerifyContext): VerifyOutcome {
+  const report = input.report
+  const evidenceOk = input.evidenceOk === true
+  const checks: Check[] = coverAcceptance(subtask, report)
+  const gaps: string[] = []
+
+  if (!evidenceOk) gaps.push('证据块不合规（缺暗号/格式错误/疑似抄任务书示例）')
+  if (report.status === 'partial') gaps.push('交卷状态是 partial（按未完成处理）')
+  else if (report.status !== 'done') gaps.push(`交卷状态是 ${report.status}（按未完成处理）`)
+
+  for (const check of checks) {
+    if (check.result !== 'pass') {
+      gaps.push(`${check.id} 没有通过（${check.result}）`)
+      continue
     }
+    if (!check.evidence.trim()) gaps.push(`${check.id} 判了通过但没有给出证据`)
   }
 
-  const passed = gaps.length === 0
+  verifyArtifacts(subtask, report, ctx, gaps)
+  const proofs = verifyCommands(report, ctx)
+  verifyCommandProofs(subtask, proofs, gaps)
+
+  const unique = [...new Set(gaps.map((gap) => gap.trim()).filter(Boolean))]
   return {
-    passed,
+    passed: evidenceOk && unique.length === 0,
     checks,
-    gaps: [...new Set(gaps)].slice(0, 12),
+    gaps: unique.slice(0, MAX_GAPS),
     evidenceOk,
   }
 }

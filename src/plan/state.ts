@@ -1,9 +1,5 @@
-// 状态机（9.1.0 新增）。
-//
-// 为什么单独一个文件：9.0.0 的 setPlanState/setSubtaskState 只做"赋值 + 打时间戳"，
-// 任意状态可以覆盖任意状态——用户在会话里按了"暂停"，后台调度器收尾时又把它写成
-// "blocked"；已经取消的计划还能被写成 running。这类缺陷极难发现，所以这里把
-// "允许怎么走"写成一张显式的迁移表，非法迁移一律拒绝并留痕，绝不静默改状态。
+// 状态机（9.1.0 第二次全量重写）。
+// 迁移表是唯一裁判：非法迁移返回失败且不改任何字段。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -23,12 +19,14 @@ export const PLAN_TRANSITIONS: Readonly<Record<PlanState, readonly PlanState[]>>
 }
 
 export const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly SubtaskState[]>> = {
-  pending: ['ready', 'blocked', 'skipped'],
-  ready: ['running', 'blocked', 'skipped'],
+  pending: ['ready', 'waiting', 'blocked', 'skipped'],
+  ready: ['running', 'waiting', 'blocked', 'skipped'],
+  waiting: ['pending', 'ready', 'running', 'blocked', 'skipped'],
   running: ['judging', 'blocked', 'skipped'],
   judging: ['done', 'repairing', 'blocked', 'skipped'],
   repairing: ['running', 'judging', 'blocked', 'skipped'],
   done: [],
+  // blocked 可以经"旧证据重放核验"直接 done，也可以复位重试
   blocked: ['pending', 'ready', 'running', 'done', 'skipped'],
   skipped: ['pending', 'ready'],
 }
@@ -45,16 +43,11 @@ export function isTerminalPlanState(state: PlanState): boolean {
   return state === 'done' || state === 'cancelled'
 }
 
-export function isTerminalSubtaskState(state: SubtaskState): boolean {
-  return state === 'done' || state === 'blocked' || state === 'skipped'
-}
-
-/** 只有 done 算"完成"；skipped/blocked 一律不算（9.0.0 把 skipped 当完成 → 假 done） */
+/** 只有 done 算完成；waiting/blocked/skipped 一律不算 */
 export function countsAsComplete(state: SubtaskState): boolean {
   return state === 'done'
 }
 
-/** 计划状态迁移：非法则返回失败，且不改动任何字段 */
 export function setPlanState(plan: Plan, to: PlanState, note?: string): Result<PlanState, Failure> {
   const from = plan.state
   if (from === to) return ok(to)
@@ -79,7 +72,6 @@ export interface SubtaskPatch {
   repairs?: number
 }
 
-/** 子任务状态迁移：非法则返回失败，且不改动任何字段 */
 export function setSubtaskState(
   plan: Plan,
   subtaskId: string,
@@ -87,9 +79,7 @@ export function setSubtaskState(
   patch: SubtaskPatch = {},
 ): Result<SubtaskRecord, Failure> {
   const record = plan.records[subtaskId]
-  if (!record) {
-    return fail(failure('PLAN_NOT_FOUND', `计划 ${plan.planId} 里没有子任务 ${subtaskId}`))
-  }
+  if (!record) return fail(failure('PLAN_NOT_FOUND', `计划 ${plan.planId} 里没有子任务 ${subtaskId}`))
   const from = record.state
   if (from === to) {
     applyPatch(record, patch)
@@ -109,13 +99,16 @@ export function setSubtaskState(
   return ok(record)
 }
 
-/** 恢复执行时把"被跳过 / 卡住"的复位成 pending：只有用户明确 resume 才会走到这里 */
+/**
+ * 恢复时复位：skipped、blocked、waiting 都回到 pending（用户明确要求重试）。
+ * 旧证据重放由调度器在复位之前完成，通过的直接 done，不会被这里重置。
+ */
 export function resetRetryableSubtasks(plan: Plan): number {
   let reset = 0
   for (const subtask of plan.subtasks) {
     const record = plan.records[subtask.id]
     if (!record) continue
-    if (record.state !== 'skipped' && record.state !== 'blocked') continue
+    if (record.state !== 'skipped' && record.state !== 'blocked' && record.state !== 'waiting') continue
     record.state = 'pending'
     record.finishedAt = null
     record.failure = null
@@ -125,25 +118,30 @@ export function resetRetryableSubtasks(plan: Plan): number {
   return reset
 }
 
-/** 恢复执行时把"被跳过"的复位成 pending：这是唯一允许 skipped 回退的入口 */
-export function resetSkippedSubtasks(plan: Plan): number {
-  let reset = 0
-  for (const subtask of plan.subtasks) {
-    const record = plan.records[subtask.id]
-    if (!record || record.state !== 'skipped') continue
-    record.state = 'pending'
-    record.finishedAt = null
-    record.failure = null
-    reset += 1
-  }
-  if (reset > 0) plan.updatedAt = Date.now()
-  return reset
+/** 兼容旧名：语义同 resetRetryableSubtasks（仅复位 skipped） */
+export const resetSkippedSubtasks = resetRetryableSubtasks
+
+/** 上游失败时把自己标成"等待"（不是自己的错）；上游恢复后放回 pending */
+export function markWaiting(plan: Plan, subtaskId: string, reason: string): void {
+  const record = plan.records[subtaskId]
+  if (!record) return
+  if (record.state !== 'pending' && record.state !== 'ready' && record.state !== 'waiting') return
+  record.state = 'waiting'
+  record.failure = failure('SUBTASK_BLOCKED', reason)
+  plan.updatedAt = Date.now()
 }
 
-/** 计划是否可以"最终判定为 done"：必须每个子任务都 done，且不允许 skipped 充数 */
+/** 计划可以最终判 done 的唯一口径：每个子任务都 done */
 export function canFinalizePlan(plan: Plan): boolean {
   if (plan.subtasks.length === 0) return false
   return plan.subtasks.every((subtask) => plan.records[subtask.id]?.state === 'done')
+}
+
+export function pushNote(plan: Plan, note: string): void {
+  const text = note.trim()
+  if (!text) return
+  plan.notes.push(text)
+  if (plan.notes.length > 40) plan.notes.splice(0, plan.notes.length - 40)
 }
 
 function applyPatch(record: SubtaskRecord, patch: SubtaskPatch): void {
@@ -152,12 +150,4 @@ function applyPatch(record: SubtaskRecord, patch: SubtaskPatch): void {
   if ('childId' in patch) record.childId = patch.childId ?? null
   if ('attempts' in patch && typeof patch.attempts === 'number') record.attempts = patch.attempts
   if ('repairs' in patch && typeof patch.repairs === 'number') record.repairs = patch.repairs
-}
-
-/** 备注最多保留 40 条，超出丢最旧的；绝不无限增长 */
-export function pushNote(plan: Plan, note: string): void {
-  const text = note.trim()
-  if (!text) return
-  plan.notes.push(text)
-  if (plan.notes.length > 40) plan.notes.splice(0, plan.notes.length - 40)
 }

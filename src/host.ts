@@ -1,5 +1,5 @@
-// 插件入口（9.1.0 重写）：只做接线（注册提示段、动态上下文、6 个工具、网页接口、自动触发）。
-// 业务逻辑全部在 service 与各层模块里，入口文件保持薄。
+// 插件入口（9.1.0 第二次全量重写）：只做接线。
+// 注册：常驻提示段、动态上下文、6 个工具、网页接口、自动触发。
 
 import type { Agent, DshContext, HttpRequest, HttpResponse, PreStepDecision, PreStepPayload } from './core/dsh-types.js'
 import { WorkplanService } from './service.js'
@@ -18,10 +18,7 @@ export const inject = ['tools', 'systemPrompt', 'llm'] as const
 export const PLUGIN_VERSION = '9.1.0'
 export const PROMPT_ORDER = 40
 
-/**
- * 常驻提示段：≤216 字符。
- * 只在内容变化时才会被宿主重新落库，所以这段越短、越稳定，越省钱。
- */
+/** 常驻提示段：≤216 字符；越短、越稳定，越省 token */
 export const PROMPT_SECTION = [
   'dsh-workplan 9.1.0：复杂任务会自动拆解并执行；简单任务插件不参与。',
   '看到【工作计划】时用 dsh_workplan_run 等结果，不要重复做子任务。',
@@ -59,10 +56,10 @@ export function apply(ctx: DshContext, config: WorkplanConfig = {}): WorkplanSer
     maxRepairs: numberSetting(config.maxRepairs, 1, 0),
     ...(config.maxTokens !== undefined ? { maxTokens: numberSetting(config.maxTokens, 0, 2_000) } : {}),
     ...(config.subtaskTimeoutMs !== undefined ? { subtaskTimeoutMs: numberSetting(config.subtaskTimeoutMs, 600_000, 30_000) } : {}),
-    ...(config.plannerTimeoutMs !== undefined ? { plannerTimeoutMs: numberSetting(config.plannerTimeoutMs, 45_000, 5_000) } : {}),
+    ...(config.plannerTimeoutMs !== undefined ? { plannerTimeoutMs: numberSetting(config.plannerTimeoutMs, 60_000, 5_000) } : {}),
   })
 
-  // 常驻提示段：interpolate 必须是 false——用户任务里出现 {{...}} 时不能把装配搞崩
+  // interpolate:false —— 文本里出现 {{...}} 时不能把装配搞崩
   ctx.effect(() =>
     ctx.systemPrompt.section({
       name: 'dsh-workplan',
@@ -72,7 +69,7 @@ export function apply(ctx: DshContext, config: WorkplanConfig = {}): WorkplanSer
     }),
   )
 
-  // 动态上下文：没有计划时返回空字符串 → 不产生任何 token 开销
+  // 动态上下文：没有计划时返回空字符串，不占 token
   ctx.effect(() =>
     ctx.systemPrompt.context({
       name: 'dsh-workplan-state',
@@ -121,7 +118,6 @@ export function apply(ctx: DshContext, config: WorkplanConfig = {}): WorkplanSer
       }),
     )
 
-    // 看板的控制按钮：只允许"不需要模型参与"的三个动作（暂停/取消/调预算）
     scope.effect(() =>
       scope.webServer?.register({
         kind: 'exact',
@@ -157,7 +153,6 @@ export function apply(ctx: DshContext, config: WorkplanConfig = {}): WorkplanSer
     )
   })
 
-  // 自动触发：只处理"真人消息"，四道闸门在 service.onPreStep 里
   ctx.effect(() =>
     ctx.on('agent/pre-step', (payload: PreStepPayload, next: () => Promise<PreStepDecision>) =>
       service.onPreStep(payload, next) as Promise<PreStepDecision>,

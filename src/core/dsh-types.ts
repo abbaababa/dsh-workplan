@@ -1,8 +1,5 @@
-// DSH 宿主接口声明（9.1.0 重写）。
-// 依据：本机运行的 @deepseek-ai/dsh 0.2.3-alpha.4 的公开 .d.ts 与实现，
-// 逐项核对过（agent/pre-step、tools.register、subagents、llm、userQuestions、
-// systemPrompt、workingDirectory、webServer）。不猜、不"宽松兜底"：
-// 类型写错会让代码在运行时静默失效（9.0.0 就吃过这个亏）。
+// DSH 宿主接口声明（9.1.0 第二次全量重写）。
+// 依据本机 @deepseek-ai/dsh 0.2.3-alpha.4 的公开 .d.ts 与实现逐项核对。
 
 export type JsonSchema = {
   type?: string
@@ -15,11 +12,9 @@ export type JsonSchema = {
   [key: string]: unknown
 }
 
-/** 模型可见的渲染块：模型只看到 render 的输出，execute 的返回值不进上下文 */
 export type ContentBlock = { type: 'text'; text: string } | { type: string; [key: string]: unknown }
 
 export interface ToolRunContext {
-  /** 宿主必填：用户停止 / turn 取消时触发 */
   signal?: AbortSignal
   agent?: Agent
   callId?: string
@@ -28,7 +23,6 @@ export interface ToolRunContext {
 
 export interface ToolOutputDefinition {
   schema: JsonSchema
-  /** 模型实际看到的文本（省 token 的关键：这里只放结论，不放整个对象） */
   render: (args: Record<string, unknown>, value: unknown) => ContentBlock[]
 }
 
@@ -36,12 +30,10 @@ export interface ToolDefinition {
   name: string
   description: string
   parameters: Record<string, unknown>
-  /** 宿主必填；缺了会在注册时直接 TypeError */
   output: ToolOutputDefinition
   execute: (args: unknown, exec: ToolRunContext) => Promise<unknown>
   deferLoading?: true
   timeoutMs?: number
-  when?: (activation: { agent?: Agent }) => boolean
   [key: string]: unknown
 }
 
@@ -67,14 +59,10 @@ export interface ModelSelection {
 export interface Agent {
   id: string
   session?: Session
-  model?: {
-    current(): Readonly<ModelSelection> | undefined
-  }
-  cancel?(cause: unknown): void
+  model?: { current(): Readonly<ModelSelection> | undefined }
   [key: string]: unknown
 }
 
-/** 宿主消息来源：真人只有 kind === 'user'；goal / agent-message / runtime-context 都不是 */
 export interface MessageSource {
   kind: string
   [key: string]: unknown
@@ -97,7 +85,6 @@ export interface TokenUsage {
   inputTokens?: number
   outputTokens?: number
   totalTokens?: number
-  /** 缓存命中/写入的输入：inputTokens 不含这两项，计费要三者相加 */
   cacheReadTokens?: number
   cacheWriteTokens?: number
   reasoningTokens?: number
@@ -108,14 +95,13 @@ export type LlmFinishReason =
   | { kind: 'stop' }
   | { kind: 'tool-calls' }
   | { kind: 'max-tokens' }
-  | { kind: 'aborted'; failure?: { message?: string; code?: string } }
+  | { kind: 'aborted'; failure?: { message?: string; code?: string; status?: number } }
   | { kind: 'error'; failure?: { message?: string; code?: string; status?: number } }
 
 export type LlmChunk =
   | { type: 'block-start'; index: number; blockType: string }
   | { type: 'text-delta'; index: number; text: string }
   | { type: 'reasoning-delta'; index: number; text: string }
-  | { type: 'tool-call-delta'; index: number; id?: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: ContentBlock }
   | { type: 'usage'; usage: TokenUsage }
   | { type: 'finish'; reason: LlmFinishReason }
@@ -140,7 +126,6 @@ export interface LlmService {
   resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<unknown>
 }
 
-/** 子代理最终结果：宿主只给 output 与 stopReason，不给 usage */
 export type SubagentStopReason = 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal'
 
 export interface SubagentResult {
@@ -287,7 +272,6 @@ export interface DshLogger {
   error?(...args: unknown[]): void
 }
 
-/** Cordis 上下文：只声明本插件使用的成员 */
 export interface DshContext {
   get(key: 'workingDirectory'): WorkingDirectoryService | undefined
   get(key: 'userQuestions'): UserQuestionsService | undefined
@@ -305,7 +289,7 @@ export interface DshContext {
   logger?: DshLogger
 }
 
-/** 从任意消息内容里抽取纯文本（ContentBlock[] → string） */
+/** ContentBlock[] → 纯文本 */
 export function extractTextContent(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''

@@ -1,17 +1,17 @@
-// 计划存储（9.1.0 重写）：原子写、可对账索引、会话级状态、v9 只读兼容。
+// 计划存储（9.1.0 第二次全量重写）：原子写、可对账索引、会话状态、v9 只读兼容。
 //
 // 目录约定（dir = v10 根目录，默认 ~/.dsh/workplan/v10）：
-//   <dir>/plans/<planId>.json / <planId>.events.jsonl / index.json
-//   <dir>/session-state.json
-//   <dir>/../v9/plans/index.json（9.0.0 旧索引，只读展示，legacy: true）
+//   <dir>/plans/<planId>.json        一份计划一个文件（唯一事实来源）
+//   <dir>/plans/<planId>.events.jsonl 追加式事件日志（解释"当时发生了什么"）
+//   <dir>/plans/index.json           派生索引（可随时从计划文件重建）
+//   <dir>/session-state.json         会话级状态（处理过的消息、当前计划）
+//   <dir>/../v9/plans/index.json     9.0.0 旧索引：只读展示，legacy: true，绝不执行
 //
-// 现场病根与修法：
-//   1. 写文件 tmp → fsync 文件 → rename → 尽力 fsync 目录；任一步失败返回 STORE_IO，不静默成功。
-//   2. 索引不再长期缓存后整体覆盖：每次更新前重新读盘，行内容以计划文件为准；写失败重试一次，仍失败明确报错。
-//   3. list() 每次对账 state/updatedAt/done/total/task/sessionId，修正后写回索引。
-//   4. remove() 先删文件再按磁盘重建行集合，绝不会在缓存为空时把索引写成空数组。
-//   5. 会话级状态（处理过的消息 / 当前计划）持久化，重启不丢。
-//   6. 事件日志失败不抛，但写日志 + 进内存错误列表，不静默丢。
+// 四条硬规矩：
+//   1. 原子写：临时文件 → fsync → rename → 尽力 fsync 目录；任一步失败返回 STORE_IO，绝不假装成功。
+//   2. 索引不许是"长期不失效的旧快照"：每次 list/save 都重新读盘并与计划文件对账，文件为准。
+//   3. 坏档隔离：单个计划/单行索引坏掉只跳过它并写错误记录，不让整个列表崩。
+//   4. 错误可读：所有失败进内存错误列表（errors()）并写 stderr，界面/排查都能看到原因。
 
 import {
   closeSync,
@@ -33,11 +33,10 @@ import type { Failure } from '../core/errors.js'
 import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import { SCHEMA_VERSION } from '../core/types.js'
-import type { Plan, PlanState, SessionState } from '../core/types.js'
-import { shortenPaths } from '../plan/decompose.js'
+import type { Plan, PlanState, SessionEntry, SessionState } from '../core/types.js'
 import { planFromFile, planProgress, planToFile } from '../plan/plan.js'
 
-/** 索引行：界面与"当前计划"只看这一份派生数据，内容必须与计划文件一致 */
+/** 索引行：看板与"当前计划"只看这一份派生数据，内容必须与计划文件一致 */
 export interface PlanIndexRow {
   planId: string
   sessionId: string | null
@@ -52,6 +51,7 @@ export interface PlanIndexRow {
 
 export type StoreErrorScope = 'index' | 'plan' | 'event' | 'session-state' | 'legacy' | 'directory'
 
+/** 一条可读的存储错误：时间、范围、涉及计划、原因 */
 export interface StoreError {
   at: number
   scope: StoreErrorScope
@@ -63,24 +63,16 @@ export interface PlanStoreOptions {
   dir?: string
 }
 
-/** 会话状态的单条记录（与 core/types.ts 的 SessionState 结构保持一致） */
-interface SessionStateEntry {
-  handledMessageIds: string[]
-  currentPlanId: string | null
-  fingerprinedAt: Record<string, number>
-  updatedAt: number
-}
-
-const PLAN_ID = /^[a-z0-9][a-z0-9-]{3,64}$/i
 const PLANS_DIR = 'plans'
 const INDEX_FILE = 'index.json'
 const SESSION_STATE_FILE = 'session-state.json'
 const INDEX_VERSION = 10
 const TASK_LIMIT = 80
 const MAX_ERRORS = 200
+/** 计划 id 只允许安全字符：防止路径穿越与奇怪文件名 */
+const PLAN_ID = /^[a-z0-9][a-z0-9-]{3,64}$/i
 
-/** 计划状态集合（与 core/types.ts 的 PlanState 一一对应，用于校验读回的数据） */
-const PLAN_STATES = new Set<string>([
+const PLAN_STATES: readonly PlanState[] = [
   'draft',
   'awaiting-confirm',
   'ready',
@@ -89,9 +81,9 @@ const PLAN_STATES = new Set<string>([
   'blocked',
   'done',
   'cancelled',
-])
+]
 
-/** "还活着"的计划：能继续推进或者需要用户处理；done/cancelled 不再算当前计划 */
+/** "还活着"的计划：能继续推进或需要用户处理；done/cancelled 不再算当前计划 */
 const LIVE_STATES = new Set<PlanState>(['draft', 'awaiting-confirm', 'ready', 'running', 'paused', 'blocked'])
 
 function messageOf(error: unknown): string {
@@ -108,7 +100,7 @@ function isSafeId(planId: string): boolean {
 }
 
 function isPlanState(value: unknown): value is PlanState {
-  return typeof value === 'string' && PLAN_STATES.has(value)
+  return typeof value === 'string' && (PLAN_STATES as readonly string[]).includes(value)
 }
 
 function toCount(value: unknown): number | null {
@@ -121,38 +113,32 @@ function toTimestamp(value: unknown): number | null {
   return Math.floor(value)
 }
 
-/** 展示用任务摘要：压掉长路径、去掉被截断的半个路径与结尾标点 */
+/** 看板一行里显示的任务名：压掉换行与多余空白、去掉结尾标点，超长截断 */
 function displayTask(text: string): string {
-  return shortenPaths(text)
-    .replace(/\/[\w.@+-]*$/, '')
-    .replace(/[：:、，,\s]+$/, '')
-    .trim()
-    .slice(0, TASK_LIMIT)
+  const flat = text.replace(/\s+/g, ' ').trim().replace(/[：:、，,\s]+$/, '')
+  return flat.length <= TASK_LIMIT ? flat : `${flat.slice(0, TASK_LIMIT - 1)}…`
 }
 
-/** 新的在前；同一时间戳按 id 排，保证写出的文件稳定（便于比对与测试） */
+/** 新的在前；同一时间戳按 id 排，保证写出的索引稳定（便于比对与测试） */
 function sortRows(rows: PlanIndexRow[]): PlanIndexRow[] {
-  return rows.sort((a, b) => b.updatedAt - a.updatedAt || a.planId.localeCompare(b.planId))
+  return rows.sort((left, right) => right.updatedAt - left.updatedAt || left.planId.localeCompare(right.planId))
 }
 
-function sameRow(a: PlanIndexRow, b: PlanIndexRow): boolean {
+function sameRow(left: PlanIndexRow, right: PlanIndexRow): boolean {
   return (
-    a.planId === b.planId &&
-    a.sessionId === b.sessionId &&
-    a.task === b.task &&
-    a.state === b.state &&
-    a.done === b.done &&
-    a.total === b.total &&
-    a.updatedAt === b.updatedAt
+    left.planId === right.planId &&
+    left.sessionId === right.sessionId &&
+    left.task === right.task &&
+    left.state === right.state &&
+    left.done === right.done &&
+    left.total === right.total &&
+    left.updatedAt === right.updatedAt
   )
 }
 
-/**
- * 索引行严格校验。9.0.0 的 readIndex 只校验 planId，state/done/total 全信任磁盘，索引一脏就永远脏。
- * 这里任何字段不合法都判该行无效，由调用方整体重建索引。
- */
+/** 索引行严格校验：任何字段不合法都判该行无效，由调用方按计划文件重建 */
 function toIndexRow(value: unknown): PlanIndexRow | null {
-  if (!value || typeof value !== 'object') return null
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
   if (typeof record.planId !== 'string' || !isSafeId(record.planId)) return null
   if (!isPlanState(record.state)) return null
@@ -178,22 +164,24 @@ function sanitizeFingerprints(value: unknown): Record<string, number> {
   return result
 }
 
-function parseSessionEntry(value: unknown): SessionStateEntry | null {
+function parseSessionEntry(value: unknown): SessionEntry | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const entry = value as Record<string, unknown>
-  const handledRaw = entry.handledMessageIds
   const handled: string[] = []
-  if (Array.isArray(handledRaw)) {
+  const handledRaw = entry.handledMessageIds
+  if (handledRaw !== undefined && handledRaw !== null) {
+    if (!Array.isArray(handledRaw)) return null
     for (const id of handledRaw) {
-      if (typeof id === 'string' && !handled.includes(id)) handled.push(id)
+      if (typeof id !== 'string' || !id || handled.includes(id)) continue
+      handled.push(id)
     }
-  } else if (handledRaw !== undefined && handledRaw !== null) return null
+  }
   const currentPlanId = entry.currentPlanId
   if (currentPlanId !== undefined && currentPlanId !== null && typeof currentPlanId !== 'string') return null
-  const fingerprintRaw = entry.fingerprinedAt
-  if (fingerprintRaw !== undefined && fingerprintRaw !== null) {
-    if (typeof fingerprintRaw !== 'object' || Array.isArray(fingerprintRaw)) return null
-    for (const at of Object.values(fingerprintRaw as Record<string, unknown>)) {
+  const fingerprintsRaw = entry.fingerprinedAt
+  if (fingerprintsRaw !== undefined && fingerprintsRaw !== null) {
+    if (typeof fingerprintsRaw !== 'object' || Array.isArray(fingerprintsRaw)) return null
+    for (const at of Object.values(fingerprintsRaw as Record<string, unknown>)) {
       if (typeof at !== 'number' || !Number.isFinite(at)) return null
     }
   }
@@ -203,20 +191,20 @@ function parseSessionEntry(value: unknown): SessionStateEntry | null {
   }
   return {
     handledMessageIds: handled,
-    currentPlanId: typeof currentPlanId === 'string' ? currentPlanId : null,
-    fingerprinedAt: sanitizeFingerprints(fingerprintRaw),
+    currentPlanId: typeof currentPlanId === 'string' && currentPlanId ? currentPlanId : null,
+    fingerprinedAt: sanitizeFingerprints(fingerprintsRaw),
     updatedAt: typeof updatedRaw === 'number' && Number.isFinite(updatedRaw) ? Math.floor(updatedRaw) : 0,
   }
 }
 
-/** 读会话状态：结构不对返回 null（调用方给空结构，而不是抛错） */
+/** 读会话状态：结构不对返回 null（调用方给空结构，并记录一条可读错误） */
 function parseSessionState(raw: unknown): SessionState | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const record = raw as Record<string, unknown>
   if (record.schemaVersion !== undefined && Number(record.schemaVersion) !== SCHEMA_VERSION) return null
   const sessionsRaw = record.sessions
   if (!sessionsRaw || typeof sessionsRaw !== 'object' || Array.isArray(sessionsRaw)) return null
-  const sessions: Record<string, SessionStateEntry> = {}
+  const sessions: Record<string, SessionEntry> = {}
   for (const [sessionId, value] of Object.entries(sessionsRaw as Record<string, unknown>)) {
     if (!sessionId) continue
     const parsed = parseSessionEntry(value)
@@ -229,15 +217,15 @@ function parseSessionState(raw: unknown): SessionState | null {
 
 /** 写会话状态前清洗：只保留契约字段，非法值给安全默认 */
 function normalizeSessionState(state: SessionState): SessionState {
-  const sessions: Record<string, SessionStateEntry> = {}
+  const sessions: Record<string, SessionEntry> = {}
   for (const [sessionId, entry] of Object.entries(state.sessions)) {
     if (!sessionId || !entry || typeof entry !== 'object') continue
     const handled = Array.isArray(entry.handledMessageIds)
-      ? [...new Set(entry.handledMessageIds.filter((id): id is string => typeof id === 'string'))]
+      ? [...new Set(entry.handledMessageIds.filter((id): id is string => typeof id === 'string' && id.length > 0))]
       : []
     sessions[sessionId] = {
       handledMessageIds: handled,
-      currentPlanId: typeof entry.currentPlanId === 'string' ? entry.currentPlanId : null,
+      currentPlanId: typeof entry.currentPlanId === 'string' && entry.currentPlanId ? entry.currentPlanId : null,
       fingerprinedAt: sanitizeFingerprints(entry.fingerprinedAt),
       updatedAt: Number.isFinite(entry.updatedAt) ? Math.floor(entry.updatedAt) : Date.now(),
     }
@@ -250,7 +238,7 @@ export class PlanStore {
   readonly dir: string
 
   private readonly plansDir: string
-  private readonly legacyDir: string
+  private readonly legacyIndexPath: string
   private readonly indexPath: string
   private readonly sessionStatePath: string
   private readonly errorLog: StoreError[] = []
@@ -261,7 +249,7 @@ export class PlanStore {
   constructor(options: PlanStoreOptions = {}) {
     this.dir = options.dir ?? join(homedir(), '.dsh', 'workplan', 'v10')
     this.plansDir = join(this.dir, PLANS_DIR)
-    this.legacyDir = join(dirname(this.dir), 'v9')
+    this.legacyIndexPath = join(dirname(this.dir), 'v9', PLANS_DIR, INDEX_FILE)
     this.indexPath = join(this.plansDir, INDEX_FILE)
     this.sessionStatePath = join(this.dir, SESSION_STATE_FILE)
   }
@@ -270,11 +258,13 @@ export class PlanStore {
 
   /**
    * 计划列表（含 v9 旧档只读行）。每次调用都对账"索引 ↔ 计划文件"：
-   * 文件为准，索引修正后写回；写回失败会记录并写日志，列表仍返回文件真相。
+   * 文件为准，索引修正后写回；写回失败会记录，列表仍返回文件真相。
    */
   list(): PlanIndexRow[] {
     return this.exclusive(() => {
-      const reconciled = this.reconcileIndex(this.readIndex())
+      const scanned = this.scanPlans()
+      const index = this.readIndex()
+      const reconciled = this.reconcile(index, scanned)
       if (reconciled.changed) this.writeIndex(reconciled.rows)
       const main = reconciled.rows.map((row) => ({ ...row }))
       const legacy = this.listLegacy().filter((row) => !main.some((current) => current.planId === row.planId))
@@ -282,11 +272,13 @@ export class PlanStore {
     })
   }
 
-  /** 读计划：严格校验；不存在报 PLAN_NOT_FOUND，损坏报 STORE_CORRUPT */
+  /** 读计划：严格校验；不存在报 PLAN_NOT_FOUND，损坏报 STORE_CORRUPT；v9 旧档拒绝执行 */
   load(planId: string): Result<Plan, Failure> {
     if (!isSafeId(planId)) return fail(failure('PLAN_NOT_FOUND', `非法计划 id：${planId}`))
     const file = this.planFile(planId)
-    if (!existsSync(file)) return fail(failure('PLAN_NOT_FOUND', `计划 ${planId} 不存在`))
+    if (!existsSync(file)) {
+      return fail(failure('PLAN_NOT_FOUND', `计划 ${planId} 不存在（可能已被删除）`))
+    }
     let text: string
     try {
       text = readFileSync(file, 'utf8')
@@ -298,20 +290,30 @@ export class PlanStore {
     try {
       raw = JSON.parse(text) as unknown
     } catch (error) {
-      return fail(failure('STORE_CORRUPT', `计划 ${planId} 不是合法 JSON：${messageOf(error)}`))
+      return fail(
+        failure('STORE_CORRUPT', `计划 ${planId} 不是合法 JSON：${messageOf(error)}`, {
+          detail: { planId, file },
+        }),
+      )
     }
     // 9.1.0 只执行 v10：v9 旧档走 listLegacy() 只读展示，不允许被当成本次可执行计划
     const parsed = planFromFile(raw, { allowLegacy: false })
-    if (!parsed.ok) this.logOnce(`load:${planId}`, `计划 ${planId} 内容不合规：${parsed.error.message}`, 'plan', planId)
+    if (!parsed.ok) {
+      this.logOnce(`load:${planId}`, `计划 ${planId} 内容不合规：${parsed.error.message}`, 'plan', planId)
+    }
     return parsed
   }
 
   /** 保存计划：原子写 + fsync + 索引更新（索引失败重试一次，仍失败明确返回 STORE_IO） */
   save(plan: Plan): Result<void, Failure> {
-    if (!isSafeId(plan.planId)) return fail(failure('STORE_IO', `非法计划 id：${plan.planId}`, { retryable: false }))
+    if (!isSafeId(plan.planId)) {
+      return fail(failure('STORE_IO', `非法计划 id：${String(plan.planId)}`, { retryable: false }))
+    }
     if (plan.schemaVersion !== SCHEMA_VERSION) {
       return fail(
-        failure('STORE_IO', `计划版本必须是 ${SCHEMA_VERSION}，实际是 ${String(plan.schemaVersion)}`, { retryable: false }),
+        failure('STORE_IO', `计划版本必须是 ${SCHEMA_VERSION}，实际是 ${String(plan.schemaVersion)}`, {
+          retryable: false,
+        }),
       )
     }
     let payload: string
@@ -354,8 +356,8 @@ export class PlanStore {
         this.record('plan', planId, message)
         return fail(failure('STORE_IO', message))
       }
-      // 关键：绝不在"索引缓存为空"时把索引写成空数组。先读盘/重建，再只摘掉这一行。
-      const rows = this.reconcileIndex(this.readIndex()).rows.filter((row) => row.planId !== planId)
+      // 绝不在"索引为空"时把索引写成空数组：先按磁盘扫描，再只摘掉这一行
+      const rows = [...this.scanPlans().values()].filter((row) => row.planId !== planId)
       const written = this.writeIndex(sortRows(rows))
       if (!written.ok) {
         return fail(
@@ -369,7 +371,7 @@ export class PlanStore {
     })
   }
 
-  /** 追加一行事件 JSONL：失败不抛，但会写日志并进内存错误列表（`errors()` 可查） */
+  /** 追加一行事件 JSONL：失败不抛，但会进内存错误列表（errors() 可查） */
   appendEvent(planId: string, event: Record<string, unknown>): void {
     if (!isSafeId(planId)) {
       this.record('event', planId, `事件日志的计划 id 非法，已丢弃：${planId}`)
@@ -381,7 +383,7 @@ export class PlanStore {
       mkdirSync(this.plansDir, { recursive: true })
       fd = openSync(this.eventsFile(planId), 'a')
       writeSync(fd, line)
-      // 事件日志也落盘：断电后还能解释"当时到底发生了什么"
+      // 事件日志也落盘：断电后还能解释当时到底发生了什么
       fsyncSync(fd)
     } catch (error) {
       this.record('event', planId, `事件日志写入失败（计划本身不受影响）：${messageOf(error)}`)
@@ -390,29 +392,28 @@ export class PlanStore {
         try {
           closeSync(fd)
         } catch {
-          // 关闭失败不覆盖上面的原始错误：错误已经在上面记录过
+          // 关闭失败不覆盖上面的原始错误：真正的失败已经记录
         }
       }
     }
   }
 
-  /** 本会话的"当前计划"：优先还活着的，其次最新的；v9 旧档不参选 */
+  /** 本会话"当前计划"：优先还活着的，其次最新的；v9 旧档不参选 */
   latestForSession(sessionId: string): PlanIndexRow | null {
     const rows = this.list().filter((row) => row.legacy !== true && row.sessionId === sessionId)
-    if (rows.length === 0) return null
     const alive = rows.filter((row) => LIVE_STATES.has(row.state))
     // list() 已按 updatedAt 倒序，第一个就是最新的
     return (alive.length > 0 ? alive : rows)[0] ?? null
   }
 
-  /** 本会话所有活着的计划（draft/awaiting-confirm/ready/running/paused/blocked），v9 旧档不参选 */
+  /** 本会话所有活着的计划（draft/awaiting-confirm/ready/running/paused/blocked），v9 不参选 */
   liveForSession(sessionId: string): PlanIndexRow[] {
     return this.list().filter(
       (row) => row.legacy !== true && row.sessionId === sessionId && LIVE_STATES.has(row.state),
     )
   }
 
-  /** 读会话级状态：文件缺失或损坏都返回空结构（不抛错），损坏会写日志并记录 */
+  /** 读会话级状态：文件缺失或损坏都返回空结构（不抛错）；损坏会记录一条可读错误 */
   sessionState(): SessionState {
     const empty = (): SessionState => ({ schemaVersion: SCHEMA_VERSION, sessions: {} })
     if (!existsSync(this.sessionStatePath)) return empty()
@@ -441,7 +442,7 @@ export class PlanStore {
     return parsed
   }
 
-  /** 原子保存会话级状态 */
+  /** 原子保存会话级状态（失败返回 STORE_IO，并记录） */
   saveSessionState(state: SessionState): Result<void, Failure> {
     let payload: string
     try {
@@ -456,14 +457,13 @@ export class PlanStore {
     })
   }
 
-  /** 9.0.0 旧计划（~/.dsh/workplan/v9）：只读展示；索引读不出来就安静跳过并写日志一次 */
+  /** 9.0.0 旧计划（~/.dsh/workplan/v9）：只读展示；索引读不出来就安静跳过并记录一次 */
   listLegacy(): PlanIndexRow[] {
-    const file = join(this.legacyDir, PLANS_DIR, INDEX_FILE)
     // 没有 v9 目录是正常情况（新装机器），不写日志、不算错误
-    if (!existsSync(file)) return []
+    if (!existsSync(this.legacyIndexPath)) return []
     let raw: unknown
     try {
-      raw = JSON.parse(readFileSync(file, 'utf8')) as unknown
+      raw = JSON.parse(readFileSync(this.legacyIndexPath, 'utf8')) as unknown
     } catch (error) {
       this.logOnce('legacy-index', `9.0.0 旧索引读取失败，已跳过旧计划展示：${messageOf(error)}`, 'legacy', null)
       return []
@@ -478,13 +478,15 @@ export class PlanStore {
       return []
     }
     const rows: PlanIndexRow[] = []
+    const seen = new Set<string>()
     for (const item of plansRaw) {
       const row = toIndexRow(item)
-      if (!row) {
+      if (!row || seen.has(row.planId)) {
         // 单行坏掉只跳过这一行，不连累其它旧计划；日志只写一次，避免每次 list 都刷屏
         this.logOnce('legacy-row', '9.0.0 旧索引里有坏行，已跳过该行', 'legacy', null)
         continue
       }
+      seen.add(row.planId)
       rows.push({ ...row, legacy: true })
     }
     return sortRows(rows)
@@ -493,12 +495,11 @@ export class PlanStore {
   /** 从计划文件重建索引（显式调用；失败写日志并记录，不抛错） */
   rebuildIndex(): void {
     this.exclusive(() => {
-      const scanned = this.scanPlans()
-      this.writeIndex(sortRows([...scanned.values()]))
+      this.writeIndex(sortRows([...this.scanPlans().values()]))
     })
   }
 
-  /** 内存里的失败记录（事件日志 / 会话状态 / 索引写失败等），供界面或排查读取 */
+  /** 内存里的失败记录（索引/计划/事件/会话状态/旧档），供界面或排查读取 */
   errors(): StoreError[] {
     return this.errorLog.map((entry) => ({ ...entry }))
   }
@@ -507,30 +508,30 @@ export class PlanStore {
 
   /**
    * 读索引：每次调用都重新读盘（不再有"长期不失效的 indexCache"）。
-   * 结构非法 / 任一字段非法 / 有重复 id → 返回 null，交给调用方按计划文件重建。
+   * rows=null 表示"没有可用索引"；corrupt=true 表示文件存在但坏了（需要重建并写回）。
    */
-  private readIndex(): PlanIndexRow[] | null {
-    if (!existsSync(this.indexPath)) return null
+  private readIndex(): { rows: PlanIndexRow[] | null; corrupt: boolean } {
+    if (!existsSync(this.indexPath)) return { rows: null, corrupt: false }
     let raw: unknown
     try {
       raw = JSON.parse(readFileSync(this.indexPath, 'utf8')) as unknown
     } catch (error) {
       this.logOnce('index-read', `索引文件损坏，改为按计划文件重建：${messageOf(error)}`, 'index', null)
-      return null
+      return { rows: null, corrupt: true }
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       this.logOnce('index-read', '索引文件结构不对，改为按计划文件重建', 'index', null)
-      return null
+      return { rows: null, corrupt: true }
     }
     const body = raw as Record<string, unknown>
     // 兼容没有 version 字段但结构正确的索引；明确是别的版本（例如 9.0.0 的 version:9）就重建
     if (body.version !== undefined && Number(body.version) !== INDEX_VERSION) {
       this.logOnce('index-read', `索引版本不是 ${INDEX_VERSION}，改为按计划文件重建`, 'index', null)
-      return null
+      return { rows: null, corrupt: true }
     }
     if (!Array.isArray(body.plans)) {
       this.logOnce('index-read', '索引缺少 plans 数组，改为按计划文件重建', 'index', null)
-      return null
+      return { rows: null, corrupt: true }
     }
     const rows: PlanIndexRow[] = []
     const seen = new Set<string>()
@@ -538,19 +539,19 @@ export class PlanStore {
       const row = toIndexRow(item)
       if (!row) {
         this.logOnce('index-row', '索引里有不合规的行，改为按计划文件重建', 'index', null)
-        return null
+        return { rows: null, corrupt: true }
       }
       if (seen.has(row.planId)) {
         this.logOnce('index-row', `索引里出现重复计划 ${row.planId}，改为按计划文件重建`, 'index', null)
-        return null
+        return { rows: null, corrupt: true }
       }
       seen.add(row.planId)
       rows.push(row)
     }
-    return rows
+    return { rows, corrupt: false }
   }
 
-  /** 扫描计划目录，按计划文件生成索引行（文件损坏就跳过并写日志，不连累其它计划） */
+  /** 扫描计划目录，按计划文件生成索引行；坏档跳过并记录，不连累其它计划 */
   private scanPlans(): Map<string, PlanIndexRow> {
     const rows = new Map<string, PlanIndexRow>()
     let names: string[]
@@ -587,14 +588,16 @@ export class PlanStore {
     return rows
   }
 
-  /** 对账：索引行换成"计划文件真相"；changed=true 表示索引需要写回（差异、或索引原本不存在/损坏） */
-  private reconcileIndex(cached: PlanIndexRow[] | null): { rows: PlanIndexRow[]; changed: boolean } {
-    const scanned = this.scanPlans()
-    if (cached === null) {
-      // 没有索引（或索引坏了）：按文件重建；文件一个都没有时不必凭空写一个空索引
-      return { rows: sortRows([...scanned.values()]), changed: scanned.size > 0 }
+  /** 对账：索引行换成"计划文件真相"；changed=true 表示需要写回索引 */
+  private reconcile(
+    index: { rows: PlanIndexRow[] | null; corrupt: boolean },
+    scanned: Map<string, PlanIndexRow>,
+  ): { rows: PlanIndexRow[]; changed: boolean } {
+    if (index.rows === null) {
+      // 索引缺失（新装机器）且没有计划：不凭空写空索引；索引损坏则重写成文件真相
+      return { rows: sortRows([...scanned.values()]), changed: index.corrupt || scanned.size > 0 }
     }
-    const previous = new Map(cached.map((row) => [row.planId, row]))
+    const previous = new Map(index.rows.map((row) => [row.planId, row]))
     const rows: PlanIndexRow[] = []
     let changed = false
     for (const [planId, fresh] of scanned) {
@@ -606,15 +609,13 @@ export class PlanStore {
       }
     }
     // 索引里有、磁盘上却没有（已删或文件损坏）：索引行作废
-    for (const old of cached) {
-      if (!scanned.has(old.planId)) changed = true
-    }
+    if (index.rows.length !== scanned.size) changed = true
     return { rows: sortRows(rows), changed }
   }
 
-  /** 保存计划后更新索引：先重新读盘并对账，再只替换自己这一行（绝不整体覆盖旧快照） */
+  /** 保存计划后更新索引：按磁盘重建行集合，再放上计划文件真相（绝不整体覆盖旧快照） */
   private upsertRow(plan: Plan): Result<void, Failure> {
-    const rows = this.reconcileIndex(this.readIndex()).rows.filter((row) => row.planId !== plan.planId)
+    const rows = [...this.scanPlans().values()].filter((row) => row.planId !== plan.planId)
     rows.push(this.rowOf(plan))
     return this.writeIndex(sortRows(rows))
   }
@@ -624,7 +625,7 @@ export class PlanStore {
     const payload = this.indexPayload(rows)
     const first = this.atomicWrite(this.indexPath, payload, '写索引')
     if (first.ok) return ok(undefined)
-    const retried = this.atomicWrite(this.indexPath, payload, '写索引（重试一次）')
+    const retried = this.atomicWrite(this.indexPath, payload, '写索引（已重试一次）')
     if (retried.ok) return ok(undefined)
     const message = `索引写入失败（已重试一次）：${retried.error.message}`
     this.record('index', null, message)
@@ -703,17 +704,17 @@ export class PlanStore {
         try {
           unlinkSync(temp)
         } catch {
-          // 临时文件清理失败不重要：真正的错误是下面要返回的那一个
+          // 临时文件清理失败不重要：真正的错误是要返回的那一个
         }
       }
       return fail(failure('STORE_IO', `${what}失败：${messageOf(error)}`, { retryable: true, detail: { target } }))
     }
-    this.fsyncDir(directory)
+    this.fsyncDirectory(directory)
     return ok(undefined)
   }
 
   /** rename 之后尽力 fsync 目录，让"改名"本身也落盘；个别平台不允许打开目录，只记录不判失败 */
-  private fsyncDir(directory: string): void {
+  private fsyncDirectory(directory: string): void {
     try {
       const fd = openSync(directory, 'r')
       try {
@@ -736,7 +737,7 @@ export class PlanStore {
     }
   }
 
-  /** 同一进程内的写操作互斥：同步临界区不可能被别的同步调用打断，这里再加重入计数防止嵌套死锁 */
+  /** 同一进程内的写操作互斥：同步临界区不会被别的同步调用打断；重入计数防止嵌套死锁 */
   private exclusive<T>(run: () => T): T {
     if (this.lockDepth > 0) return run()
     this.lockDepth += 1
@@ -754,7 +755,7 @@ export class PlanStore {
     this.record(scope, planId, message)
   }
 
-  /** 记录失败：进内存列表 + 写 stderr 日志；日志本身失败也不能影响存储 */
+  /** 记录失败：进内存列表 + 写 stderr；日志本身失败不能反过来影响存储 */
   private record(scope: StoreErrorScope, planId: string | null, message: string): void {
     this.errorLog.push({ at: Date.now(), scope, planId, message })
     if (this.errorLog.length > MAX_ERRORS) this.errorLog.splice(0, this.errorLog.length - MAX_ERRORS)

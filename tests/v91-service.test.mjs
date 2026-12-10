@@ -161,7 +161,7 @@ test('用户写了"先问再做"：问题由模型生成，问完再建计划', 
   const { ctx, prompts, questions } = makeCtx({
     respond: (prompt) => {
       if (prompt.includes('任务会诊器')) return '{"complex":true,"ask":true,"questions":[],"reason":"用户要求先确认"}'
-      if (prompt.includes('补问')) return '{"questions":["这份报告要覆盖哪几天的数据？"]}'
+      if (prompt.includes('补问')) return JSON.stringify({ questions: [{ question: '这份报告要覆盖哪几天的数据？', options: ['上周一到上周五', '上个月', '最近三个月'], recommended: 0 }] })
       return defaultRespond(prompt)
     },
   })
@@ -185,7 +185,7 @@ test('用户不回答：计划停在待确认，0 次派活，run 被拒绝', as
   const { ctx, activations } = makeCtx({
     respond: (prompt) => {
       if (prompt.includes('任务会诊器')) return '{"complex":true,"ask":true,"questions":[],"reason":"信息不足"}'
-      if (prompt.includes('补问')) return '{"questions":["这份报告要覆盖哪几天的数据？"]}'
+      if (prompt.includes('补问')) return JSON.stringify({ questions: [{ question: '这份报告要覆盖哪几天的数据？', options: ['上周一到上周五', '上个月', '最近三个月'], recommended: 0 }] })
       return defaultRespond(prompt)
     },
   })

@@ -1,13 +1,5 @@
-// 总服务（9.1.0 重写）：把"判定 / 拆解 / 存储 / 执行 / 评审 / 账本"接成一条线。
-// 这里是唯一持有运行期状态的地方；工具层只做参数校验与格式化。
-//
-// 与 9.0.0 的根本差别（都是病根修复）：
-//   1. 只处理宿主的"真人消息"（source.kind === 'user'），并按 message.id 持久去重；
-//      目标续跑、子代理消息、系统提醒一律不建计划。
-//   2. 所有建计划入口共用 planTask 一个裁判：同一会话同一任务指纹只允许一份活计划。
-//   3. 判定/意图/问题合并成"一次模型调用"；用户写了"先问再做"是硬闸门。
-//   4. 拆解以模型为主路径，模板只在模型不可用时兜底，并把降级原因写进计划。
-//   5. 重启后从磁盘恢复"当前计划"，提示不会消失。
+// 总服务（9.1.0 第二次全量重写）：把判定/拆解/存储/执行/评审/账本接成一条线。
+// 唯一持有运行期状态的地方；工具层只做参数校验与格式化。
 
 import type { Agent, DshContext, ModelSelection, UserMessage } from './core/dsh-types.js'
 import { extractTextContent } from './core/dsh-types.js'
@@ -40,24 +32,8 @@ import { TriageCache } from './triage/cache.js'
 import { assessTask } from './triage/classify.js'
 import type { TaskAssessment } from './triage/classify.js'
 
-
-/**
- * 校验模型给的一句話概括：出现任务里没有的年份/日期/数字（模型幻觉）就丢弃，
- * 改用任务原文，避免"摘要漂移"污染界面与后续判断。
- */
-function safeIntent(value: string, task: string): string {
-  const clean = value.trim()
-  if (!clean) return oneLine(task, 60)
-  const tokens = clean.match(/\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|\d+(?:\.\d+)?/g) ?? []
-  const flatTask = task.replace(/\s+/g, '')
-  const bad = tokens.some((token) => !flatTask.includes(token.replace(/\s+/g, '')))
-  return bad ? oneLine(task, 60) : clean.slice(0, 80)
-}
-
 export interface WorkplanConfig {
-  /** 收到可能复杂的真人消息时自动会诊（默认开）；关掉后只能手动调工具 */
   autoTrigger?: boolean
-  /** 会诊为复杂且不需要先问时，自动开始执行（默认开） */
   autoRun?: boolean
   cwd?: string
   maxConcurrency?: number
@@ -89,7 +65,7 @@ export interface RunResult {
 export interface StatusView {
   planId: string
   state: PlanState
-  progress: { done: number; total: number; percent: number; ready: number; blocked: number; skipped: number }
+  progress: { done: number; total: number; percent: number; ready: number; blocked: number; waiting: number; skipped: number }
   usage: Plan['usage']
   budget: { maxTokens: number; reserveTokens: number }
   summary: string
@@ -117,7 +93,7 @@ export interface UiPlanRow {
   legacy?: boolean
 }
 
-/** 取最后一条"真人"消息：来源标签必须是 user，缺标签时只接受不像信封的文本 */
+/** 取最后一条"真人"消息：来源标签必须是 user；缺标签时只接受不像信封的文本 */
 export function latestUserMessage(messages: readonly UserMessage[] | undefined): { id: string | null; text: string } | null {
   if (!Array.isArray(messages)) return null
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -134,6 +110,16 @@ export function latestUserMessage(messages: readonly UserMessage[] | undefined):
     return { id: typeof message.id === 'string' ? message.id : null, text }
   }
   return null
+}
+
+/** 校验模型给的一句话概括：出现任务里没有的数字/日期（幻觉）就丢弃，改用任务原文 */
+function safeIntent(value: string, task: string): string {
+  const clean = value.trim()
+  if (!clean) return oneLine(task, 60)
+  const tokens = clean.match(/\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|\d+(?:\.\d+)?/g) ?? []
+  const flatTask = task.replace(/\s+/g, '')
+  const bad = tokens.some((token) => !flatTask.includes(token.replace(/\s+/g, '')))
+  return bad ? oneLine(task, 60) : clean.slice(0, 80)
 }
 
 export class WorkplanService {
@@ -155,13 +141,9 @@ export class WorkplanService {
 
   // ————————————————————————— 启动恢复 —————————————————————————
 
-  /**
-   * 启动恢复：
-   *   - 上次被中断的在途子任务标 skipped，计划标 paused（绝不显示"正在做"）；
-   *   - 把"该会话当前的活计划"重新装进内存，提示不会消失。
-   */
   private recoverInterrupted(): void {
     for (const row of this.store.list()) {
+      if (row.legacy) continue
       const loaded = this.store.load(row.planId)
       if (!loaded.ok) continue
       const plan = loaded.value
@@ -213,6 +195,7 @@ export class WorkplanService {
   }
 
   private markHandled(sessionId: string, messageId: string): void {
+    if (!messageId) return
     this.updateSession(sessionId, (entry) => {
       entry.handledMessageIds.push(messageId)
       if (entry.handledMessageIds.length > 200) entry.handledMessageIds.splice(0, entry.handledMessageIds.length - 200)
@@ -224,14 +207,15 @@ export class WorkplanService {
     const state = this.sessionStateOf(sessionId)
     if (state.currentPlanId) {
       const inMemory = this.active.get(state.currentPlanId)
-      const candidate = inMemory ?? (() => {
-        const loaded = this.store.load(state.currentPlanId as string)
-        return loaded.ok ? loaded.value : null
-      })()
+      let candidate: Plan | null = inMemory ?? null
+      if (!candidate) {
+        const loaded = this.store.load(state.currentPlanId)
+        candidate = loaded.ok ? loaded.value : null
+      }
       if (candidate) {
         if (candidate.state === 'done' || candidate.state === 'cancelled') {
           this.updateSession(sessionId, (entry) => {
-            if (entry.currentPlanId === candidate.planId) entry.currentPlanId = null
+            if (entry.currentPlanId === candidate?.planId) entry.currentPlanId = null
           })
         } else {
           this.active.set(candidate.planId, candidate)
@@ -303,7 +287,6 @@ export class WorkplanService {
     const text = cleanTaskText(message.text).trim()
     if (text.length < 4) return
 
-    // 同一条消息在本进程内只处理一次（跨重启由 handledMessageIds 兜底）
     const seenKey = `${sessionId}::${message.id ?? text.slice(0, 32)}`
     const now = Date.now()
     if (this.seen.has(seenKey) && now - (this.seen.get(seenKey) ?? 0) < 30 * 60 * 1000) return
@@ -312,7 +295,6 @@ export class WorkplanService {
 
     const livePlan = this.currentPlanFor(sessionId)
     if (livePlan) {
-      // 已有活计划：后续真人消息优先当作"对计划的确认/补充"，而不是另建计划
       this.harvestConfirmation(livePlan, text, agent)
       this.markHandled(sessionId, message.id ?? '')
       return
@@ -346,7 +328,6 @@ export class WorkplanService {
       return
     }
 
-    // 需要先问：问题由模型读任务生成；模型给不出来才用中性兜底
     let pendingQuestions: string[] = []
     let finalText = text
     if (assessment.intent.kind === 'ask') {
@@ -382,7 +363,12 @@ export class WorkplanService {
           agent,
           task: text,
           mode: 'auto',
-          assessment: { triage: assessment.triage, intent: { kind: 'ask', questions: questions.map((item) => item.question), reason: assessment.intent.reason, source: assessment.intent.source }, questions, source: assessment.source },
+          assessment: {
+            triage: assessment.triage,
+            intent: { kind: 'ask', questions: pendingQuestions, reason: assessment.intent.reason, source: assessment.intent.source },
+            questions,
+            source: assessment.source,
+          },
           pendingQuestions,
           sourceMessageId: message.id,
           selection,
@@ -413,7 +399,6 @@ export class WorkplanService {
     if (!created.ok || !created.value.plan) return
 
     const plan = created.value.plan
-    // 模型不可用时不自动执行：计划可见、可取消，但绝不拿猜测的钱去跑
     if (this.config.autoRun === false || assessment.source === 'fallback' || pendingQuestions.length > 0) {
       addNote(plan, pendingQuestions.length > 0 ? '等待用户确认，未自动执行' : '已建计划，未自动执行（模型不可用或自动执行被关闭）')
       this.store.save(plan)
@@ -423,7 +408,6 @@ export class WorkplanService {
     this.store.save(plan)
     void this.runPlanFor({ sessionId, planId: plan.planId, agent, mode: 'async' })
   }
-
 
   // ————————————————————————— 吸收用户确认 —————————————————————————
 
@@ -487,7 +471,6 @@ export class WorkplanService {
     const mode = input.mode ?? 'auto'
     const fingerprint = taskFingerprint(text)
 
-    // 同一件事只允许一份活计划（所有入口共用）
     const liveRows = this.store.liveForSession(input.sessionId)
     for (const row of liveRows) {
       const loaded = this.store.load(row.planId)
@@ -536,12 +519,12 @@ export class WorkplanService {
       return ok({ decision: 'skip', triage: assessment.triage, plan: null, strategy: 'none', note: '简单任务：插件不参与执行' })
     }
 
-    // 拆解：本地（清单/大纲/单任务）→ 模型（主路径）→ 模板（模型不可用时兜底）
     const local = decomposeLocal(text)
     let subtasks = local.subtasks
     let strategy = local.strategy
     let intent = shortenPaths(text.replace(/\s+/g, ' ')).slice(0, 60)
     let degradation: string | null = null
+    let warnings: string[] = []
     let planningUsage: ModelCallResult | null = null
 
     if (selection && needsModelPlanning(text, local)) {
@@ -555,7 +538,6 @@ export class WorkplanService {
         planningUsage = answer.value
         let normalized = normalizeModelPayload(safeJsonParse(answer.value.text), text)
         if (!normalized.ok) {
-          // 只自纠一次：把失败原因告诉模型，让它改，而不是整份作废
           const retry = await this.callText(selection, plannerPrompt(text, normalized.error.message), {
             maxTokens: 6_144,
             timeoutMs: this.config.plannerTimeoutMs ?? 60_000,
@@ -568,6 +550,8 @@ export class WorkplanService {
           subtasks = normalized.value.subtasks
           strategy = 'model'
           intent = safeIntent(normalized.value.intent, text)
+          warnings = normalized.value.warnings
+          degradation = null
         } else {
           degradation = `模型拆解未通过（${normalized.error.publicMessage}），已退回本地规则拆解`
         }
@@ -576,6 +560,7 @@ export class WorkplanService {
       }
     }
 
+    if (strategy !== 'model' && degradation === null) degradation = local.degradation
     const plan = createPlan({
       task: text,
       intent,
@@ -600,6 +585,8 @@ export class WorkplanService {
       })
     }
     addNote(plan, `拆解策略：${strategy}；子任务 ${subtasks.length} 个`)
+    for (const note of local.notes) addNote(plan, note)
+    for (const warning of warnings) addNote(plan, warning)
     for (const note of assessAmbiguity(text).notes) addNote(plan, note)
     if (plan.pendingQuestions.length > 0) {
       const moved = setPlanState(plan, 'awaiting-confirm', `等待用户确认 ${plan.pendingQuestions.length} 个问题`)
@@ -663,7 +650,7 @@ export class WorkplanService {
       if (!selection) {
         return ok({ passed: false, score: 0, gaps: ['没有可用的会话模型，无法独立评审'], reason: '模型不可用' })
       }
-      const outcome = await judgeReport(
+      return judgeReport(
         async (prompt) => {
           const answer = await this.callText(selection, prompt, { maxTokens: 4_096, timeoutMs: 60_000, expectJson: true, purpose: 'judge' })
           if (!answer.ok) return fail(answer.error)
@@ -679,7 +666,6 @@ export class WorkplanService {
         },
         { task: plan.task, subtask, report, verify },
       )
-      return outcome
     }
   }
 
@@ -710,11 +696,7 @@ export class WorkplanService {
     const plan = resolved.value
     if (plan.state === 'cancelled') return fail(failure('PLAN_STATE_INVALID', '计划已取消'))
     if (plan.state === 'awaiting-confirm') {
-      return fail(
-        failure('PLAN_NOT_READY', '计划还在等待用户确认', {
-          detail: { questions: plan.pendingQuestions },
-        }),
-      )
+      return fail(failure('PLAN_NOT_READY', '计划还在等待用户确认', { detail: { questions: plan.pendingQuestions } }))
     }
     if (plan.state === 'done') {
       const progress = planProgress(plan)
@@ -826,6 +808,7 @@ export class WorkplanService {
         percent: progress.percent,
         ready: progress.ready,
         blocked: progress.blocked,
+        waiting: progress.waiting,
         skipped: progress.skipped,
       },
       usage: plan.usage,
@@ -895,7 +878,6 @@ export class WorkplanService {
       return ok({ planId: newPlanId, action: 'replan', state: 'draft', note: '已按原任务重新拆解，旧计划取消', newPlanId })
     }
 
-    // resume
     if (plan.state !== 'running') {
       const moved = setPlanState(plan, 'running', '用户要求继续执行')
       if (!moved.ok) return fail(moved.error)
@@ -921,7 +903,6 @@ export class WorkplanService {
     }
   }
 
-  /** 按 childId 精确打断子代理（取消/暂停时用）；同步调用，不等待 */
   private interruptChildren(plan: Plan, agent: Agent | undefined): void {
     const service = this.ctx.get('subagents')
     if (!agent || !service || typeof service.interrupt !== 'function') return
@@ -939,7 +920,6 @@ export class WorkplanService {
 
   // ————————————————————————— 提示与看板 —————————————————————————
 
-  /** 给模型看的一行状态（动态提示上下文；没有计划时返回空字符串，绝不占 token） */
   notice(sessionId: string | undefined): string {
     if (!sessionId) return ''
     const plan = this.currentPlanFor(sessionId)
@@ -948,13 +928,18 @@ export class WorkplanService {
     const progress = planProgress(plan)
     const confirmed = plan.task.includes('【用户补充确认')
     const noAsk = confirmed ? '（用户已确认，不要再问用户）' : ''
+
     if (plan.state === 'awaiting-confirm') {
       const questions = plan.pendingQuestions.slice(0, 2).join('；') || '有信息需要确认'
       return `【工作计划】${plan.planId} 需要先向你确认：${questions}。得到明确答复后再用 dsh_workplan_run 执行。`
     }
     if (plan.state === 'blocked') {
       const blockedIds = plan.subtasks.filter((item) => plan.records[item.id]?.state === 'blocked').map((item) => item.id)
-      return `【工作计划】${plan.planId} 卡住了（${blockedIds.join('、') || '未完成'}）；用 dsh_workplan_status 看原因，用 control resume 重试或 control cancel 取消。`
+      const waitingIds = plan.subtasks.filter((item) => plan.records[item.id]?.state === 'waiting').map((item) => item.id)
+      if (blockedIds.length > 0) {
+        return `【工作计划】${plan.planId} 卡住了（${blockedIds.join('、')}${waitingIds.length > 0 ? `，${waitingIds.length} 个在等上游` : ''}）${noAsk}；用 dsh_workplan_status 看原因，用 control resume 重试或 control cancel 取消。`
+      }
+      return `【工作计划】${plan.planId} 在等上游（${waitingIds.join('、') || '无'}）${noAsk}；用 control resume 重试。`
     }
     if (plan.state === 'paused') {
       return `【工作计划】${plan.planId} 已暂停，进度 ${progress.done}/${progress.total}${noAsk}；用 control(action:"resume") 继续。`
@@ -963,18 +948,22 @@ export class WorkplanService {
       return `【工作计划】${plan.planId} 正在执行，进度 ${progress.done}/${progress.total}${noAsk}；用 dsh_workplan_run(mode:"wait") 等结果，不要重复做同样的活。`
     }
     const next = plan.subtasks.filter((item) => plan.records[item.id]?.state === 'ready').map((item) => item.id)
-    return buildSessionNotice({
-      planId: plan.planId,
-      state: plan.state,
-      next,
-      done: progress.done,
-      total: progress.total,
-    }) + noAsk
+    return (
+      buildSessionNotice({
+        planId: plan.planId,
+        state: plan.state,
+        next,
+        done: progress.done,
+        total: progress.total,
+        ...(progress.blocked > 0 ? { blocked: plan.subtasks.filter((item) => plan.records[item.id]?.state === 'blocked').map((item) => item.id) } : {}),
+      }) + noAsk
+    )
   }
 
   lessons(limit = 8): string[] {
     const lessons: string[] = []
     for (const row of this.store.list().slice(0, 12)) {
+      if (row.legacy) continue
       const loaded = this.store.load(row.planId)
       if (!loaded.ok) continue
       for (const subtask of loaded.value.subtasks) {
@@ -997,7 +986,6 @@ export class WorkplanService {
   }
 
   payload(): { version: string; updatedAt: number; plans: UiPlanRow[]; active: UiPlanRow[] } {
-    // store.list() 已经把 v9 旧档以 legacy:true 合并进来；再调 listLegacy() 会重复展示
     const rows: UiPlanRow[] = this.store.list().map((item) => ({
       planId: item.planId,
       sessionId: item.sessionId,
@@ -1012,12 +1000,7 @@ export class WorkplanService {
       const plan = this.active.get(row.planId)
       return plan ? !['done', 'cancelled'].includes(plan.state) : false
     })
-    return {
-      version: '9.1.0',
-      updatedAt: Date.now(),
-      plans: rows,
-      active,
-    }
+    return { version: '9.1.0', updatedAt: Date.now(), plans: rows, active }
   }
 
   planDetail(planId: string): Plan | null {
@@ -1039,7 +1022,6 @@ export class WorkplanService {
   }
 }
 
-/** 供测试/工具使用的空计划记录工厂（保持单一实现） */
 export const createEmptyRecord = createRecord
 export const schemaVersion = SCHEMA_VERSION
 export const planStatesAreFinished = isFinished

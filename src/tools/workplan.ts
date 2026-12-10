@@ -1,156 +1,282 @@
-// 六个对外工具（9.1.0 重写）：plan / run / status / control / subtask / learn。
+// 六个对外工具（9.1.0 第二次全量重写）：plan / run / status / control / subtask / learn。
 //
-// 设计目标（省 token）：
-//   - 每个工具的说明一句话读完；参数规则写在参数描述里，不重复；
-//   - 返回值只给"下一步要用的字段"，不把整份计划塞回去；
-//   - 身份判定放在每个工具内部（宿主不支持按 agent 过滤注册）。
+// 三条设计原则：
+//   1. 说明一句话读完：参数规则写在参数描述里，不重复；总 schema 有硬上限，省 token；
+//   2. 返回值只给"下一步要用的字段"：不把整份计划塞回上下文，详情看板里看；
+//   3. 身份门禁在 execute 内部：宿主不支持按 agent 过滤注册，所以主代理 5 个、
+//      子任务会话只有 subtask，越权一律返回 NOT_AUTHORIZED。
 
-import type { ToolDefinition } from '../core/dsh-types.js'
+import type { Agent, ToolDefinition, ToolRunContext } from '../core/dsh-types.js'
+import { failure } from '../core/errors.js'
 import type { WorkplanService } from '../service.js'
-import { defineTool, failResult, identityOf, isRootSession, parentSessionOf } from './define.js'
+import { defineTool, failResult, identityOf } from './define.js'
+import type { ToolValue } from './define.js'
 
+type Gate = { ok: true; sessionId: string; agent: Agent } | { ok: false; value: ToolValue }
+
+/** 主代理门禁：建计划/执行/查看/控制/复盘只有真人会话能调 */
+function rootGate(exec: ToolRunContext, action: string): Gate {
+  const identity = identityOf(exec)
+  if (!identity.isRoot || !identity.sessionId || !identity.agent) {
+    return {
+      ok: false,
+      value: failResult(failure('NOT_AUTHORIZED', `${action}只能由主代理调用；子任务会话请用 dsh_workplan_subtask`)),
+    }
+  }
+  return { ok: true, sessionId: identity.sessionId, agent: identity.agent }
+}
+
+/** 子任务门禁：只有带父会话的子任务能上报 */
+function childGate(exec: ToolRunContext): { ok: true; parentSessionId: string } | { ok: false; value: ToolValue } {
+  const identity = identityOf(exec)
+  if (!identity.parentSessionId) {
+    return {
+      ok: false,
+      value: failResult(failure('NOT_AUTHORIZED', '这个工具只有子任务会话能调用；主代理请用 dsh_workplan_plan/run/status/control')),
+    }
+  }
+  return { ok: true, parentSessionId: identity.parentSessionId }
+}
+
+function textArg(args: ToolValue, key: string): string | undefined {
+  const value = args[key]
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+function numberArg(args: ToolValue, key: string, fallback: number): number {
+  const value = args[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function brief(text: string, max: number): string {
+  const clean = text.trim()
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean
+}
+
+/** plan：判断难易 + 拆解；简单任务返回 skip，复杂任务给出可派活的子任务清单 */
 export function createWorkplanPlanTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_plan',
     description: '判断难易并建计划；简单任务返回 skip 不做任何事，复杂任务拆成可独立验收的子任务。',
     properties: {
       task: { type: 'string', description: '用户任务原文（只读，不改写）' },
-      mode: { type: 'string', enum: ['auto', 'force'], description: 'auto：自动判断（默认）；force：跳过判断直接建' },
+      mode: { type: 'string', enum: ['auto', 'force'], description: 'auto 自动判断（默认）/ force 直接建' },
     },
     required: ['task'],
     run: async (args, exec) => {
-      const { sessionId, agent } = identityOf(exec)
-      if (!sessionId || !isRootSession(agent)) return { ok: false, error: { code: 'NOT_AUTHORIZED', message: '只有主代理可以建计划' } }
+      const gate = rootGate(exec, '建计划')
+      if (!gate.ok) return gate.value
+      const mode = args.mode === 'force' ? 'force' : 'auto'
       const result = await service.planTask({
-        sessionId,
-        ...(agent ? { agent } : {}),
-        task: String(args.task ?? ''),
-        mode: args.mode === 'force' ? 'force' : 'auto',
+        sessionId: gate.sessionId,
+        agent: gate.agent,
+        task: textArg(args, 'task') ?? '',
+        mode,
       })
       if (!result.ok) return failResult(result.error)
-      const value = result.value
+      const decision = result.value
+      const triage = {
+        kind: decision.triage.kind,
+        confidence: decision.triage.confidence,
+        reason: brief(decision.triage.reason, 120),
+      }
+      const plan = decision.plan
+      if (!plan) {
+        return { ok: true, decision: decision.decision, triage, note: decision.note }
+      }
       return {
         ok: true,
-        decision: value.decision,
-        note: value.note,
-        planId: value.plan?.planId ?? null,
-        strategy: value.strategy,
-        triage: { kind: value.triage.kind, confidence: value.triage.confidence, reason: value.triage.reason },
-        subtasks: value.plan
-          ? value.plan.subtasks.map((item) => ({ id: item.id, title: item.title, deliverable: item.deliverable, dependsOn: item.dependsOn }))
-          : [],
+        decision: decision.decision,
+        planId: plan.planId,
+        state: plan.state,
+        strategy: decision.strategy,
+        note: decision.note,
+        triage,
+        subtasks: plan.subtasks.map((item) => ({
+          id: item.id,
+          title: item.title,
+          deliverable: item.deliverable,
+          dependsOn: item.dependsOn,
+        })),
+        ...(plan.pendingQuestions.length > 0 ? { pendingQuestions: plan.pendingQuestions.slice(0, 3) } : {}),
       }
     },
   })
 }
 
+/** run：执行计划；wait 等结束（默认），async 后台起跑 */
 export function createWorkplanRunTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_run',
     description: '执行计划（默认等待）；每步机器核验 + 独立评审，不合格返修一次。',
     properties: {
       planId: { type: 'string', description: '计划 id（省略=最新）' },
-      mode: { type: 'string', enum: ['wait', 'async'], description: 'wait：等全部结束（默认）；async：后台执行立即返回' },
+      mode: { type: 'string', enum: ['wait', 'async'], description: 'wait 等结束（默认）/ async 后台' },
     },
     run: async (args, exec) => {
-      const { sessionId, agent } = identityOf(exec)
-      if (!sessionId || !isRootSession(agent)) return { ok: false, error: { code: 'NOT_AUTHORIZED', message: '只有主代理可以执行计划' } }
+      const gate = rootGate(exec, '执行计划')
+      if (!gate.ok) return gate.value
+      const planId = textArg(args, 'planId')
+      const mode = args.mode === 'async' ? 'async' : 'wait'
       const result = await service.runPlanFor({
-        sessionId,
-        ...(agent ? { agent } : {}),
-        ...(typeof args.planId === 'string' && args.planId ? { planId: args.planId } : {}),
-        mode: args.mode === 'async' ? 'async' : 'wait',
+        sessionId: gate.sessionId,
+        agent: gate.agent,
+        ...(planId ? { planId } : {}),
+        mode,
+        // 同步等待时把本次调用的取消信号贯穿进执行（用户中断即刻止损）；
+        // async 是后台任务，靠 control hold/cancel 收口，不跟着单次调用信号陪葬
+        ...(mode === 'wait' && exec.signal ? { signal: exec.signal } : {}),
       })
       if (!result.ok) return failResult(result.error)
-      return { ok: true, ...result.value }
+      const run = result.value
+      return {
+        ok: true,
+        ...(planId ? { planId } : {}),
+        state: run.state,
+        done: run.done,
+        total: run.total,
+        summary: brief(run.summary, 400),
+        ...(run.blocked.length > 0 ? { blocked: run.blocked } : {}),
+      }
     },
   })
 }
 
+/** status：只读快照；下一步就是 next 里的子任务 */
 export function createWorkplanStatusTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_status',
-    description: '只读查看进度、子任务状态与用量。',
+    description: '只读查看进度、子任务状态与下一步。',
     properties: { planId: { type: 'string', description: '计划 id（省略=最新）' } },
     run: (args, exec) => {
-      const { sessionId } = identityOf(exec)
-      if (!sessionId) return { ok: false, error: { code: 'NOT_AUTHORIZED', message: '拿不到会话身份' } }
-      const result = service.status(sessionId, typeof args.planId === 'string' && args.planId ? args.planId : undefined)
+      const gate = rootGate(exec, '查看进度')
+      if (!gate.ok) return gate.value
+      const planId = textArg(args, 'planId')
+      const result = service.status(gate.sessionId, planId)
       if (!result.ok) return failResult(result.error)
-      return { ok: true, ...result.value }
+      const view = result.value
+      return {
+        ok: true,
+        planId: view.planId,
+        state: view.state,
+        progress: {
+          done: view.progress.done,
+          total: view.progress.total,
+          percent: view.progress.percent,
+          ready: view.progress.ready,
+          blocked: view.progress.blocked,
+          skipped: view.progress.skipped,
+        },
+        next: view.next.slice(0, 10),
+        summary: brief(view.summary, 400),
+        ...(view.pendingQuestions.length > 0 ? { pendingQuestions: view.pendingQuestions.slice(0, 3) } : {}),
+        ...(view.degradation ? { degradation: brief(view.degradation, 200) } : {}),
+      }
     },
   })
 }
 
+/** control：暂停/继续/取消/预算/重拆 */
 export function createWorkplanControlTool(service: WorkplanService): ToolDefinition {
+  const actions = ['hold', 'resume', 'cancel', 'budget', 'replan'] as const
+  type Action = (typeof actions)[number]
   return defineTool({
     name: 'dsh_workplan_control',
-    description: '控制：hold 暂停 / resume 继续 / cancel 取消 / budget 预算 / replan 重拆。',
+    description: '暂停 / 继续 / 取消 / 改预算 / 重拆；动作见 action。',
     properties: {
       planId: { type: 'string', description: '计划 id（省略=最新）' },
-      action: { type: 'string', enum: ['hold', 'resume', 'cancel', 'budget', 'replan'], description: '控制动作' },
-      value: { type: 'number', description: '仅 budget：新预算（≥2000）' },
+      action: { type: 'string', enum: [...actions], description: '控制动作' },
+      value: { type: 'number', minimum: 2000, description: '仅 budget：新预算' },
     },
     required: ['action'],
     run: async (args, exec) => {
-      const { sessionId, agent } = identityOf(exec)
-      if (!sessionId || !isRootSession(agent)) return { ok: false, error: { code: 'NOT_AUTHORIZED', message: '只有主代理可以控制计划' } }
-      const action = String(args.action ?? '')
-      if (!['hold', 'resume', 'cancel', 'budget', 'replan'].includes(action)) {
-        return { ok: false, error: { code: 'CONFIG_INVALID', message: '未知的 action' } }
+      const gate = rootGate(exec, '控制计划')
+      if (!gate.ok) return gate.value
+      const action = args.action
+      if (typeof action !== 'string' || !(actions as readonly string[]).includes(action)) {
+        // 枚举已由参数校验拦过，这里只兜底类型收窄
+        return failResult(failure('CONFIG_INVALID', `未知的 action：${String(action)}`))
       }
+      const planId = textArg(args, 'planId')
       const result = await service.control({
-        sessionId,
-        ...(agent ? { agent } : {}),
-        action: action as 'hold' | 'resume' | 'cancel' | 'budget' | 'replan',
-        ...(typeof args.planId === 'string' && args.planId ? { planId: args.planId } : {}),
+        sessionId: gate.sessionId,
+        agent: gate.agent,
+        action: action as Action,
+        ...(planId ? { planId } : {}),
         ...(typeof args.value === 'number' ? { value: args.value } : {}),
       })
       if (!result.ok) return failResult(result.error)
-      return { ok: true, ...result.value }
+      const control = result.value
+      return {
+        ok: true,
+        planId: control.planId,
+        action: control.action,
+        state: control.state,
+        note: brief(control.note, 240),
+        ...(control.newPlanId ? { newPlanId: control.newPlanId } : {}),
+      }
     },
   })
 }
 
+/** subtask：子任务进度与受阻上报（只写一条备注给主代理所在计划） */
 export function createWorkplanSubtaskTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_subtask',
     description: '子任务专用：上报进度或受阻。',
     properties: {
-      action: { type: 'string', enum: ['progress', 'escalate'], description: 'progress 记进度；escalate 上报卡住' },
+      action: { type: 'string', enum: ['progress', 'escalate'], description: 'progress 进度 / escalate 卡住' },
       note: { type: 'string', description: '一句话进度/结论' },
-      question: { type: 'string', description: '仅 escalate：要主代理回答的问题' },
-      options: { type: 'array', items: { type: 'string' }, description: '仅 escalate：可选项（≤3）' },
+      question: { type: 'string', description: '仅 escalate：问什么' },
+      options: { type: 'array', items: { type: 'string' }, description: '仅 escalate：选项' },
     },
     required: ['action'],
     run: (args, exec) => {
-      const { agent } = identityOf(exec)
-      const parent = parentSessionOf(agent)
-      if (!parent) return { ok: false, error: { code: 'NOT_AUTHORIZED', message: '只有子任务可以调用这个工具' } }
-      const action = String(args.action ?? '')
+      const gate = childGate(exec)
+      if (!gate.ok) return gate.value
+      const action = args.action === 'escalate' ? 'escalate' : 'progress'
+
       if (action === 'progress') {
-        service.noteForSession(parent, `子任务进度：${String(args.note ?? '').slice(0, 200)}`)
-        return { ok: true, action, note: '已记录进度；继续完成并在结尾附证据块' }
+        const note = textArg(args, 'note')
+        if (!note) return failResult(failure('CONFIG_INVALID', 'progress 必须写清 note（一句话进度）'))
+        service.noteForSession(gate.parentSessionId, `子任务进度：${brief(note, 200)}`)
+        return { ok: true, action, note: '已记录；继续完成任务，并在最终答复末尾附上任务书要求的证据块' }
       }
-      const question = String(args.question ?? '').trim()
-      if (!question) return { ok: false, error: { code: 'CONFIG_INVALID', message: 'escalate 必须写清 question' } }
-      const options = Array.isArray(args.options) ? args.options.map((item) => String(item)).slice(0, 3) : []
-      service.noteForSession(parent, `子任务受阻：${question.slice(0, 200)}${options.length ? `（可选项：${options.join(' / ')}）` : ''}`)
-      return { ok: true, action, note: '已上报；请停止推进，等待主代理答复后再继续' }
+
+      const question = textArg(args, 'question')
+      if (!question) return failResult(failure('CONFIG_INVALID', 'escalate 必须写清 question（要主代理回答什么）'))
+      const rawOptions = Array.isArray(args.options) ? args.options : []
+      const options = rawOptions
+        .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+        .map((item) => brief(item, 60))
+        .slice(0, 3)
+      service.noteForSession(
+        gate.parentSessionId,
+        `子任务受阻：${brief(question, 200)}${options.length > 0 ? `（可选项：${options.join(' / ')}）` : ''}`,
+      )
+      return { ok: true, action, note: '已上报；停止推进，等待主代理答复后再继续' }
     },
   })
 }
 
+/** learn：历史真实缺口（延迟加载，平时不占上下文） */
 export function createWorkplanLearnTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_learn',
     description: '查看历史计划真实出现过的缺口，避免重复踩坑。',
-    properties: { limit: { type: 'number', description: '条数（默认 8，≤20）' } },
+    properties: { limit: { type: 'number', minimum: 1, maximum: 20, description: '条数（默认 8）' } },
     deferLoading: true,
-    run: (args) => {
-      const limit = Math.max(1, Math.min(20, Math.floor(Number(args.limit) || 8)))
+    run: (args, exec) => {
+      const gate = rootGate(exec, '复盘历史缺口')
+      if (!gate.ok) return gate.value
+      const limit = Math.max(1, Math.min(20, Math.floor(numberArg(args, 'limit', 8))))
       const lessons = service.lessons(limit)
-      return { ok: true, count: lessons.length, lessons, note: lessons.length === 0 ? '还没有历史缺口记录' : '以上是历史真实缺口' }
+      return {
+        ok: true,
+        count: lessons.length,
+        lessons,
+        ...(lessons.length === 0 ? { note: '还没有历史缺口记录' } : {}),
+      }
     },
   })
 }

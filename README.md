@@ -32,8 +32,8 @@
 ## 状态机（非法迁移直接拒绝）
 
 - 计划：`draft → awaiting-confirm / ready → running → paused / blocked / done / cancelled`
-- 子任务：`pending → ready → running → judging → done / repairing / blocked / skipped`
-- 只有 `done` 算完成；`skipped` 不算；`resume` 会把 `blocked/skipped` 复位后重试。
+- 子任务：`pending → ready → running → judging → done / repairing / blocked / skipped`，另有 `waiting`（上游失败在等，不是自身失败）
+- 只有 `done` 算完成；`skipped/waiting/blocked` 都不算；`resume` 先重放旧证据核验，再把剩余 `blocked/waiting/skipped` 复位重试。
 
 ## 证据协议（防"抄模板"）
 
@@ -65,7 +65,7 @@ commands:
 ```bash
 npm run check   # 分层检查 + tsc 严格模式
 npm run build   # src → lib，src/client.ts → client.js
-npm test        # 构建 + 132 项测试
+npm test        # 构建 + 196 项测试
 ```
 
 架构与接口契约见 `docs/9.1.0-architecture.md`；9.0.0 的旧测试归档在 `tests/v9-legacy/`（保留追溯，不再运行）。

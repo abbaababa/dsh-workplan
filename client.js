@@ -1,18 +1,21 @@
 "use strict";
-// dsh-workplan 9.1.0 看板（浏览器端，经典脚本）
+// dsh-workplan 9.1.0 看板（浏览器端，单文件经典脚本）
 //
-// 外观与 9.0.0 保持一致（用户明确要求"外观保持现在这样"）：同样的标题栏、状态卡、
-// 三个数字、计划列表、子任务卡与证据折叠。9.1.0 只重写内部数据层与状态处理，修掉这些病根：
-//   1. skipped 不再被当成"完成/已通过"：只有 done 算完成，skipped 显示"已跳过"且不计入完成数。
-//   2. 计划多出 awaiting-confirm（需要先确认）与 ready（待执行）两态，并展示待确认问题。
-//   3. blocked 显示真实卡住原因（failure.publicMessage / verify.gaps / judge.gaps），最多两条，不刷屏。
-//   4. 评审"通过"时即使模型在 gaps 里写了"无"，也绝不进问题区。
-//   5. 默认隐藏已取消、可一键展开；标题用完整任务原文，不再用被截断的 intent。
-//   6. 接口失败、字段缺失、渲染异常一律降级成"读取失败，可重试"，不整页白屏。
-//   7. legacy 计划（legacy:true）只读展示，暂停/取消按钮禁用。
+// 外观与 9.0.0 / 9.1.0 保持不变（用户明确要求"外观保持现在这样"）：同样的标题栏、状态卡、
+// 三个数字、计划列表、子任务卡与证据折叠。本次只重写"数据层 + 状态处理"，修掉这些病根：
+//   1. skipped 不算完成：只有 done 计入完成数；skipped 显示"已跳过"，绝不显示成"已通过"。
+//   2. 子任务新增 waiting（等待上游）：显示"等待上游"，不计完成，也不按失败染色。
+//   3. 计划 8 态齐全：awaiting-confirm 展示待确认问题，blocked 展示真实卡住原因。
+//   4. 评审"通过"时即使模型把 gaps 写成"无"或别的文字，也绝不进问题区。
+//   5. 默认隐藏已取消计划，可一键展开；当前选中的已取消计划仍然显示。
+//   6. 详情接口两种形态都兼容：{ok, plan} 信封与裸 plan；{ok:false} 按读取失败处理。
+//   7. 接口失败 / 字段缺失 / 渲染异常一律降级成"读取失败，可重试"，绝不整页白屏。
+//   8. legacy 计划（legacy:true）只读展示，暂停 / 取消按钮禁用。
 //
-// 数据：GET /dsh-workplan/v9/plans（列表）、?planId=（详情）；控制：POST /dsh-workplan/v9/control
-// 单文件经典脚本：不引入任何新依赖，React 从 require('react') 取。
+// 数据：GET /dsh-workplan/v9/plans（列表）、/dsh-workplan/v9/plans?planId=（详情）；
+// 控制：POST /dsh-workplan/v9/control?planId=&action=hold|cancel|budget。
+// 不引入任何新依赖：React 从 require('react') 取。
+// ───────────────────────────── 文案（中文/英文） ─────────────────────────────
 const LOCALE = {
     zh: {
         panel: '任务进度',
@@ -46,6 +49,7 @@ const LOCALE = {
         state_unknown: '未知状态',
         st_pending: '等待前置',
         st_ready: '可开工',
+        st_waiting: '等待上游',
         st_running: '正在做',
         st_judging: '核验中',
         st_repairing: '返修中',
@@ -60,6 +64,7 @@ const LOCALE = {
         judge: '评审',
         failure: '问题',
         resumeHint: '要继续执行，请在对话里让助手恢复',
+        waitingHint: '等待上游完成后再继续（不是自身失败）',
         score: '分',
         expand: '查看证据',
         collapse: '收起证据',
@@ -72,6 +77,7 @@ const LOCALE = {
         blockedReason: '卡住原因',
         blockedNoDetail: '已受阻，暂无更细的原因记录',
         legacyReadOnly: '旧版计划（只读），不能暂停或取消',
+        degradation: '降级说明',
     },
     en: {
         panel: 'Task progress',
@@ -105,6 +111,7 @@ const LOCALE = {
         state_unknown: 'Unknown',
         st_pending: 'Waiting',
         st_ready: 'Ready',
+        st_waiting: 'Waiting on upstream',
         st_running: 'Running',
         st_judging: 'Verifying',
         st_repairing: 'Repairing',
@@ -119,6 +126,7 @@ const LOCALE = {
         judge: 'Review',
         failure: 'Issue',
         resumeHint: 'To resume, ask the assistant in the chat',
+        waitingHint: 'Waits for upstream to finish (not its own failure)',
         score: 'pts',
         expand: 'Show evidence',
         collapse: 'Hide evidence',
@@ -131,8 +139,10 @@ const LOCALE = {
         blockedReason: 'Blocked by',
         blockedNoDetail: 'Blocked; no detailed reason recorded',
         legacyReadOnly: 'Legacy plan (read-only), pause and cancel are disabled',
+        degradation: 'Degraded',
     },
 };
+// ───────────────────────────── 样式（与 9.0.0 视觉一致） ─────────────────────────────
 const STYLE_ID = 'dsh-workplan-v9-styles';
 const PANEL_CSS = `
 .wp9-scope, .wp9-scope * { box-sizing: border-box; min-width: 0; }
@@ -248,6 +258,7 @@ const PANEL_CSS = `
 .wp9-subtask[data-state="done"] { border-left-color: var(--wp9-ok); }
 .wp9-subtask[data-state="blocked"] { border-left-color: var(--wp9-bad); }
 .wp9-subtask[data-state="skipped"] { border-left-color: var(--wp9-muted); }
+.wp9-subtask[data-state="waiting"] { border-left-color: var(--wp9-muted); }
 .wp9-subtask[data-state="running"], .wp9-subtask[data-state="judging"], .wp9-subtask[data-state="repairing"], .wp9-subtask[data-state="ready"] { border-left-color: var(--wp9-warn); }
 .wp9-subtask-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wp9-subtask-id { font-size: 11px; font-weight: 700; color: var(--wp9-muted); font-variant-numeric: tabular-nums; }
@@ -278,6 +289,26 @@ const PANEL_CSS = `
 @keyframes wp9-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .wp9-icon { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
 `;
+const THEME_VARIABLES = [
+    '--wp9-text: var(--dsw-alias-label-primary, var(--dsh-text-primary, #101828))',
+    '--wp9-muted: var(--dsw-alias-label-secondary, var(--dsh-text-secondary, #667085))',
+    '--wp9-card: var(--dsw-alias-card-fill, var(--dsh-bg-primary, #ffffff))',
+    '--wp9-bg: var(--dsw-alias-bg-layer-1, var(--dsh-bg-secondary, #f6f7f9))',
+    '--wp9-layer: var(--dsw-alias-bg-layer-2, var(--dsh-bg-tertiary, #eef1f6))',
+    '--wp9-border: var(--dsw-alias-border-l1, var(--dsh-border, rgba(16,24,40,.10)))',
+    '--wp9-hover: var(--dsw-alias-card-fill-hover, var(--dsh-bg-hover, rgba(16,24,40,.05)))',
+    '--wp9-accent: var(--dsw-alias-state-business-primary, var(--dsh-accent, #3b6cf6))',
+    '--wp9-accent-2: var(--dsw-alias-brand-primary, #7aa2ff)',
+    '--wp9-ok: var(--dsw-alias-state-success-primary, #12b76a)',
+    '--wp9-warn: var(--dsw-alias-state-warning-primary, #b7791f)',
+    '--wp9-bad: var(--dsw-alias-state-error-primary, #e5484d)',
+    '--wp9-tint-ok: rgba(18,183,106,.12)',
+    '--wp9-tint-warn: rgba(183,121,31,.14)',
+    '--wp9-tint-busy: rgba(183,121,31,.14)',
+    '--wp9-tint-bad: rgba(229,72,77,.12)',
+    '--wp9-tint-bad-strong: rgba(229,72,77,.38)',
+    '--wp9-tint-accent: rgba(59,108,246,.10)',
+];
 function injectStyles() {
     if (document.getElementById(STYLE_ID))
         return () => { };
@@ -285,32 +316,35 @@ function injectStyles() {
     style.id = STYLE_ID;
     style.textContent = `
 .wp9-scope {
-  ${[
-        '--wp9-text: var(--dsw-alias-label-primary, var(--dsh-text-primary, #101828))',
-        '--wp9-muted: var(--dsw-alias-label-secondary, var(--dsh-text-secondary, #667085))',
-        '--wp9-card: var(--dsw-alias-card-fill, var(--dsh-bg-primary, #ffffff))',
-        '--wp9-bg: var(--dsw-alias-bg-layer-1, var(--dsh-bg-secondary, #f6f7f9))',
-        '--wp9-layer: var(--dsw-alias-bg-layer-2, var(--dsh-bg-tertiary, #eef1f6))',
-        '--wp9-border: var(--dsw-alias-border-l1, var(--dsh-border, rgba(16,24,40,.10)))',
-        '--wp9-hover: var(--dsw-alias-card-fill-hover, var(--dsh-bg-hover, rgba(16,24,40,.05)))',
-        '--wp9-accent: var(--dsw-alias-state-business-primary, var(--dsh-accent, #3b6cf6))',
-        '--wp9-accent-2: var(--dsw-alias-brand-primary, #7aa2ff)',
-        '--wp9-ok: var(--dsw-alias-state-success-primary, #12b76a)',
-        '--wp9-warn: var(--dsw-alias-state-warning-primary, #b7791f)',
-        '--wp9-bad: var(--dsw-alias-state-error-primary, #e5484d)',
-        '--wp9-tint-ok: rgba(18,183,106,.12)',
-        '--wp9-tint-warn: rgba(183,121,31,.14)',
-        '--wp9-tint-busy: rgba(183,121,31,.14)',
-        '--wp9-tint-bad: rgba(229,72,77,.12)',
-        '--wp9-tint-bad-strong: rgba(229,72,77,.38)',
-        '--wp9-tint-accent: rgba(59,108,246,.10)',
-    ].join(';')} }
+  ${THEME_VARIABLES.join(';')} }
 ${PANEL_CSS}`;
     document.head.appendChild(style);
     return () => {
         style.remove();
     };
 }
+// ───────────────────────────── 状态字典 ─────────────────────────────
+const PLAN_STATES = new Set([
+    'draft',
+    'awaiting-confirm',
+    'ready',
+    'running',
+    'paused',
+    'blocked',
+    'done',
+    'cancelled',
+]);
+const SUBTASK_STATES = new Set([
+    'pending',
+    'ready',
+    'waiting',
+    'running',
+    'judging',
+    'repairing',
+    'done',
+    'blocked',
+    'skipped',
+]);
 const STATE_LABEL = {
     draft: 'state_draft',
     'awaiting-confirm': 'state_awaiting',
@@ -325,6 +359,7 @@ const STATE_LABEL = {
 const SUBTASK_LABEL = {
     pending: 'st_pending',
     ready: 'st_ready',
+    waiting: 'st_waiting',
     running: 'st_running',
     judging: 'st_judging',
     repairing: 'st_repairing',
@@ -333,14 +368,25 @@ const SUBTASK_LABEL = {
     skipped: 'st_skipped',
     unknown: 'st_unknown',
 };
-const PLAN_STATES = new Set(['draft', 'awaiting-confirm', 'ready', 'running', 'paused', 'blocked', 'done', 'cancelled']);
-const SUBTASK_STATES = new Set(['pending', 'ready', 'running', 'judging', 'repairing', 'done', 'blocked', 'skipped']);
-/** 暂停有意义的计划状态：已结束/已取消的不给按钮 */
+/** 暂停有意义的计划状态：已结束 / 已取消的不给按钮 */
 const HOLDABLE = new Set(['draft', 'awaiting-confirm', 'ready', 'running', 'paused']);
 /** 取消有意义的计划状态：done / cancelled 是终态 */
 const CANCELLABLE = new Set(['draft', 'awaiting-confirm', 'ready', 'running', 'paused', 'blocked']);
-/** 模型常把"没问题"写成这些词；它们不是缺口，不能当问题展示 */
-const PLACEHOLDERS = new Set(['无', '无问题', '暂无', 'none', 'n/a', 'na', '-', '--', '—', 'nil', 'nothing']);
+/** 模型常把"没问题"写成这些词；它们不是缺口，绝不能当问题展示 */
+const NO_ISSUE_TEXTS = new Set([
+    '无',
+    '无问题',
+    '暂无',
+    'none',
+    'n/a',
+    'na',
+    '-',
+    '--',
+    '—',
+    'nil',
+    'nothing',
+]);
+/** 计划状态到色调：只有 done=ok、blocked=bad，其余进行中=busy，中性与未知=muted */
 function toneOf(state) {
     if (state === 'done')
         return 'ok';
@@ -356,7 +402,7 @@ function toneOf(state) {
     }
     return 'muted';
 }
-/** 列表行左侧小圆点：只区分成功/失败，其余保持中性（与 9.0.0 一致） */
+/** 列表行左侧小圆点：只区分成功 / 失败，其余保持中性（与 9.0.0 一致） */
 function dotColor(state) {
     const tone = toneOf(state);
     if (tone === 'ok')
@@ -365,16 +411,16 @@ function dotColor(state) {
         return 'var(--wp9-bad)';
     return 'var(--wp9-muted)';
 }
-/** 长路径压成文件名：界面上给人看，不展示一长串目录 */
-function shorten(text) {
-    return text.replace(/(?:\/[\w.@+-]+){2,}\/([\w.@+-]+)/g, '$1');
+function planLabelKey(state) {
+    return STATE_LABEL[state] ?? 'state_unknown';
 }
-/** 展示用：压掉长路径，并去掉被截断的半个路径 */
-function shortenDisplay(text) {
-    return shorten(text)
-        .replace(/\/[\w.@+-]*$/, '')
-        .replace(/[：:、，,\s]+$/, '')
-        .trim();
+function subtaskLabelKey(state) {
+    return SUBTASK_LABEL[state] ?? 'st_unknown';
+}
+// ───────────────────────────── 展示辅助 ─────────────────────────────
+/** 长路径压成文件名：界面上给人看，不展示一长串目录 */
+function shortenPath(text) {
+    return text.replace(/(?:\/[\w.@+-]+){2,}\/([\w.@+-]+)/g, '$1');
 }
 function formatTime(value) {
     if (!Number.isFinite(value) || value <= 0)
@@ -383,44 +429,52 @@ function formatTime(value) {
         return new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     }
     catch {
-        // 时间只是辅助信息，格式化失败不能拖垮整个面板
+        // 时间只是辅助信息：格式化失败不能拖垮整个面板
         return '';
     }
 }
 function formatNumber(value) {
+    if (!Number.isFinite(value) || value <= 0)
+        return '0';
     if (value >= 1000000)
         return `${(value / 1000000).toFixed(1)}M`;
     if (value >= 10000)
         return `${Math.round(value / 1000)}k`;
     if (value >= 1000)
         return `${(value / 1000).toFixed(1)}k`;
-    return String(Math.max(0, Math.round(value)));
+    return String(Math.round(value));
 }
-// ── 数据层：接口回来的东西一律当 unknown，逐字段收窄，缺字段绝不让渲染崩 ───────────────
-function asObject(value) {
+// ───────────────────────────── 数据收窄（接口返回一律 unknown） ─────────────────────────────
+function asRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : null;
 }
 function asArray(value) {
     return Array.isArray(value) ? value : [];
 }
-function asString(value) {
+function asText(value) {
     return typeof value === 'string' ? value : '';
 }
 function asNumber(value) {
     const parsed = typeof value === 'number' ? value : Number(value);
     return Number.isFinite(parsed) ? parsed : 0;
 }
-function asBool(value) {
+function asCount(value) {
+    return Math.max(0, Math.floor(asNumber(value)));
+}
+function asFlag(value) {
     return value === true;
 }
-function stringList(input) {
+function textList(value) {
     const out = [];
-    for (const item of asArray(input)) {
-        const text = asString(item).trim();
+    for (const item of asArray(value)) {
+        const text = asText(item).trim();
         if (text)
             out.push(text);
     }
     return out;
+}
+function isDefined(value) {
+    return value !== null;
 }
 function normalizePlanState(value) {
     return PLAN_STATES.has(value) ? value : 'unknown';
@@ -431,17 +485,17 @@ function normalizeSubtaskState(value) {
 function normalizeChecks(input) {
     const out = [];
     for (const item of asArray(input)) {
-        const value = asObject(item);
-        if (!value)
+        const record = asRecord(item);
+        if (!record)
             continue;
-        const id = asString(value['id']).trim();
+        const id = asText(record['id']).trim();
         if (!id)
             continue;
         out.push({
             id,
-            criterion: asString(value['criterion']),
-            result: asString(value['result']),
-            evidence: asString(value['evidence']),
+            criterion: asText(record['criterion']),
+            result: asText(record['result']),
+            evidence: asText(record['evidence']),
         });
     }
     return out;
@@ -449,193 +503,207 @@ function normalizeChecks(input) {
 function normalizeArtifacts(input) {
     const out = [];
     for (const item of asArray(input)) {
-        const value = asObject(item);
-        if (!value)
+        const record = asRecord(item);
+        if (!record)
             continue;
-        const ref = asString(value['ref']).trim();
+        const ref = asText(record['ref']).trim();
         if (!ref)
             continue;
-        out.push({ kind: asString(value['kind']) || 'file', ref });
+        out.push({ kind: asText(record['kind']) || 'file', ref });
     }
     return out;
 }
 function normalizeReport(input) {
-    const value = asObject(input);
-    if (!value)
+    const record = asRecord(input);
+    if (!record)
         return null;
     return {
-        status: asString(value['status']),
-        summary: asString(value['summary']),
-        acceptance: normalizeChecks(value['acceptance']),
-        artifacts: normalizeArtifacts(value['artifacts']),
+        status: asText(record['status']),
+        summary: asText(record['summary']),
+        acceptance: normalizeChecks(record['acceptance']),
+        artifacts: normalizeArtifacts(record['artifacts']),
     };
 }
 function normalizeVerify(input) {
-    const value = asObject(input);
-    if (!value)
+    const record = asRecord(input);
+    if (!record)
         return null;
-    return { passed: asBool(value['passed']), gaps: stringList(value['gaps']) };
+    return { passed: asFlag(record['passed']), gaps: textList(record['gaps']) };
 }
 function normalizeJudge(input) {
-    const value = asObject(input);
-    if (!value)
+    const record = asRecord(input);
+    if (!record)
         return null;
     return {
-        passed: asBool(value['passed']),
-        score: Math.max(0, Math.round(asNumber(value['score']))),
-        gaps: stringList(value['gaps']),
-        reason: asString(value['reason']),
+        passed: asFlag(record['passed']),
+        score: Math.max(0, Math.round(asNumber(record['score']))),
+        gaps: textList(record['gaps']),
+        reason: asText(record['reason']),
     };
 }
 function normalizeFailure(input) {
-    const value = asObject(input);
-    if (!value)
+    const record = asRecord(input);
+    if (!record)
         return null;
-    return { code: asString(value['code']), publicMessage: asString(value['publicMessage']) };
+    return { code: asText(record['code']), publicMessage: asText(record['publicMessage']) };
 }
 function normalizeRecord(input, fallbackId) {
-    const value = asObject(input);
-    if (!value)
+    const record = asRecord(input);
+    if (!record)
         return null;
     return {
-        subtaskId: asString(value['subtaskId']) || fallbackId,
-        state: normalizeSubtaskState(asString(value['state'])),
-        attempts: Math.max(0, Math.floor(asNumber(value['attempts']))),
-        repairs: Math.max(0, Math.floor(asNumber(value['repairs']))),
-        report: normalizeReport(value['report']),
-        verify: normalizeVerify(value['verify']),
-        judge: normalizeJudge(value['judge']),
-        failure: normalizeFailure(value['failure']),
+        subtaskId: asText(record['subtaskId']) || fallbackId,
+        state: normalizeSubtaskState(asText(record['state'])),
+        attempts: asCount(record['attempts']),
+        repairs: asCount(record['repairs']),
+        report: normalizeReport(record['report']),
+        verify: normalizeVerify(record['verify']),
+        judge: normalizeJudge(record['judge']),
+        failure: normalizeFailure(record['failure']),
     };
 }
-function normalizeSubtask(input) {
-    const value = asObject(input);
-    if (!value)
-        return null;
-    const id = asString(value['id']).trim();
-    if (!id)
-        return null;
-    const acceptance = [];
-    for (const item of asArray(value['acceptance'])) {
-        const entry = asObject(item);
-        if (!entry)
-            continue;
-        const checkId = asString(entry['id']).trim();
-        if (!checkId)
-            continue;
-        acceptance.push({ id: checkId, text: asString(entry['text']) });
-    }
-    return {
-        id,
-        title: asString(value['title']) || id,
-        goal: asString(value['goal']),
-        deliverable: asString(value['deliverable']),
-        dependsOn: stringList(value['dependsOn']),
-        acceptance,
-        kind: asString(value['kind']),
-        readOnly: asBool(value['readOnly']),
-    };
-}
-function normalizePlanRow(input) {
-    const value = asObject(input);
-    if (!value)
-        return null;
-    const planId = asString(value['planId']).trim();
-    if (!planId)
-        return null;
-    return {
-        planId,
-        sessionId: typeof value['sessionId'] === 'string' ? value['sessionId'] : null,
-        task: asString(value['task']),
-        state: normalizePlanState(asString(value['state'])),
-        done: Math.max(0, Math.floor(asNumber(value['done']))),
-        total: Math.max(0, Math.floor(asNumber(value['total']))),
-        updatedAt: asNumber(value['updatedAt']),
-        legacy: asBool(value['legacy']),
-    };
-}
-function normalizePlanRows(input) {
+function normalizeSubtasks(input) {
     const out = [];
     for (const item of asArray(input)) {
-        const row = normalizePlanRow(item);
-        if (row)
-            out.push(row);
+        const record = asRecord(item);
+        if (!record)
+            continue;
+        const id = asText(record['id']).trim();
+        if (!id)
+            continue;
+        const acceptance = [];
+        for (const rawCheck of asArray(record['acceptance'])) {
+            const check = asRecord(rawCheck);
+            if (!check)
+                continue;
+            const checkId = asText(check['id']).trim();
+            if (!checkId)
+                continue;
+            acceptance.push({ id: checkId, text: asText(check['text']) });
+        }
+        out.push({
+            id,
+            title: asText(record['title']) || id,
+            goal: asText(record['goal']),
+            deliverable: asText(record['deliverable']),
+            dependsOn: textList(record['dependsOn']),
+            acceptance,
+            kind: asText(record['kind']),
+            readOnly: asFlag(record['readOnly']),
+        });
     }
     return out;
 }
-/** 列表接口：结构不对就返回 null（界面显示"读取失败，可重试"，绝不拿半个 payload 去渲染） */
-function normalizePayload(input) {
-    const value = asObject(input);
-    if (!value)
+function normalizePlanRow(input) {
+    const record = asRecord(input);
+    if (!record)
         return null;
-    const rawPlans = value['plans'];
+    const planId = asText(record['planId']).trim();
+    if (!planId)
+        return null;
+    return {
+        planId,
+        sessionId: typeof record['sessionId'] === 'string' ? record['sessionId'] : null,
+        task: asText(record['task']),
+        state: normalizePlanState(asText(record['state'])),
+        done: asCount(record['done']),
+        total: asCount(record['total']),
+        updatedAt: asNumber(record['updatedAt']),
+        // 后端 UiPlanRow 的 legacy 是可选字段：缺省即"不是旧档"
+        legacy: asFlag(record['legacy']),
+    };
+}
+function normalizePlanRows(input) {
+    return asArray(input)
+        .map(normalizePlanRow)
+        .filter(isDefined);
+}
+/**
+ * 列表接口：结构不对就返回 null（界面显示"读取失败，可重试"，绝不拿半个 payload 去渲染）。
+ * 空数组是合法的；有数据但一行都认不出来，说明字段整体错位了，按失败处理。
+ */
+function normalizeListPayload(input) {
+    const record = asRecord(input);
+    if (!record)
+        return null;
+    if (record['ok'] === false)
+        return null;
+    const rawPlans = record['plans'];
     if (!Array.isArray(rawPlans))
         return null;
     const plans = normalizePlanRows(rawPlans);
-    // 有数据但一行都认不出来，说明字段全错位了，按失败处理
     if (rawPlans.length > 0 && plans.length === 0)
         return null;
     return {
-        ok: value['ok'] !== false,
-        version: asString(value['version']),
-        updatedAt: asNumber(value['updatedAt']),
+        ok: true,
+        version: asText(record['version']),
+        updatedAt: asNumber(record['updatedAt']),
         plans,
-        active: normalizePlanRows(value['active']),
+        active: normalizePlanRows(record['active']),
     };
 }
-/** 详情接口：subtasks 不是数组就算结构不对 */
-function normalizeDetail(input) {
-    const value = asObject(input);
-    if (!value)
+/** 详情：subtasks 必须是数组、planId 必须有，否则结构不对 */
+function normalizePlanDetail(input) {
+    const record = asRecord(input);
+    if (!record)
         return null;
-    const planId = asString(value['planId']).trim();
+    const planId = asText(record['planId']).trim();
     if (!planId)
         return null;
-    const rawSubtasks = value['subtasks'];
-    if (!Array.isArray(rawSubtasks))
+    if (!Array.isArray(record['subtasks']))
         return null;
-    const subtasks = [];
-    for (const item of rawSubtasks) {
-        const subtask = normalizeSubtask(item);
-        if (subtask)
-            subtasks.push(subtask);
-    }
     const records = {};
-    const rawRecords = asObject(value['records']);
+    const rawRecords = asRecord(record['records']);
     if (rawRecords) {
         for (const [key, entry] of Object.entries(rawRecords)) {
-            const record = normalizeRecord(entry, key);
-            if (record)
-                records[key] = record;
+            const normalized = normalizeRecord(entry, key);
+            if (normalized)
+                records[key] = normalized;
         }
     }
-    const budget = asObject(value['budget']);
-    const usage = asObject(value['usage']);
+    const budget = asRecord(record['budget']);
+    const usage = asRecord(record['usage']);
     return {
         planId,
-        task: asString(value['task']),
-        taskSummary: asString(value['taskSummary']),
-        intent: asString(value['intent']),
-        state: normalizePlanState(asString(value['state'])),
-        subtasks,
+        task: asText(record['task']),
+        taskSummary: asText(record['taskSummary']),
+        intent: asText(record['intent']),
+        state: normalizePlanState(asText(record['state'])),
+        subtasks: normalizeSubtasks(record['subtasks']),
         records,
-        pendingQuestions: stringList(value['pendingQuestions']),
+        pendingQuestions: textList(record['pendingQuestions']),
         budget: {
-            maxTokens: Math.max(0, Math.floor(asNumber(budget?.['maxTokens']))),
-            reserveTokens: Math.max(0, Math.floor(asNumber(budget?.['reserveTokens']))),
+            maxTokens: asCount(budget?.['maxTokens']),
+            reserveTokens: asCount(budget?.['reserveTokens']),
         },
         usage: {
-            requests: Math.max(0, Math.floor(asNumber(usage?.['requests']))),
-            inputTokens: Math.max(0, Math.floor(asNumber(usage?.['inputTokens']))),
-            outputTokens: Math.max(0, Math.floor(asNumber(usage?.['outputTokens']))),
-            cacheReadTokens: Math.max(0, Math.floor(asNumber(usage?.['cacheReadTokens']))),
-            cacheWriteTokens: Math.max(0, Math.floor(asNumber(usage?.['cacheWriteTokens']))),
-            estimatedTokens: Math.max(0, Math.floor(asNumber(usage?.['estimatedTokens']))),
+            requests: asCount(usage?.['requests']),
+            inputTokens: asCount(usage?.['inputTokens']),
+            outputTokens: asCount(usage?.['outputTokens']),
+            cacheReadTokens: asCount(usage?.['cacheReadTokens']),
+            cacheWriteTokens: asCount(usage?.['cacheWriteTokens']),
+            estimatedTokens: asCount(usage?.['estimatedTokens']),
         },
-        legacy: asBool(value['legacy']),
+        degradation: asText(record['degradation']),
+        legacy: asFlag(record['legacy']),
     };
 }
-/** 只有 done 算完成；skipped / blocked 一律不算（9.0.0 的假完成病根） */
+/**
+ * 详情接口两种形态都兼容：
+ *   { ok: true, plan: {...} }  ← 后端实际返回
+ *   {...}                       ← 裸 plan（测试与服务端渲染直接传对象时）
+ * { ok:false } 或结构不对 → null（界面按读取失败处理，不假装成功）
+ */
+function detailFromEnvelope(input) {
+    const outer = asRecord(input);
+    if (!outer)
+        return null;
+    if (outer['ok'] === false)
+        return null;
+    const nested = asRecord(outer['plan']);
+    return normalizePlanDetail(nested ?? input);
+}
+/** 只有 done 算完成；skipped / waiting / blocked 一律不算（9.0.0 的假完成病根） */
 function countsOf(plan) {
     let done = 0;
     let skipped = 0;
@@ -651,50 +719,107 @@ function countsOf(plan) {
     }
     return { done, total: plan.subtasks.length, skipped, blocked };
 }
-/** 一条记录的问题：先 failure.publicMessage，再未通过核验的缺口，再未通过评审的缺口 */
-function realIssues(record) {
+/**
+ * 一条记录真正的问题：
+ *   先 failure.publicMessage，再"未通过"核验的缺口，再"未通过"评审的缺口。
+ * 已通过时它们写的 gaps（包括"无"）一律不算问题；waiting / skipped 不是失败，也不展示问题。
+ */
+function issuesOf(state, record) {
     if (!record)
+        return [];
+    if (state === 'waiting' || state === 'skipped')
         return [];
     const out = [];
     const push = (value) => {
         const text = value.trim();
         if (!text)
             return;
-        if (PLACEHOLDERS.has(text.toLowerCase()))
+        if (NO_ISSUE_TEXTS.has(text.toLowerCase()))
             return;
         if (!out.includes(text))
             out.push(text);
     };
-    const failure = record.failure;
-    if (failure)
-        push(failure.publicMessage);
-    // 评审/核验"通过"时它们写的 gaps 一律不算问题（9.0.0 会把"无"显示成问题）
-    const verify = record.verify;
-    if (verify && !verify.passed) {
-        for (const gap of verify.gaps)
+    if (record.failure)
+        push(record.failure.publicMessage);
+    if (record.verify && !record.verify.passed) {
+        for (const gap of record.verify.gaps)
             push(gap);
     }
-    const judge = record.judge;
-    if (judge && !judge.passed) {
-        for (const gap of judge.gaps)
+    if (record.judge && !record.judge.passed) {
+        for (const gap of record.judge.gaps)
             push(gap);
     }
     return out;
 }
-/** 计划级"卡在哪"：只收集受阻子任务的原因，去重后由界面截断展示（不刷屏） */
+/** 计划级"卡在哪"：只收集受阻子任务（blocked）的原因，去重后由界面截断展示 */
 function planIssues(plan) {
     const out = [];
     for (const subtask of plan.subtasks) {
         const record = plan.records[subtask.id];
         if (!record || record.state !== 'blocked')
             continue;
-        for (const issue of realIssues(record)) {
+        for (const issue of issuesOf(record.state, record)) {
             if (!out.includes(issue))
                 out.push(issue);
         }
     }
     return out;
 }
+/**
+ * 当前看哪张计划：先看用户手动选的（还存在于列表里），再按"活着的优先"排序，
+ * 最后才轮到已完成 / 已取消——终态计划不霸占"当前计划"位。
+ */
+function pickActiveId(plans, activeRows, selected) {
+    if (selected && plans.some((row) => row.planId === selected))
+        return selected;
+    const priority = ['running', 'awaiting-confirm', 'ready', 'paused', 'blocked', 'draft'];
+    for (const state of priority) {
+        const found = plans.find((row) => row.state === state);
+        if (found)
+            return found.planId;
+    }
+    const activeIds = new Set(activeRows.map((row) => row.planId));
+    const byActive = plans.find((row) => activeIds.has(row.planId));
+    if (byActive)
+        return byActive.planId;
+    const liveRow = plans.find((row) => row.state !== 'done' && row.state !== 'cancelled');
+    if (liveRow)
+        return liveRow.planId;
+    const nonCancelled = plans.find((row) => row.state !== 'cancelled');
+    return nonCancelled?.planId ?? plans[0]?.planId ?? null;
+}
+// ───────────────────────────── 接口 ─────────────────────────────
+const PLANS_ENDPOINT = '/dsh-workplan/v9/plans';
+const CONTROL_ENDPOINT = '/dsh-workplan/v9/control';
+const POLL_MS = 5000;
+function requestJson(url) {
+    return fetch(url, { headers: { accept: 'application/json' } }).then((response) => {
+        if (!response.ok)
+            return Promise.reject(new Error(`HTTP ${response.status}`));
+        return response.json();
+    });
+}
+/** 控制接口 URL：hold / cancel / budget（budget 需要 value） */
+function controlUrl(planId, action, value) {
+    const params = new URLSearchParams({ planId, action });
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        params.set('value', String(Math.max(0, Math.round(value))));
+    }
+    return `${CONTROL_ENDPOINT}?${params.toString()}`;
+}
+/**
+ * 发控制请求。看板只做"尽力而为"：控制失败不打断页面，下一轮轮询会让用户看到真实状态。
+ * 返回 Promise 只是为了测试能等到请求真正发出，界面上按 fire-and-forget 调用。
+ */
+function submitControl(planId, action, value) {
+    return fetch(controlUrl(planId, action, value), { method: 'POST', headers: { accept: 'application/json' } })
+        .then(() => undefined)
+        .catch(() => {
+        // 吞掉的原因：这里没有错误展示位，且下一轮轮询（5s）会显示真实状态；用户可再点一次
+        return undefined;
+    });
+}
+// ───────────────────────────── 模块注册与界面 ─────────────────────────────
 window.__ModuleLoader__?.load({
     id: 'dsh-workplan',
     factory(require) {
@@ -704,90 +829,118 @@ window.__ModuleLoader__?.load({
         const useEffect = React.useEffect;
         const useMemo = React.useMemo;
         const useCallback = React.useCallback;
+        const useRef = React.useRef;
+        // —— 图标（纯 SVG，不依赖外部资源） ——
         function IconRefresh() {
-            return h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' }), h('path', { d: 'M21 3v6h-6' }));
+            return h('svg', {
+                width: 17,
+                height: 17,
+                viewBox: '0 0 24 24',
+                fill: 'none',
+                stroke: 'currentColor',
+                strokeWidth: 2,
+                strokeLinecap: 'round',
+                strokeLinejoin: 'round',
+            }, h('path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' }), h('path', { d: 'M21 3v6h-6' }));
         }
         function IconLogo() {
-            return h('svg', { width: 19, height: 19, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('path', { d: 'M4 7h9M4 12h16M4 17h6' }), h('circle', { cx: 17.5, cy: 7, r: 2 }), h('circle', { cx: 13.5, cy: 17, r: 2 }));
+            return h('svg', {
+                width: 19,
+                height: 19,
+                viewBox: '0 0 24 24',
+                fill: 'none',
+                stroke: 'currentColor',
+                strokeWidth: 2,
+                strokeLinecap: 'round',
+                strokeLinejoin: 'round',
+            }, h('path', { d: 'M4 7h9M4 12h16M4 17h6' }), h('circle', { cx: 17.5, cy: 7, r: 2 }), h('circle', { cx: 13.5, cy: 17, r: 2 }));
         }
-        function usePayload() {
+        // —— 数据 hooks：列表 5s 轮询；详情随选中计划轮询 ——
+        function usePlanList() {
             const [data, setData] = useState(null);
-            const [error, setError] = useState(false);
+            const [failed, setFailed] = useState(false);
+            const inFlight = useRef(false);
+            const alive = useRef(true);
             const load = useCallback(() => {
-                fetch('/dsh-workplan/v9/plans', { headers: { accept: 'application/json' } })
-                    .then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
-                    .then((value) => {
-                    const payload = normalizePayload(value);
+                // 上一次请求还没回来就跳过这一次：慢网络下不堆积请求
+                if (inFlight.current)
+                    return;
+                inFlight.current = true;
+                requestJson(PLANS_ENDPOINT)
+                    .then((raw) => {
+                    if (!alive.current)
+                        return;
+                    const payload = normalizeListPayload(raw);
                     if (!payload) {
-                        setError(true);
+                        setFailed(true);
                         return;
                     }
                     setData(payload);
-                    setError(false);
+                    setFailed(false);
                 })
-                    .catch(() => setError(true));
+                    .catch(() => {
+                    if (!alive.current)
+                        return;
+                    setFailed(true);
+                })
+                    .finally(() => {
+                    inFlight.current = false;
+                });
             }, []);
             useEffect(() => {
+                alive.current = true;
                 load();
-                const timer = setInterval(load, 5000);
-                return () => clearInterval(timer);
+                const timer = setInterval(load, POLL_MS);
+                return () => {
+                    alive.current = false;
+                    clearInterval(timer);
+                };
             }, [load]);
-            return { data, error, load };
+            return { data, failed, reload: load };
         }
-        function useDetail(planId) {
+        function usePlanDetail(planId) {
             const [detail, setDetail] = useState(null);
-            const [error, setError] = useState(false);
-            const [tick, setTick] = useState(0);
-            const reload = useCallback(() => setTick((value) => value + 1), []);
+            const [failed, setFailed] = useState(false);
+            const [attempt, setAttempt] = useState(0);
+            const retry = useCallback(() => setAttempt((value) => value + 1), []);
             useEffect(() => {
                 if (!planId) {
                     setDetail(null);
-                    setError(false);
+                    setFailed(false);
                     return;
                 }
-                let cancelled = false;
+                let alive = true;
                 const load = () => {
-                    fetch(`/dsh-workplan/v9/plans?planId=${encodeURIComponent(planId)}`, { headers: { accept: 'application/json' } })
-                        .then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
-                        .then((value) => {
-                        if (cancelled)
+                    requestJson(`${PLANS_ENDPOINT}?planId=${encodeURIComponent(planId)}`)
+                        .then((raw) => {
+                        if (!alive)
                             return;
-                        const envelope = asObject(value);
-                        const plan = normalizeDetail(envelope ? envelope['plan'] : null);
-                        if (plan) {
-                            setDetail(plan);
-                            setError(false);
-                        }
-                        else {
+                        const plan = detailFromEnvelope(raw);
+                        if (!plan) {
                             setDetail(null);
-                            setError(true);
+                            setFailed(true);
+                            return;
                         }
+                        setDetail(plan);
+                        setFailed(false);
                     })
                         .catch(() => {
-                        if (cancelled)
+                        if (!alive)
                             return;
                         setDetail(null);
-                        setError(true);
+                        setFailed(true);
                     });
                 };
                 load();
-                const timer = setInterval(load, 5000);
+                const timer = setInterval(load, POLL_MS);
                 return () => {
-                    cancelled = true;
+                    alive = false;
                     clearInterval(timer);
                 };
-            }, [planId, tick]);
-            return { detail, error, reload };
+            }, [planId, attempt]);
+            return { detail, failed, retry };
         }
-        /** 控制接口：hold / cancel / budget（budget 需要 value） */
-        function submitAction(planId, action, value) {
-            const params = new URLSearchParams({ planId, action });
-            if (typeof value === 'number' && Number.isFinite(value))
-                params.set('value', String(value));
-            fetch(`/dsh-workplan/v9/control?${params.toString()}`, { method: 'POST', headers: { accept: 'application/json' } }).catch(() => {
-                // 控制失败不打断看板：下一轮轮询会显示真实状态，用户可再点一次
-            });
-        }
+        // —— 展示组件（纯数据进、DOM 出，便于无浏览器环境做渲染校验） ——
         function Pill(props) {
             const tone = props.tone ?? 'muted';
             return h('span', { className: 'wp9-pill', 'data-tone': tone }, tone === 'muted' ? null : h('i', { className: 'wp9-dot' }), props.text);
@@ -795,8 +948,8 @@ window.__ModuleLoader__?.load({
         function Kpi(props) {
             return h('div', { className: 'wp9-kpi' }, h('span', { className: 'wp9-kpi-label' }, props.label), h('span', { className: 'wp9-kpi-value' }, props.value), h('span', { className: 'wp9-kpi-hint' }, props.hint));
         }
-        function PlanRowView(props) {
-            const { plan, selected, counts, onSelect, t } = props;
+        function PlanRowItem(props) {
+            const { plan, selected, done, total, onSelect, t } = props;
             return h('button', {
                 type: 'button',
                 className: 'wp9-plan-row',
@@ -804,22 +957,29 @@ window.__ModuleLoader__?.load({
                 'data-legacy': String(plan.legacy),
                 title: plan.task || plan.planId,
                 onClick: () => onSelect(plan.planId),
-            }, h('i', { className: 'wp9-dot', style: { color: dotColor(plan.state) } }), h('span', { className: 'wp9-plan-name', style: plan.state === 'cancelled' ? { opacity: 0.55 } : undefined }, 
-            // 标题用完整任务原文；超长时由 CSS 省略号处理，不再提前截断内容
-            plan.task.trim() || plan.planId), h('span', { className: 'wp9-plan-frac' }, `${counts.done}/${counts.total}`), h(Pill, { text: t(STATE_LABEL[plan.state] ?? 'state_unknown'), tone: toneOf(plan.state) }));
+            }, h('i', { className: 'wp9-dot', style: { color: dotColor(plan.state) } }), h('span', { className: 'wp9-plan-name', style: plan.state === 'cancelled' ? { opacity: 0.55 } : null }, 
+            // 标题用完整任务原文；超长时交给 CSS 省略号，不再提前截断内容
+            plan.task.trim() || plan.planId), h('span', { className: 'wp9-plan-frac' }, `${done}/${total}`), h(Pill, { text: t(planLabelKey(plan.state)), tone: toneOf(plan.state) }));
         }
         function SubtaskCard(props) {
             const { subtask, record, t } = props;
-            const state = record?.state ?? 'pending';
-            const issues = realIssues(record);
-            const checks = record?.report?.acceptance ?? [];
-            const judge = record?.judge ?? null;
             const [open, setOpen] = useState(false);
-            // 已跳过的子任务即使带着评审记录，也不展示"✓ 通过"，否则看起来像完成
-            const showJudge = judge !== null && state !== 'skipped';
-            const hasDetail = checks.length > 0 || issues.length > 0 || showJudge;
+            const state = record?.state ?? 'pending';
+            const issues = issuesOf(state, record ?? null);
+            const checks = record?.report?.acceptance ?? [];
             const summary = record?.report?.summary ?? '';
-            return h('article', { className: 'wp9-subtask', 'data-state': state }, h('div', { className: 'wp9-subtask-head' }, h('span', { className: 'wp9-subtask-id' }, subtask.id), h('span', { className: 'wp9-subtask-title' }, subtask.title), h(Pill, { text: t(SUBTASK_LABEL[state] ?? 'st_unknown'), tone: toneOf(state) })), h('div', { className: 'wp9-subtask-meta' }, `${t('deliverable')}：${shorten(subtask.deliverable)}`, subtask.dependsOn.length > 0 ? ` · ${t('depends')}：${subtask.dependsOn.join('、')}` : '', subtask.readOnly ? ` · ${t('readOnly')}` : ''), summary ? h('div', { className: 'wp9-subtask-summary' }, summary) : null, issues.length > 0 ? h('div', { className: 'wp9-note', 'data-tone': 'bad' }, `${t('failure')}：${issues.slice(0, 2).join('；')}`) : null, showJudge && judge
+            const judge = record?.judge ?? null;
+            // 已跳过 / 等待上游即使带着评审记录，也不展示"✓ 通过"：那会看起来像完成
+            const showJudge = judge !== null && state !== 'skipped' && state !== 'waiting';
+            const hasDetail = checks.length > 0 || issues.length > 0 || showJudge;
+            const meta = [
+                subtask.deliverable ? `${t('deliverable')}：${shortenPath(subtask.deliverable)}` : '',
+                subtask.dependsOn.length > 0 ? `${t('depends')}：${subtask.dependsOn.join('、')}` : '',
+                subtask.readOnly ? t('readOnly') : '',
+            ].filter((part) => part.length > 0);
+            return h('article', { className: 'wp9-subtask', 'data-state': state }, h('div', { className: 'wp9-subtask-head' }, h('span', { className: 'wp9-subtask-id' }, subtask.id), h('span', { className: 'wp9-subtask-title' }, subtask.title), h(Pill, { text: t(subtaskLabelKey(state)), tone: toneOf(state) })), meta.length > 0 ? h('div', { className: 'wp9-subtask-meta' }, meta.join(' · ')) : null, summary ? h('div', { className: 'wp9-subtask-summary' }, summary) : null, state === 'waiting' ? h('div', { className: 'wp9-note' }, t('waitingHint')) : null, issues.length > 0
+                ? h('div', { className: 'wp9-note', 'data-tone': 'bad' }, `${t('failure')}：${issues.slice(0, 2).join('；')}`)
+                : null, showJudge && judge
                 ? h('div', { className: 'wp9-note' }, `${t('judge')}：${judge.passed ? '✓' : '✗'} ${judge.score} ${t('score')}${judge.reason ? ` · ${judge.reason}` : ''}`)
                 : null, hasDetail
                 ? h('button', { type: 'button', className: 'wp9-link', onClick: () => setOpen(!open) }, `${open ? t('collapse') : t('expand')}${checks.length > 0 ? ` · ${checks.length}` : ''} ${open ? '▴' : '▾'}`)
@@ -827,20 +987,23 @@ window.__ModuleLoader__?.load({
                 ? h('div', { className: 'wp9-evidence' }, ...checks.map((check) => h('div', { className: 'wp9-check', key: check.id }, h('span', { className: 'wp9-check-id' }, check.id), h('span', { className: 'wp9-check-body' }, h('em', null, `${check.result === 'pass' ? '✓' : check.result === 'fail' ? '✗' : '?'} `), check.evidence || '—'))))
                 : null);
         }
-        // 纯展示组件：只吃数据、不自己取数，便于在没有浏览器的环境里做渲染校验。
         function DashboardView(props) {
-            const { data, detail, activeId, t, onSelect, onRefresh, onHold, onCancel, showCancelled, onToggleCancelled } = props;
-            const plans = normalizePlanRows(data?.plans);
-            const normalized = detail ? normalizeDetail(detail) : null;
+            const { t, activeId, onSelect, onRefresh, onHold, onCancel, showCancelled, onToggleCancelled } = props;
+            // 传进来的可能是已归一化的数据，也可能是原始 payload：这里统一再收窄一次，缺字段绝不崩
+            const payload = normalizeListPayload(props.data);
+            const plans = payload?.plans ?? [];
+            const dataError = props.dataError === true || (props.data !== null && payload === null);
+            const detailProvided = props.detail !== null && props.detail !== undefined;
+            const normalizedDetail = detailProvided ? detailFromEnvelope(props.detail) : null;
+            const plan = normalizedDetail !== null && activeId !== null && normalizedDetail.planId === activeId ? normalizedDetail : null;
             // 详情与当前选中的计划对不上（切换计划的空窗期）就先不显示，避免张冠李戴
-            const plan = normalized && (!activeId || normalized.planId === activeId) ? normalized : null;
-            const detailFailed = plan === null && (props.detailError === true || (detail !== null && normalized === null));
+            const detailFailed = plan === null && (props.detailError === true || (detailProvided && normalizedDetail === null));
             const cancelledCount = plans.filter((row) => row.state === 'cancelled').length;
             const visiblePlans = showCancelled || cancelledCount === 0
                 ? plans
                 : plans.filter((row) => row.state !== 'cancelled' || row.planId === activeId);
-            const activeRow = activeId ? plans.find((row) => row.planId === activeId) ?? null : null;
-            const legacy = Boolean(activeRow?.legacy) || plan?.legacy === true;
+            const activeRow = activeId === null ? null : plans.find((row) => row.planId === activeId) ?? null;
+            const legacy = activeRow?.legacy === true || plan?.legacy === true;
             const state = plan?.state ?? '';
             const canHold = plan !== null && HOLDABLE.has(state);
             const canCancel = plan !== null && CANCELLABLE.has(state);
@@ -851,19 +1014,17 @@ window.__ModuleLoader__?.load({
             const usedTokens = usage ? usage.inputTokens + usage.outputTokens : 0;
             const limitTokens = plan?.budget.maxTokens ?? 0;
             const questions = plan?.pendingQuestions ?? [];
+            const needsConfirm = state === 'awaiting-confirm' || questions.length > 0;
             const issues = plan && state === 'blocked' ? planIssues(plan) : [];
             // 标题用完整任务原文，不截断成 intent
-            const heroTitle = plan ? (plan.task || plan.taskSummary || plan.intent || plan.planId).trim() : '';
-            const updatedAt = data?.updatedAt ?? 0;
-            const time = formatTime(updatedAt);
-            return h('div', { className: 'wp9-root wp9-scope' }, h('div', { className: 'wp9-header' }, h('div', { className: 'wp9-brand' }, h('div', { className: 'wp9-logo' }, h(IconLogo)), h('div', null, h('h1', { className: 'wp9-title' }, t('title')), h('p', { className: 'wp9-subtitle' }, time ? `${t('subtitle')} · ${time}` : t('subtitle')))), h('button', { type: 'button', className: 'wp9-icon-btn', title: t('refresh'), 'aria-label': t('refresh'), onClick: onRefresh }, h(IconRefresh))), props.dataError === true
+            const title = plan ? (plan.task || plan.taskSummary || plan.intent || plan.planId).trim() : '';
+            const time = formatTime(payload?.updatedAt ?? 0);
+            return h('div', { className: 'wp9-root wp9-scope' }, h('div', { className: 'wp9-header' }, h('div', { className: 'wp9-brand' }, h('div', { className: 'wp9-logo' }, h(IconLogo)), h('div', null, h('h1', { className: 'wp9-title' }, t('title')), h('p', { className: 'wp9-subtitle' }, time ? `${t('subtitle')} · ${time}` : t('subtitle')))), h('button', { type: 'button', className: 'wp9-icon-btn', title: t('refresh'), 'aria-label': t('refresh'), onClick: onRefresh }, h(IconRefresh))), dataError
                 ? h('div', { className: 'wp9-note', 'data-tone': 'bad' }, `${t('failed')} `, h('button', { type: 'button', className: 'wp9-link', onClick: onRefresh }, t('refresh')))
                 : null, plan
-                ? h('section', { className: 'wp9-hero', 'data-tone': toneOf(plan.state) }, h('div', { className: 'wp9-hero-top' }, h(Pill, { text: t(STATE_LABEL[plan.state] ?? 'state_unknown'), tone: toneOf(plan.state) }), h('span', { className: 'wp9-hero-id' }, plan.planId)), h('h2', { className: 'wp9-hero-title', title: heroTitle }, heroTitle || plan.planId), h('div', { className: 'wp9-progress' }, h('i', { style: { width: `${percent}%` } })), h('div', { className: 'wp9-hero-bottom' }, h('b', { className: 'wp9-big' }, `${counts.done}/${counts.total}`), h('span', null, `${t('progress')} · ${percent}%${counts.skipped > 0 ? ` · ${t('st_skipped')} ${counts.skipped}` : ''}`)), questions.length > 0
-                    ? h('div', { className: 'wp9-note', 'data-tone': 'busy' }, h('b', null, t('needConfirm')))
-                    : null, questions.length > 0
+                ? h('section', { className: 'wp9-hero', 'data-tone': toneOf(plan.state) }, h('div', { className: 'wp9-hero-top' }, h(Pill, { text: t(planLabelKey(plan.state)), tone: toneOf(plan.state) }), h('span', { className: 'wp9-hero-id' }, plan.planId)), h('h2', { className: 'wp9-hero-title', title }, title || plan.planId), h('div', { className: 'wp9-progress' }, h('i', { style: { width: `${percent}%` } })), h('div', { className: 'wp9-hero-bottom' }, h('b', { className: 'wp9-big' }, `${counts.done}/${counts.total}`), h('span', null, `${t('progress')} · ${percent}%${counts.skipped > 0 ? ` · ${t('st_skipped')} ${counts.skipped}` : ''}`)), needsConfirm ? h('div', { className: 'wp9-note', 'data-tone': 'busy' }, h('b', null, t('needConfirm'))) : null, questions.length > 0
                     ? h('div', { className: 'wp9-questions' }, ...questions.map((question, index) => h('div', { className: 'wp9-question', key: `q${index}` }, `Q${index + 1}. ${question}`)))
-                    : null, questions.length > 0 ? h('div', { className: 'wp9-note' }, t('confirmHint')) : null, state === 'blocked'
+                    : null, needsConfirm ? h('div', { className: 'wp9-note' }, t('confirmHint')) : null, plan.degradation ? h('div', { className: 'wp9-note', 'data-tone': 'busy' }, `${t('degradation')}：${plan.degradation}`) : null, state === 'blocked'
                     ? h('div', { className: 'wp9-note', 'data-tone': 'bad' }, issues.length > 0
                         ? `${t('blockedReason')}：${issues.slice(0, 2).join('；')}${issues.length > 2 ? '…' : ''}`
                         : t('blockedNoDetail'))
@@ -892,9 +1053,7 @@ window.__ModuleLoader__?.load({
                         : null)
                     : null)
                 : detailFailed
-                    ? h('div', { className: 'wp9-empty' }, h('b', null, t('failed')), h('span', null, t('failedHint')), props.onRetryDetail
-                        ? h('button', { type: 'button', className: 'wp9-link', onClick: props.onRetryDetail }, t('refresh'))
-                        : null)
+                    ? h('div', { className: 'wp9-empty' }, h('b', null, t('failed')), h('span', null, t('failedHint')), props.onRetryDetail ? h('button', { type: 'button', className: 'wp9-link', onClick: props.onRetryDetail }, t('refresh')) : null)
                     : null, h('section', { className: 'wp9-kpis' }, h(Kpi, { label: t('usage'), value: formatNumber(usedTokens), hint: `${t('limit')} ${formatNumber(limitTokens)}` }), h(Kpi, { label: t('requests'), value: String(usage?.requests ?? 0), hint: t('cumulative') }), h(Kpi, {
                 label: t('subtasks'),
                 value: `${counts.done}/${counts.total}`,
@@ -907,12 +1066,13 @@ window.__ModuleLoader__?.load({
                 ? h('section', { className: 'wp9-section' }, h('div', { className: 'wp9-section-head' }, h('span', { className: 'wp9-section-title' }, t('plans')), h('span', { className: 'wp9-row-actions' }, h('span', { className: 'wp9-section-count' }, String(visiblePlans.length)), cancelledCount > 0
                     ? h('button', { type: 'button', className: 'wp9-link', onClick: onToggleCancelled }, `${showCancelled ? t('hideCancelled') : t('showCancelled')} (${cancelledCount})`)
                     : null)), visiblePlans.length > 0
-                    ? h('div', { className: 'wp9-plans' }, ...visiblePlans.map((row) => h(PlanRowView, {
+                    ? h('div', { className: 'wp9-plans' }, ...visiblePlans.map((row) => h(PlanRowItem, {
                         key: row.planId,
                         plan: row,
                         selected: row.planId === activeId,
                         // 当前计划的数字以详情为准：列表里的 done 不能把 skipped 算进去
-                        counts: row.planId === activeId && plan ? { done: counts.done, total: counts.total } : { done: row.done, total: row.total },
+                        done: row.planId === activeId && plan ? counts.done : row.done,
+                        total: row.planId === activeId && plan ? counts.total : row.total,
                         onSelect,
                         t,
                     })))
@@ -931,74 +1091,65 @@ window.__ModuleLoader__?.load({
         }
         function Dashboard(props) {
             const t = props.t;
-            const { data, error, load } = usePayload();
+            const feed = usePlanList();
             const [selected, setSelected] = useState(null);
             const [showCancelled, setShowCancelled] = useState(false);
-            const plans = normalizePlanRows(data?.plans);
+            const data = feed.data;
+            const plans = data?.plans ?? [];
+            const activeRows = data?.active ?? [];
             // 先定"当前看哪张计划"，再按它拉详情（顺序不能反，否则会拿到别的计划的详情）
-            const activeId = useMemo(() => {
-                if (selected && plans.some((plan) => plan.planId === selected))
-                    return selected;
-                const priority = ['running', 'awaiting-confirm', 'ready', 'paused', 'blocked', 'draft'];
-                const byState = plans.find((plan) => priority.includes(plan.state));
-                if (byState)
-                    return byState.planId;
-                const live = new Set(normalizePlanRows(data?.active).map((row) => row.planId));
-                const byActive = plans.find((plan) => live.has(plan.planId));
-                if (byActive)
-                    return byActive.planId;
-                const firstLive = plans.find((plan) => plan.state !== 'cancelled');
-                return firstLive?.planId ?? plans[0]?.planId ?? null;
-            }, [data, selected]);
-            const { detail, error: detailError, reload } = useDetail(activeId);
+            const activeId = useMemo(() => pickActiveId(plans, activeRows, selected), [data, selected]);
+            const planState = usePlanDetail(activeId);
             // 接口一次都没读成功：整页给出"读取失败，可重试"，不能假装"还没有计划"
-            if (error && !data)
-                return h(FailedView, { t, onRetry: load });
+            if (feed.failed && data === null)
+                return h(FailedView, { t, onRetry: feed.reload });
             // 还没拿到数据：骨架屏
-            if (!data)
+            if (data === null)
                 return h(LoadingView, { t });
             return h(DashboardView, {
                 data,
-                detail: activeId === null ? null : detail,
+                detail: activeId === null ? null : planState.detail,
                 activeId,
                 t,
                 onSelect: setSelected,
-                onRefresh: load,
-                onHold: (id) => submitAction(id, 'hold'),
-                onCancel: (id) => submitAction(id, 'cancel'),
+                onRefresh: feed.reload,
+                onHold: (planId) => {
+                    void submitControl(planId, 'hold');
+                },
+                onCancel: (planId) => {
+                    void submitControl(planId, 'cancel');
+                },
                 showCancelled,
                 onToggleCancelled: () => setShowCancelled(!showCancelled),
-                detailError: activeId === null ? false : detailError,
-                dataError: error && data !== null,
-                onRetryDetail: reload,
+                detailError: activeId === null ? false : planState.failed,
+                dataError: feed.failed && data !== null,
+                onRetryDetail: planState.retry,
             });
         }
-        function SidebarIcon() {
-            return h('span', { className: 'wp9-icon' }, h(IconLogo));
-        }
-        // 真正的错误边界（类组件）：渲染出错时只降级这一块，绝不让整页白屏，
+        // 错误边界（类组件）：渲染出错时只降级这一块，绝不让整页白屏，
         // 也不在渲染期间 setState（那会触发 React 警告与重复渲染）。
-        function renderWithErrorBoundary(component, label) {
-            class Boundary extends React.Component {
-                constructor(props) {
-                    super(props);
-                    this.state = { failed: false };
-                }
-                static getDerivedStateFromError() {
-                    return { failed: true };
-                }
-                componentDidCatch() {
-                    // 保持安静：错误已降级展示
-                }
-                render() {
-                    if (this.state.failed) {
-                        return h('div', { className: 'wp9-root wp9-scope' }, h('div', { className: 'wp9-empty' }, h('b', null, label)));
-                    }
-                    return this.props.children;
-                }
+        class PanelErrorBoundary extends React.Component {
+            constructor(props) {
+                super(props);
+                this.state = { failed: false };
             }
+            static getDerivedStateFromError() {
+                return { failed: true };
+            }
+            componentDidCatch() {
+                // 保持安静：错误已降级展示，不再重复抛给上层
+            }
+            render() {
+                if (this.state['failed'] === true) {
+                    const label = typeof this.props['label'] === 'string' ? this.props['label'] : '';
+                    return h('div', { className: 'wp9-root wp9-scope' }, h('div', { className: 'wp9-empty' }, h('b', null, label)));
+                }
+                return this.props['children'] ?? null;
+            }
+        }
+        function guardComponent(component, label) {
             return function Guarded(props) {
-                return h(Boundary, null, h(component, props));
+                return h(PanelErrorBoundary, { label }, h(component, props));
             };
         }
         const NS = 'dsh-workplan';
@@ -1010,29 +1161,52 @@ window.__ModuleLoader__?.load({
                         return value;
                 }
                 catch {
-                    // 继续用内置兜底
+                    // 继续用内置兜底：界面文案不能因为宿主 locale 异常而消失
                 }
                 return fallback[key] ?? key;
             };
         }
+        function SidebarIcon() {
+            return h('span', { className: 'wp9-icon' }, h(IconLogo));
+        }
         return {
             inject: ['slots', 'locale'],
             // 纯展示组件与文案对外暴露：没有浏览器时也能用服务端渲染做结构校验
-            components: { DashboardView, FailedView, LoadingView, Dashboard },
+            components: { DashboardView, FailedView, LoadingView, Dashboard, ErrorBoundary: PanelErrorBoundary },
             locales: LOCALE,
+            // 仅供测试直接调用的纯函数入口（运行时无人使用，不改变界面行为）
+            internals: {
+                normalizeListPayload,
+                normalizePlanDetail,
+                detailFromEnvelope,
+                countsOf,
+                issuesOf,
+                planIssues,
+                pickActiveId,
+                requestJson,
+                controlUrl,
+                submitControl,
+                planLabelKey,
+                subtaskLabelKey,
+                toneOf,
+            },
             apply(ctx) {
                 ctx.effect(() => injectStyles());
                 ctx.effect(() => {
-                    const zh = ctx.locale?.register?.(NS, 'zh', { ...LOCALE.zh });
-                    const en = ctx.locale?.register?.(NS, 'en', { ...LOCALE.en });
+                    const disposers = [
+                        ctx.locale.register?.(NS, 'zh', { ...LOCALE.zh }),
+                        ctx.locale.register?.(NS, 'en', { ...LOCALE.en }),
+                    ];
                     return () => {
-                        zh?.();
-                        en?.();
+                        for (const dispose of disposers) {
+                            if (typeof dispose === 'function')
+                                dispose();
+                        }
                     };
                 });
-                const bound = ctx.locale?.bind?.(NS);
+                const bound = ctx.locale.bind?.(NS);
                 const t = makeTranslator((key) => (typeof bound === 'function' ? bound(key) : key), LOCALE.zh);
-                const Guarded = renderWithErrorBoundary(Dashboard, t('failed'));
+                const Guarded = guardComponent(Dashboard, t('failed'));
                 ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'workplan', locale: NS, inject: () => ({ t }) }, Guarded));
                 ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: 'workplan', order: 6, label: () => t('panel'), locale: NS }, SidebarIcon));
             },
