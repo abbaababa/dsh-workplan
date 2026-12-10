@@ -242,7 +242,17 @@ const BARE_FILE = new RegExp(`(?:^|[\\s「『（(“"'])([\\w.\\-]+\\.(?:${FILE_
 const PATH_PATTERNS: readonly RegExp[] = [ABS_PATH, REL_PATH, BARE_FILE]
 
 /** 只要句子里有"产出"动作，路径才算产物；否则路径多半是"要读的输入" */
-const WRITE_MARK = /(写入|写到|写进|写一份|存到|保存|输出|导出|生成|创建|制作|落到|放在|改到|补到|补上|追加到|整理成|转成|提取|提交|上传)/
+// 写/执行/改动的通用动词（宁可多列，避免把"会写文件"误判成只读）
+const WRITE_MARK = /(写入|写到|写进|写一份|编写|撰写|改写|重写|修改|更新|修订|删除|删掉|移除|移动|复制|创建|新建|生成|制作|保存|存到|输出|导出|打印|运行|执行|跑一下|跑一遍|安装|部署|提交|上传|整理成|转成|提取|落到|放在|改到|补到|补上|追加到|合并|拆分|覆盖)/
+// 只读动词：只有"有只读证据且没有任何写动作"时才判只读
+const READ_VERB = /(读取|阅读|查看|查看一下|看一?下|概括|总结|列出|清单|扫描|检查|核对|分析|对比|统计|查找|搜索|检索|梳理|提炼|评审|验收|说明|介绍|解释)/
+
+/** 只读判定：有产物文件/任何写动作 → 可写；有只读动作且无写动作 → 只读；都没有 → 保守按可写 */
+function readOnlyFor(text: string, hasOutputPath: boolean): boolean {
+  if (hasOutputPath) return false
+  if (WRITE_MARK.test(text)) return false
+  return READ_VERB.test(text)
+}
 
 function pathIn(line: string): string | null {
   for (const pattern of PATH_PATTERNS) {
@@ -289,7 +299,7 @@ function titleOf(line: string): string {
 function deliverableFor(line: string): { deliverable: string; readOnly: boolean } {
   const path = outputPathOf(line)
   if (path) return { deliverable: path, readOnly: false }
-  const readOnly = !WRITE_MARK.test(line)
+  const readOnly = readOnlyFor(line, path !== null)
   const kind = detectTaskKind(line)
   return { deliverable: readOnly ? KIND_READONLY_DELIVERABLE[kind] : KIND_DELIVERABLE[kind], readOnly }
 }
@@ -329,7 +339,7 @@ export function draftToSubtask(draft: SubtaskDraft, index: number, ids: readonly
     quality: [...draft.quality],
     dependsOn: [],
     kind: draft.kind,
-    readOnly: draft.readOnly,
+    readOnly: draft.readOnly && !WRITE_MARK.test(draft.goal),
     nonce: newNonce(),
     workload: draft.workload,
   }
@@ -567,7 +577,7 @@ function singleDraft(text: string): SubtaskDraft {
   // 单任务里只有出现"产出"动作，路径才算主产物；否则路径是输入，不能当交付物
   const path = outputPathOf(text)
   // 只读判定：没有主产物文件、且没有产出动作 → 只读（读取/概括/核对类任务不该被抬成重档）
-  const readOnly = path === null && !WRITE_MARK.test(text)
+  const readOnly = readOnlyFor(text, path !== null)
   return {
     title: titleOf(text) || '完成用户要求',
     goal: text,
