@@ -1,27 +1,21 @@
-// 难度分级与推理等级（9.1.0 第三次全量重写，新增）。
+// 难度分级与推理等级（9.1.0 第四次全量重写：期望值选档）。
 //
-// 设计口径（docs/rewrite3-contract.md §1）：
-//   1. 档位只由任务本身决定：light / heavy / critical；
-//   2. 预算永远不改档——钱不够就暂停问用户，绝不偷偷降档；
-//   3. 唯一降档途径是用户显式开启"省钱模式"，且 critical 不降；
-//   4. 连续失败两次可升一档（最多一次），这是质量驱动；
-//   5. 边界任务才批量问一次模型，避免"拍脑袋"和额外开销。
+// 链路：双维度（复杂度 + 风险下限）→ 两票 + 风险下限得共识档 → 期望值选档。
+// 期望值：成功率看"选档与共识档的差距"，先验与历史按样本量混合；花费按档位/工作量/只读估算。
+// 预算只决定"跑不跑"，绝不改档；唯一降档是用户显式省钱模式（critical 不降）。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
 import { ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
-import { clampText, estimateTokens, oneLine, safeJsonParse } from '../core/text.js'
-import type { EffortSource, EffortTier, Subtask } from '../core/types.js'
+import { clampText, oneLine, safeJsonParse } from '../core/text.js'
+import type { EffortSource, EffortTier, QualityMode, Subtask } from '../core/types.js'
 
 export type ReasoningEffort = 'low' | 'high' | 'max'
 
 export interface EffortPolicy {
-  /** false = 统一最高档（复现旧行为，用于 A/B 或紧急关闭） */
   enabled: boolean
-  /** 用户显式开启的省钱模式：降一档，critical 不降 */
   economy: boolean
-  /** 边界任务是否允许问一次模型 */
   smart: boolean
   thresholds: { heavy: number; critical: number }
   map: Record<EffortTier, ReasoningEffort>
@@ -43,28 +37,66 @@ export interface EffortDecision {
   source: EffortSource
 }
 
+/** 模型/人工给出的难度建议（拆解同一次调用产出） */
 export interface EffortHint {
   tier?: EffortTier
-  source?: EffortSource
-  reason?: string
+  confidence?: number
 }
 
+export interface EffortStats {
+  schemaVersion: 1
+  buckets: Record<string, { success: number; fail: number }>
+  updatedAt: number
+}
+
+export interface EvDecision {
+  tier: EffortTier
+  probability: number
+  cost: number
+  shortfall: boolean
+  reason: string
+  source: EffortSource
+}
+
+export const TIERS: readonly EffortTier[] = ['light', 'heavy', 'critical']
+export const QUALITY_TARGETS: Record<QualityMode, number> = { quality: 0.95, balanced: 0.9, economy: 0.8 }
+export const PRIOR_STRENGTH = 20
+export const MAX_BUCKETS = 5_000
+
+const PRIORS: Record<number, number> = { [-2]: 0.45, [-1]: 0.72, [0]: 0.9, [1]: 0.95, [2]: 0.97 }
+const COST_BASE: Record<EffortTier, number> = { light: 1_500, heavy: 3_500, critical: 7_000 }
+const WORKLOAD_FACTOR: Record<Subtask['workload'], number> = { small: 0.8, medium: 1, large: 1.3 }
 const KIND_POINTS: Record<Subtask['kind'], number> = { code: 25, data: 15, analysis: 15, doc: 10, mixed: 15 }
 const EXTERNAL = /采集|抓取|下载|检索|搜索|行情|数据源|外部|联网|实时|新闻|财报|公告/
 const STRICT = /\d|必须|不得|不超过|至少|格式|字数|条数|口径/
+const CRITICAL_RISK = /删除|删掉|覆盖|清空|rm\s|drop\s|truncate|不可逆|转账|买入|卖出|投资建议|对外发布|最终交付|交付给用户/
+const WRITE_RISK = /写入|保存|修改|更新|生成文件|落盘|创建文件/
+
+export const tierIndex = (tier: EffortTier): number => TIERS.indexOf(tier)
+const clampGap = (gap: number): number => Math.max(-2, Math.min(2, gap))
 
 export function tierOf(subtask: Subtask): EffortTier {
   return subtask.effortTier ?? 'heavy'
 }
 
-/** 纯规则打分：0-100，分数只用于定档与解释，不参与预算 */
-export function scoreSubtask(subtask: Subtask): { score: number; signals: string[] } {
-  const signals: string[] = []
-  let score = 0
+export function qualityTarget(mode: QualityMode | undefined): number {
+  return QUALITY_TARGETS[mode ?? 'balanced']
+}
 
-  const kindPoints = KIND_POINTS[subtask.kind] ?? 15
-  score += kindPoints
-  signals.push(`${subtask.kind} 类任务 +${kindPoints}`)
+/** 风险下限：只读→light；会写/改/删文件或写代码→heavy；资金/不可逆/对外交付→critical */
+export function riskFloorOf(subtask: Subtask): EffortTier {
+  const text = `${subtask.title} ${subtask.goal} ${subtask.deliverable} ${subtask.inputs.join(' ')}`
+  if (CRITICAL_RISK.test(text)) return 'critical'
+  const fileDeliverable = /[\\/]/.test(subtask.deliverable) || /\.[a-z0-9]{1,8}$/i.test(subtask.deliverable)
+  if (!subtask.readOnly || subtask.kind === 'code' || fileDeliverable || WRITE_RISK.test(text)) return 'heavy'
+  return 'light'
+}
+
+/** 复杂度打分：只回答"需要多聪明"，不掺风险 */
+export function complexityScore(subtask: Subtask): { score: number; signals: string[] } {
+  const signals: string[] = []
+  let score = KIND_POINTS[subtask.kind] ?? 15
+  signals.push(`${subtask.kind} 类任务 +${KIND_POINTS[subtask.kind] ?? 15}`)
 
   if (subtask.workload === 'large') {
     score += 25
@@ -73,7 +105,6 @@ export function scoreSubtask(subtask: Subtask): { score: number; signals: string
     score += 10
     signals.push('工作量中 +10')
   }
-
   if (subtask.acceptance.length >= 4) {
     score += 10
     signals.push(`验收 ${subtask.acceptance.length} 条 +10`)
@@ -86,12 +117,7 @@ export function scoreSubtask(subtask: Subtask): { score: number; signals: string
     score += 5
     signals.push('依赖 ≥2 个上游 +5')
   }
-  if (subtask.readOnly) {
-    score -= 5
-    signals.push('只读 -5')
-  }
-  const context = `${subtask.title} ${subtask.goal} ${subtask.inputs.join(' ')}`
-  if (EXTERNAL.test(context)) {
+  if (EXTERNAL.test(`${subtask.title} ${subtask.goal} ${subtask.inputs.join(' ')}`)) {
     score += 10
     signals.push('需要外部资料 +10')
   }
@@ -103,47 +129,177 @@ export function scoreSubtask(subtask: Subtask): { score: number; signals: string
     score += 5
     signals.push('产物是文件 +5')
   }
-
   return { score: Math.max(0, Math.min(100, score)), signals }
 }
 
-function tierFromScore(score: number, policy: EffortPolicy): EffortTier {
+export function tierFromScore(score: number, policy: EffortPolicy = DEFAULT_EFFORT_POLICY): EffortTier {
   if (score >= policy.thresholds.critical) return 'critical'
   if (score >= policy.thresholds.heavy) return 'heavy'
   return 'light'
 }
 
-function effortOf(tier: EffortTier, policy: EffortPolicy): ReasoningEffort {
-  return policy.map[tier] ?? (tier === 'critical' ? 'max' : tier === 'heavy' ? 'high' : 'low')
+/** 两票 + 风险下限：不一致向上取整；模型票缺失/非法弃权 */
+export function consensusTier(
+  subtask: Subtask,
+  hint?: { tier?: EffortTier; confidence?: number } | null,
+  policy: EffortPolicy = DEFAULT_EFFORT_POLICY,
+): { tier: EffortTier; votes: string; score: number; riskFloor: EffortTier } {
+  const { score } = complexityScore(subtask)
+  const rule = tierFromScore(score, policy)
+  const model = hint && (hint.tier === 'light' || hint.tier === 'heavy' || hint.tier === 'critical') ? hint.tier : null
+  const riskFloor = riskFloorOf(subtask)
+  const tier = TIERS[Math.max(tierIndex(rule), model ? tierIndex(model) : 0, tierIndex(riskFloor))] ?? 'heavy'
+  const votes = `规则 ${rule}${model ? ` / 模型 ${model}` : ''} / 风险下限 ${riskFloor}`
+  return { tier, votes, score, riskFloor }
 }
 
-/** 定档：规则为主；hint 可来自模型/人工/升级/省钱模式 */
-export function decideEffort(subtask: Subtask, policy: EffortPolicy = DEFAULT_EFFORT_POLICY, hint: EffortHint = {}): EffortDecision {
-  const { score, signals } = scoreSubtask(subtask)
-  const reasonText = `${signals.slice(0, 3).join('；')}（得分 ${score}）`
+/** 成功率：先验与历史按 n/(n+20) 混合 */
+export function successProbability(kind: Subtask['kind'], gap: number, stats: EffortStats): number {
+  const g = clampGap(gap)
+  const prior = PRIORS[g] ?? 0.9
+  const bucket = stats.buckets[`${kind}|${g}`]
+  if (!bucket) return prior
+  const n = bucket.success + bucket.fail
+  if (n <= 0) return prior
+  const empirical = bucket.success / n
+  const w = n / (n + PRIOR_STRENGTH)
+  return w * empirical + (1 - w) * prior
+}
 
-  if (!policy.enabled) {
-    return { tier: 'critical', effort: 'max', score, reason: '自适应已关闭：统一最高档', source: 'manual' }
+export function estimateCost(subtask: Subtask, tier: EffortTier): number {
+  const workload = WORKLOAD_FACTOR[subtask.workload] ?? 1
+  const readOnly = subtask.readOnly ? 0.7 : 1
+  return Math.round(((COST_BASE[tier] ?? 3_500) * workload * readOnly + 600) / 100) * 100
+}
+
+export function estimateSubtaskTokens(subtask: Subtask, _policy: EffortPolicy = DEFAULT_EFFORT_POLICY): number {
+  return estimateCost(subtask, tierOf(subtask))
+}
+
+export function estimatePlanTokens(subtasks: readonly Subtask[], policy: EffortPolicy = DEFAULT_EFFORT_POLICY): number {
+  return subtasks.reduce((sum, item) => sum + estimateSubtaskTokens(item, policy), 0)
+}
+
+export interface EvInput {
+  subtask: Subtask
+  consensus: EffortTier
+  qualityMode?: QualityMode
+  stats: EffortStats
+  economy?: boolean
+  uniform?: boolean
+}
+
+/**
+ * 期望值选档：候选 ≥ 风险下限；可行 = 成功率 ≥ 质量目标；选花费最低；无可行选最高档并标 shortfall。
+ * 这是"选档"的唯一入口；预算不在这里改档。
+ */
+export function chooseTierByExpectedValue(input: EvInput): EvDecision {
+  const q = qualityTarget(input.qualityMode)
+  const floor = riskFloorOf(input.subtask)
+  const consensusIndex = tierIndex(input.consensus)
+
+  if (input.uniform) {
+    const cost = estimateCost(input.subtask, 'critical')
+    return { tier: 'critical', probability: 1, cost, shortfall: false, reason: '对照模式：统一最高档', source: 'manual' }
   }
 
-  let tier = hint.tier ?? tierFromScore(score, policy)
-  let source: EffortSource = hint.tier ? (hint.source ?? 'manual') : 'rule'
-  let reason = hint.tier && hint.reason ? hint.reason : reasonText
-
-  if (policy.economy && tier !== 'critical') {
-    const cheaper: EffortTier = tier === 'heavy' ? 'light' : 'light'
-    if (cheaper !== tier) {
-      tier = cheaper
-      source = 'economy'
-      reason = `${reason}；省钱模式降一档`
+  if (input.economy) {
+    const targetIndex = input.consensus === 'critical' ? tierIndex('critical') : Math.max(tierIndex(floor), consensusIndex - 1)
+    const tier = TIERS[targetIndex] ?? 'heavy'
+    const probability = successProbability(input.subtask.kind, targetIndex - consensusIndex, input.stats)
+    return {
+      tier,
+      probability,
+      cost: estimateCost(input.subtask, tier),
+      shortfall: probability < q,
+      reason: `省钱模式：从共识档降一档（关键档不降），把握 ${pct(probability)}`,
+      source: 'economy',
     }
   }
 
-  return { tier, effort: effortOf(tier, policy), score, reason, source }
+  const table = TIERS.slice(tierIndex(floor)).map((tier) => ({
+    tier,
+    gap: tierIndex(tier) - consensusIndex,
+    probability: successProbability(input.subtask.kind, tierIndex(tier) - consensusIndex, input.stats),
+    cost: estimateCost(input.subtask, tier),
+  }))
+
+  const feasible = table.filter((row) => row.probability >= q)
+  if (feasible.length === 0) {
+    const best = table[table.length - 1]
+    if (!best) {
+      return { tier: 'critical', probability: 0.9, cost: estimateCost(input.subtask, 'critical'), shortfall: true, reason: '没有可选档位，选关键档', source: 'manual' }
+    }
+    return {
+      tier: best.tier,
+      probability: best.probability,
+      cost: best.cost,
+      shortfall: true,
+      reason: `所有档位把握都低于目标 ${pct(q)}，选最高档 ${best.tier}（把握 ${pct(best.probability)}）`,
+      source: 'manual',
+    }
+  }
+
+  const pick = feasible.reduce((best, row) => (row.cost < best.cost || (row.cost === best.cost && tierIndex(row.tier) < tierIndex(best.tier)) ? row : best))
+  return {
+    tier: pick.tier,
+    probability: pick.probability,
+    cost: pick.cost,
+    shortfall: false,
+    reason: `把握 ${pct(pick.probability)} ≥ 目标 ${pct(q)}，且花费最低（${pick.cost} tokens）`,
+    source: 'rule',
+  }
+}
+
+function pct(value: number): string {
+  return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`
+}
+
+export function emptyEffortStats(): EffortStats {
+  return { schemaVersion: 1, buckets: {}, updatedAt: Date.now() }
+}
+
+/** 读档容错：只认 success/fail 非负整数；坏条目丢弃，不阻断 */
+export function normalizeEffortStats(raw: unknown): EffortStats {
+  const empty = emptyEffortStats()
+  if (!raw || typeof raw !== 'object') return empty
+  const record = raw as { buckets?: unknown; updatedAt?: unknown }
+  if (!record.buckets || typeof record.buckets !== 'object') return empty
+  const buckets: EffortStats['buckets'] = {}
+  for (const [key, value] of Object.entries(record.buckets as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object') continue
+    const item = value as { success?: unknown; fail?: unknown }
+    const success = Number(item.success)
+    const fail = Number(item.fail)
+    if (!Number.isFinite(success) || !Number.isFinite(fail) || success < 0 || fail < 0) continue
+    buckets[key.slice(0, 80)] = { success: Math.floor(success), fail: Math.floor(fail) }
+  }
+  const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : Date.now()
+  return { schemaVersion: 1, buckets, updatedAt }
+}
+
+/** 记账：成功/失败按 (任务类型, 差距) 累加；只影响未来计划 */
+export function recordOutcome(
+  stats: EffortStats,
+  kind: Subtask['kind'],
+  consensus: EffortTier,
+  usedTier: EffortTier,
+  success: boolean,
+): EffortStats {
+  const gap = clampGap(tierIndex(usedTier) - tierIndex(consensus))
+  const key = `${kind}|${gap}`
+  const buckets = { ...stats.buckets }
+  const bucket = buckets[key] ?? { success: 0, fail: 0 }
+  buckets[key] = success ? { success: bucket.success + 1, fail: bucket.fail } : { success: bucket.success, fail: bucket.fail + 1 }
+  const keys = Object.keys(buckets)
+  if (keys.length > MAX_BUCKETS) {
+    for (const old of keys.slice(0, keys.length - MAX_BUCKETS)) delete buckets[old]
+  }
+  return { schemaVersion: 1, buckets, updatedAt: Date.now() }
 }
 
 export function effortForTier(tier: EffortTier, policy: EffortPolicy = DEFAULT_EFFORT_POLICY): ReasoningEffort {
-  return effortOf(tier, policy)
+  return policy.map[tier] ?? (tier === 'critical' ? 'max' : tier === 'heavy' ? 'high' : 'low')
 }
 
 export function escalateTier(tier: EffortTier): EffortTier | null {
@@ -157,24 +313,22 @@ export function isBorderline(score: number, policy: EffortPolicy = DEFAULT_EFFOR
   return (score >= heavy - 5 && score <= heavy + 5) || (score >= critical - 5 && score <= critical + 5)
 }
 
-const BASE_TOKENS: Record<EffortTier, number> = { light: 1_500, heavy: 3_500, critical: 7_000 }
-
-/** 估算单个子任务花费：只用于"提前算账"，不参与定档 */
-export function estimateSubtaskTokens(subtask: Subtask, policy: EffortPolicy = DEFAULT_EFFORT_POLICY): number {
-  const tier = tierOf(subtask)
-  const workload = subtask.workload === 'large' ? 1.3 : subtask.workload === 'medium' ? 1 : 0.8
-  const readOnly = subtask.readOnly ? 0.7 : 1
-  const judge = 600
-  const raw = BASE_TOKENS[tier] * workload * readOnly + judge
-  return Math.round(raw / 100) * 100
-}
-
-export function estimatePlanTokens(subtasks: readonly Subtask[], policy: EffortPolicy = DEFAULT_EFFORT_POLICY): number {
-  return subtasks.reduce((sum, item) => sum + estimateSubtaskTokens(item, policy), 0)
+/** 兼容旧调用：纯规则定档（不带期望值/风险下限） */
+export function decideEffort(subtask: Subtask, policy: EffortPolicy = DEFAULT_EFFORT_POLICY, hint: { tier?: EffortTier; source?: EffortSource; reason?: string } = {}): EffortDecision {
+  const { score, signals } = complexityScore(subtask)
+  if (!policy.enabled) return { tier: 'critical', effort: 'max', score, reason: '自适应已关闭：统一最高档', source: 'manual' }
+  let tier = hint.tier ?? tierFromScore(score, policy)
+  let source: EffortSource = hint.tier ? (hint.source ?? 'manual') : 'rule'
+  let reason = hint.tier && hint.reason ? hint.reason : `${signals.slice(0, 3).join('；')}（得分 ${score}）`
+  if (policy.economy && tier !== 'critical') {
+    tier = 'light'
+    source = 'economy'
+    reason = `${reason}；省钱模式降一档`
+  }
+  return { tier, effort: effortForTier(tier, policy), score, reason, source }
 }
 
 export interface RefineDeps {
-  /** 一次批量调用（low 档），失败不阻断计划 */
   callModel: (prompt: string) => Promise<Result<string, Failure>>
   policy?: EffortPolicy
 }
@@ -186,37 +340,25 @@ export const REFINE_INSTRUCTION = [
   '只给下面列出的 id 定档，不要新增或遗漏。',
 ].join('\n')
 
-/**
- * 边界任务批量问一次模型。只改 tier 与理由，不动别的字段；
- * 任何失败都保留规则档（不阻断、不降级）。
- */
-export async function refineEfforts(
-  subtasks: Subtask[],
-  deps: RefineDeps,
-): Promise<{ refined: number; error: Failure | null }> {
+/** 兼容旧路径：拆解没给建议且任务边界时，批量问一次模型（失败保持规则档） */
+export async function refineEfforts(subtasks: Subtask[], deps: RefineDeps): Promise<{ refined: number; error: Failure | null }> {
   const policy = deps.policy ?? DEFAULT_EFFORT_POLICY
   if (!policy.enabled || !policy.smart) return { refined: 0, error: null }
-
-  const borderline = subtasks.filter((item) => isBorderline(scoreSubtask(item).score, policy))
+  const borderline = subtasks.filter((item) => isBorderline(complexityScore(item).score, policy))
   if (borderline.length === 0) return { refined: 0, error: null }
-
   const listing = borderline
-    .map((item) => `- id:${item.id} | 类型:${item.kind} | 工作量:${item.workload} | 验收:${item.acceptance.length}条 | 标题:${clampText(oneLine(item.title, 60), 60)} | 目标:${clampText(oneLine(item.goal, 120), 120)}`)
+    .map((item) => `- id:${item.id} | 类型:${item.kind} | 工作量:${item.workload} | 验收:${item.acceptance.length}条 | 标题:${clampText(oneLine(item.title, 60), 60)}`)
     .join('\n')
-  const prompt = `${REFINE_INSTRUCTION}\n\n任务列表：\n${listing}`
-
   let answer: Result<string, Failure>
   try {
-    answer = await deps.callModel(prompt)
+    answer = await deps.callModel(`${REFINE_INSTRUCTION}\n\n任务列表：\n${listing}`)
   } catch {
     return { refined: 0, error: failure('MODEL_UNAVAILABLE', '边界定档调用异常，保持规则档') }
   }
   if (!answer.ok) return { refined: 0, error: answer.error }
-
   const parsed = safeJsonParse<{ decisions?: Array<{ id?: unknown; tier?: unknown; reason?: unknown }> }>(answer.value)
   const decisions = Array.isArray(parsed?.decisions) ? parsed.decisions : []
   if (decisions.length === 0) return { refined: 0, error: failure('MODEL_BAD_OUTPUT', '边界定档没有返回可用结果，保持规则档') }
-
   let refined = 0
   for (const decision of decisions) {
     const id = typeof decision.id === 'string' ? decision.id : ''
@@ -224,23 +366,18 @@ export async function refineEfforts(
     if (!id || (tier !== 'light' && tier !== 'heavy' && tier !== 'critical')) continue
     const target = subtasks.find((item) => item.id === id)
     if (!target) continue
-    target.effortTier = tier
-    target.effortSource = 'model'
-    const reason = typeof decision.reason === 'string' && decision.reason.trim() ? oneLine(decision.reason, 40) : '边界任务由模型定档'
-    target.effortReason = `${reason}（规则得分 ${scoreSubtask(target).score}）`
+    target.effortHint = { tier, confidence: 0.6 }
     refined += 1
   }
   return refined > 0 ? { refined, error: null } : { refined: 0, error: failure('MODEL_BAD_OUTPUT', '边界定档结果无法匹配子任务，保持规则档') }
 }
 
-/** 计划级估算：把档位换算成一句话，供界面/提示 */
 export function describeEffort(subtask: Subtask): string {
   const tier = tierOf(subtask)
   const label = tier === 'light' ? '轻' : tier === 'heavy' ? '重' : '关键'
   return `${label}档（${effortForTier(tier)}）`
 }
 
-/** 任务书里告诉子代理"预期深度"，不暴露评分细节 */
 export function effortBriefLine(subtask: Subtask): string {
   const tier = tierOf(subtask)
   if (tier === 'light') return '本任务为轻量任务：直接给出结论与证据，不要展开无关分析。'
@@ -261,7 +398,7 @@ export function effortLineForPlan(subtasks: readonly Subtask[]): string {
   return `难度分布：轻 ${counts.light} / 重 ${counts.heavy} / 关键 ${counts.critical}`
 }
 
-export const effortTokenEstimate = (subtask: Subtask): number => estimateSubtaskTokens(subtask)
+export const effortTokenEstimate = estimateSubtaskTokens
 export const effortTokensOf = estimatePlanTokens
 export const effortOfTier = effortForTier
-export { estimateTokens as estimateTextTokens }
+export { ok as effortOk }

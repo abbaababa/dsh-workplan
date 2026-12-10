@@ -1,7 +1,10 @@
-// 纯文本工具（9.1.0 第三次全量重写）。
-// 模型输出不可信：长度要估、超长要显式截断、JSON 要从噪声里"捞出最后一个能解析的"。
+// 纯文本工具（9.1.0 第四次全量重写）。
+// 模型输出不可信，所以三条底线：
+//   1) 长度必须能估（预算与截断都靠它）；
+//   2) 超长必须显式截断并标注，绝不静默丢内容；
+//   3) JSON 要能从噪声里捞出"最后一个能解析的"，而不是看见花括号就当答案。
 
-/** 中日韩文字：一个字符约等于一个 token；其它语言约 4 字符一个 token */
+/** 中日韩字符范围：这类文字一个字符≈一个 token，其它文字约 4 字符一个 token */
 const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/
 
 /** 粗估 token 数（向上取整）：CJK 1 字 = 1 token，其余 4 字符 = 1 token */
@@ -17,33 +20,37 @@ export function estimateTokens(text: string): number {
 }
 
 /**
- * 截断并显式标注，绝不静默丢内容：
- * 保留尾部（含提示）不超过 maxChars；maxChars<=0 视为不需要内容。
+ * 截断并显式标注：保留开头、尾部写明"截断 + 被删字符数"。
+ * maxChars<=0 视为不需要任何内容，直接返回空串；不超长时原样返回。
  */
 export function clampText(text: string, maxChars: number, note = '已截断'): string {
   if (maxChars <= 0) return ''
   if (text.length <= maxChars) return text
+  // 预留 24 个字符给"…（已截断 N 字符）"这段提示
   const keep = Math.max(0, maxChars - 24)
   return `${text.slice(0, keep)}…（${note} ${text.length - keep} 字符）`
 }
 
-/** 去掉最外层的一对 ``` 代码围栏（带语言名也去） */
+/** 去掉最外层的一对 ``` 代码围栏（带语言名也去）；没有围栏就返回去空白后的原文 */
 export function stripCodeFence(text: string): string {
   const trimmed = text.trim()
   const fenced = /^```(?:[a-zA-Z0-9_-]+)?\s*\n([\s\S]*?)\n```\s*$/.exec(trimmed)
   return fenced?.[1]?.trim() ?? trimmed
 }
 
-/** 从 start 处的 { 或 [ 出发，返回与之配对的闭括号下标；考虑字符串内的括号与转义 */
-function findBalancedEnd(source: string, start: number): number | null {
+/**
+ * 从 start 处的 { 或 [ 出发，找与之配对的闭括号下标。
+ * 字符串内的括号与转义引号不算结构，否则模型写的 "含 } 的字符串" 会被误判。
+ */
+function matchClosingBracket(source: string, start: number): number | null {
   const opener = source.charAt(start)
   if (opener !== '{' && opener !== '[') return null
   const closer = opener === '{' ? '}' : ']'
   let depth = 0
   let inString = false
   let escaped = false
-  for (let index = start; index < source.length; index += 1) {
-    const char = source.charAt(index)
+  for (let cursor = start; cursor < source.length; cursor += 1) {
+    const char = source.charAt(cursor)
     if (inString) {
       if (escaped) escaped = false
       else if (char === '\\') escaped = true
@@ -57,39 +64,47 @@ function findBalancedEnd(source: string, start: number): number | null {
     if (char === opener) depth += 1
     else if (char === closer) {
       depth -= 1
-      if (depth === 0) return index
+      if (depth === 0) return cursor
     }
   }
   return null
 }
 
+function isJsonText(candidate: string): boolean {
+  try {
+    JSON.parse(candidate)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 一个候选 JSON 文本及其在原文中的起止下标 */
+interface JsonSpan {
+  text: string
+  start: number
+  end: number
+}
+
 /**
- * 取"最后一个能解析的 JSON"：模型常把示例放前、答案放后；
- * 正文里的 [1] 这类引用解析不过，自然不会误抓。嵌套在同一块内的重复候选跳过。
+ * 取"最后一个能解析的 JSON"：模型常把示例放前、答案放后。
+ * 已验证区块内部再出现的候选直接跳过，避免把同一段答案的碎片重复解析；
+ * 正文里的 [1] 这类引用解析不过，自然不会被误抓。
  */
 export function extractJson(text: string): string | null {
   const source = stripCodeFence(text)
-  let best: string | null = null
-  let bestStart = -1
-  let bestEnd = -1
-  for (let index = 0; index < source.length; index += 1) {
-    const char = source.charAt(index)
+  let best: JsonSpan | null = null
+  for (let cursor = 0; cursor < source.length; cursor += 1) {
+    const char = source.charAt(cursor)
     if (char !== '{' && char !== '[') continue
-    const end = findBalancedEnd(source, index)
+    const end = matchClosingBracket(source, cursor)
     if (end === null) continue
-    // 已被收下的外层区块里的候选：不重复解析（保留最先成功的那次）
-    if (best !== null && index > bestStart && end <= bestEnd) continue
-    const candidate = source.slice(index, end + 1)
-    try {
-      JSON.parse(candidate)
-      best = candidate
-      bestStart = index
-      bestEnd = end
-    } catch {
-      // 不是合法 JSON：继续往后找
-    }
+    if (best !== null && cursor > best.start && end <= best.end) continue
+    const candidate = source.slice(cursor, end + 1)
+    if (!isJsonText(candidate)) continue
+    best = { text: candidate, start: cursor, end }
   }
-  return best
+  return best === null ? null : best.text
 }
 
 export function safeJsonParse<T = unknown>(text: string): T | null {
@@ -102,18 +117,22 @@ export function safeJsonParse<T = unknown>(text: string): T | null {
   }
 }
 
-/** 统一换行与空白，压缩空行：界面与提示词都更稳 */
+/** 统一换行、压缩行内空白与多余空行：提示词与界面都更稳 */
 export function normalizeWhitespace(text: string): string {
-  return text.replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
 }
 
-/** 压成一行并限长（超长加省略号） */
+/** 压成一行并限长：超过 maxChars 时截到 maxChars-1 再补省略号 */
 export function oneLine(text: string, maxChars = 200): string {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length <= maxChars ? flat : `${flat.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
-/** 多行去重压行：用于"要点列表"，空行与重复行直接丢掉 */
+/** 多行去重压行：用于要点列表；空行、空白行、重复行直接丢掉 */
 export function sentences(lines: readonly string[]): string[] {
   const seen = new Set<string>()
   const result: string[] = []
@@ -130,7 +149,7 @@ export function readString(value: unknown): string | null {
   return typeof value === 'string' ? value : null
 }
 
-/** 安全序列化：循环引用等极端情况也不抛异常 */
+/** 安全序列化：循环引用等极端情况也返回字符串，绝不抛异常 */
 export function stringifySafe(value: unknown): string {
   try {
     return JSON.stringify(value)

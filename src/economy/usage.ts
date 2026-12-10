@@ -1,4 +1,4 @@
-// 用量账本（9.1.0 第三次全量重写）：所有花钱的地方先"占额"，跑完再按实测"结算"。
+// 用量账本（9.1.0 第四次全量重写）：所有花钱的地方先"占额"，跑完再按实测"结算"。
 //
 // 只有两个动作，口径唯一：
 //   - 派活前：`tryReserve(estimateRunTokens(subtask))`。查与占在同一个同步片段里完成，
@@ -34,8 +34,8 @@ export interface LedgerSnapshot {
 }
 
 /** 单次子任务执行的估算下限/上限 */
-const RUN_TOKENS_FLOOR = 800
-const RUN_TOKENS_CEILING = 8_000
+const RUN_FLOOR = 800
+const RUN_CEILING = 8_000
 
 /** 任务种类的基础开销：代码类要读文件、跑命令、写更长产出，所以最高 */
 const KIND_BASE: Record<TaskKind, number> = {
@@ -68,7 +68,7 @@ function toCount(value: unknown): number {
 }
 
 /** 安全加法：超过安全整数就截断，绝不产生 Infinity/NaN */
-function safeAdd(left: number, right: number): number {
+function plus(left: number, right: number): number {
   const sum = toCount(left) + toCount(right)
   return Number.isSafeInteger(sum) ? sum : Number.MAX_SAFE_INTEGER
 }
@@ -86,8 +86,12 @@ function cleanUsage(input: Partial<PlanUsage> | null | undefined): PlanUsage {
   }
 }
 
-function lengthOf(value: unknown): number {
+function charsOf(value: unknown): number {
   return typeof value === 'string' ? value.length : 0
+}
+
+function arrayOf<T>(value: T[] | undefined | null): T[] {
+  return Array.isArray(value) ? value : []
 }
 
 /** 从系数表里取值：键不合法就用 fallback（脏 kind/workload 不会算出 NaN） */
@@ -109,14 +113,14 @@ function factorOf<T extends string>(table: Record<T, number>, key: unknown, fall
  * 结果永远是 [800, 8000] 的整数；估算只用于派活前占额，跑完由 settle 用实测覆盖。
  */
 export function estimateRunTokens(subtask: Subtask): number {
-  const inputs = Array.isArray(subtask?.inputs) ? subtask.inputs : []
-  const acceptance = Array.isArray(subtask?.acceptance) ? subtask.acceptance : []
-  const quality = Array.isArray(subtask?.quality) ? subtask.quality : []
+  const inputs = arrayOf(subtask?.inputs)
+  const acceptance = arrayOf(subtask?.acceptance)
+  const quality = arrayOf(subtask?.quality)
 
-  let briefChars = lengthOf(subtask?.title) + lengthOf(subtask?.goal) + lengthOf(subtask?.deliverable)
-  for (const item of inputs) briefChars += lengthOf(item)
-  for (const item of acceptance) briefChars += lengthOf(item?.text)
-  for (const item of quality) briefChars += lengthOf(item)
+  let briefChars = charsOf(subtask?.title) + charsOf(subtask?.goal) + charsOf(subtask?.deliverable)
+  for (const item of inputs) briefChars += charsOf(item)
+  for (const item of acceptance) briefChars += charsOf(item?.text)
+  for (const item of quality) briefChars += charsOf(item)
 
   const briefTokens = Math.ceil(briefChars / CHARS_PER_TOKEN)
   const acceptanceCost = acceptance.length * ACCEPTANCE_TOKENS
@@ -124,8 +128,8 @@ export function estimateRunTokens(subtask: Subtask): number {
   const workloadFactor = factorOf(WORKLOAD_FACTOR, subtask?.workload, 1)
 
   const raw = Math.ceil((briefTokens * 2 + acceptanceCost + kindBase) * workloadFactor)
-  if (!Number.isFinite(raw)) return RUN_TOKENS_FLOOR
-  return Math.min(RUN_TOKENS_CEILING, Math.max(RUN_TOKENS_FLOOR, Math.floor(raw)))
+  if (!Number.isFinite(raw)) return RUN_FLOOR
+  return Math.min(RUN_CEILING, Math.max(RUN_FLOOR, Math.floor(raw)))
 }
 
 /**
@@ -145,11 +149,8 @@ export class Ledger {
   /** 计费口径：input + output + cacheRead + cacheWrite + estimated */
   used(): number {
     const usage = cleanUsage(this.plan.usage)
-    const actual = safeAdd(
-      safeAdd(usage.inputTokens, usage.outputTokens),
-      safeAdd(usage.cacheReadTokens, usage.cacheWriteTokens),
-    )
-    return safeAdd(actual, usage.estimatedTokens)
+    const actual = plus(plus(usage.inputTokens, usage.outputTokens), plus(usage.cacheReadTokens, usage.cacheWriteTokens))
+    return plus(actual, usage.estimatedTokens)
   }
 
   /** 预算上限与必须留住的额度（脏数据在这里清洗；预留不会超过总预算） */
@@ -173,7 +174,7 @@ export class Ledger {
   canAfford(estimateTokens: number): boolean {
     const estimate = toCount(estimateTokens)
     const { maxTokens, reserveTokens } = this.caps()
-    const total = safeAdd(safeAdd(this.used(), this.reservedTokens), safeAdd(estimate, reserveTokens))
+    const total = plus(plus(this.used(), this.reservedTokens), plus(estimate, reserveTokens))
     return total <= maxTokens
   }
 
@@ -181,7 +182,7 @@ export class Ledger {
   reserve(estimateTokens: number): void {
     const amount = toCount(estimateTokens)
     if (amount === 0) return
-    this.reservedTokens = safeAdd(this.reservedTokens, amount)
+    this.reservedTokens = plus(this.reservedTokens, amount)
   }
 
   /** 原子"查 + 占"：true 表示已占额，可以放心 await 去跑；false 表示一分钱都没占 */
@@ -203,12 +204,12 @@ export class Ledger {
     const incoming = cleanUsage(usage)
     const current = cleanUsage(this.plan.usage)
     const next: PlanUsage = {
-      requests: safeAdd(current.requests, incoming.requests),
-      inputTokens: safeAdd(current.inputTokens, incoming.inputTokens),
-      outputTokens: safeAdd(current.outputTokens, incoming.outputTokens),
-      cacheReadTokens: safeAdd(current.cacheReadTokens, incoming.cacheReadTokens),
-      cacheWriteTokens: safeAdd(current.cacheWriteTokens, incoming.cacheWriteTokens),
-      estimatedTokens: safeAdd(current.estimatedTokens, incoming.estimatedTokens),
+      requests: plus(current.requests, incoming.requests),
+      inputTokens: plus(current.inputTokens, incoming.inputTokens),
+      outputTokens: plus(current.outputTokens, incoming.outputTokens),
+      cacheReadTokens: plus(current.cacheReadTokens, incoming.cacheReadTokens),
+      cacheWriteTokens: plus(current.cacheWriteTokens, incoming.cacheWriteTokens),
+      estimatedTokens: plus(current.estimatedTokens, incoming.estimatedTokens),
     }
     this.plan.usage.requests = next.requests
     this.plan.usage.inputTokens = next.inputTokens

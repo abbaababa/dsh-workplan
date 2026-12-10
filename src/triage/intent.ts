@@ -1,4 +1,4 @@
-// 意图解析与校验（9.1.0 第三次全量重写）。
+// 意图解析与校验（9.1.0 第四次全量重写）。
 //
 // 四类结论：
 //   ask    —— 需要先向用户确认（用户明确要求先问，或任务信息确实不足）
@@ -12,8 +12,9 @@
 //   2) 校验模型生成的问题确实是"具体、能回答、能对上任务"的问题；
 //   3) 保留独立的 classifyIntent 入口，供单测与工具复用（不参与主流程）。
 //
-// 与上一版相比对外行为不变：结论集合、过滤口径、兜底文字全部一致，
-// 内部改成"过滤器表 + 锚点匹配"的写法，便于单独增删过滤规则。
+// 第四次的写法：把"拒收口径"做成一张可逐条勾选的表（QUESTION_GATES），
+// 把"kind 同义写法"做成有序匹配表（KIND_MATCHERS）。判定顺序、过滤口径、
+// 兜底文字与上一版完全一致，行为差异应为零。
 
 import type { Failure } from '../core/errors.js'
 import { clampText } from '../core/text.js'
@@ -29,6 +30,7 @@ export interface IntentResult {
   source: 'model' | 'fallback'
 }
 
+/** 意图提示词：原文与上一版逐字一致（提示词改了就等于改了行为） */
 export const INTENT_INSTRUCTION = [
   '判断这条用户消息属于哪一类，只输出一个 JSON：',
   '{"kind":"ask|meta|clear|ignore","questions":["需要问用户的具体问题"],"reason":"不超过30字"}',
@@ -39,6 +41,8 @@ export const INTENT_INSTRUCTION = [
   'questions 只在 ask 时填写，最多 3 条；每条必须指向任务里的具体内容（对象/数据/时间/格式/验收口径），',
   '不许问"你要我问什么""哪些地方需要确认"这种空话，也不许问"是/否"废话题。',
 ].join('\n')
+
+/* ── 1. 问题过滤口径 ───────────────────────────────────────────────── */
 
 /** 空话问题：等于把"该问什么"又丢回给用户，问了也补不出信息 */
 const FILLER_QUESTION =
@@ -53,7 +57,34 @@ const VAGUE_QUESTION = /^(?:你|您)?(?:希望|想要|需要)(?:我)?(?:怎么|�
 /** 问题长度门槛：太短问不出东西，太长模型在堆废话 */
 const MIN_QUESTION_CHARS = 6
 const MAX_QUESTION_CHARS = 160
+
+/** 一次最多收几条问题（与卡片协议一致） */
 const MAX_QUESTIONS = 3
+
+/** 一条问题被判"不合格"的全部理由；命中任一即拒收 */
+interface QuestionGate {
+  readonly name: string
+  readonly reject: (question: string) => boolean
+}
+
+const QUESTION_GATES: readonly QuestionGate[] = [
+  {
+    name: '长度',
+    reject: (question) => question.length < MIN_QUESTION_CHARS || question.length > MAX_QUESTION_CHARS,
+  },
+  { name: '空话', reject: (question) => FILLER_QUESTION.test(question) },
+  { name: '是否题', reject: (question) => YES_NO_QUESTION.test(question) },
+  { name: '空泛问法', reject: (question) => VAGUE_QUESTION.test(question) },
+]
+
+/* ── 2. 问题是否"扎根"在任务里 ─────────────────────────────────────── */
+
+/** 两字片段：中文里最小的、能表达含义的比对单位 */
+const GRAM_SIZE = 2
+/** 任务里的数字/英文锚点："12月31日""iPhone""csv"这类关键词 */
+const ANCHOR = /[a-z][a-z0-9_.-]{2,}|\d{2,}/g
+/** 纯空白/纯标点的片段没有区分度，不参与比对 */
+const NOISE_GRAM = /^[\s\p{P}]+$/u
 
 /**
  * 问题是否"扎根"在任务里：与任务有 2 字共同片段，或命中任务里的数字/英文锚点。
@@ -65,23 +96,20 @@ function isGroundedInTask(question: string, task: string): boolean {
   if (!lowerTask) return false
 
   // ① 与任务有 2 字以上的共同片段（中文最常见；空白与标点不算）
-  for (let index = 0; index + 2 <= lowerQuestion.length; index += 1) {
-    const gram = lowerQuestion.slice(index, index + 2)
-    if (/^[\s\p{P}]+$/u.test(gram)) continue
+  for (let index = 0; index + GRAM_SIZE <= lowerQuestion.length; index += 1) {
+    const gram = lowerQuestion.slice(index, index + GRAM_SIZE)
+    if (NOISE_GRAM.test(gram)) continue
     if (lowerTask.includes(gram)) return true
   }
 
-  // ② 任务里的数字/英文词出现在问题里（"12月31日""iPhone""csv"这类锚点）
-  const anchors = lowerTask.match(/[a-z][a-z0-9_.-]{2,}|\d{2,}/g) ?? []
+  // ② 任务里的数字/英文词出现在问题里
+  const anchors = lowerTask.match(ANCHOR) ?? []
   return anchors.some((anchor) => lowerQuestion.includes(anchor))
 }
 
-/** 是不是"不合格问题"：空话、是否题、空泛问法、长度不对，命中任一即拒收 */
+/** 是不是"不合格问题"：长度、空话、是否题、空泛问法，命中任一即拒收 */
 function isRejectedQuestion(question: string): boolean {
-  if (question.length < MIN_QUESTION_CHARS || question.length > MAX_QUESTION_CHARS) return true
-  if (FILLER_QUESTION.test(question)) return true
-  if (YES_NO_QUESTION.test(question)) return true
-  return VAGUE_QUESTION.test(question)
+  return QUESTION_GATES.some((gate) => gate.reject(question))
 }
 
 /**
@@ -104,17 +132,32 @@ export function validateQuestions(questions: readonly string[], task: string): s
   return accepted
 }
 
+/* ── 3. kind 收窄 ───────────────────────────────────────────────────── */
+
+type KindMatcher = { readonly kind: IntentKind; readonly hit: (value: string, has: (word: string) => boolean) => boolean }
+
+/**
+ * kind 的同义写法，按顺序匹配（先命中先算）。
+ * 用分词判断，避免把 "task" 里的 "ask" 误认成提问。
+ */
+const KIND_MATCHERS: readonly KindMatcher[] = [
+  { kind: 'ignore', hit: (value, has) => has('ignore') || value.includes('忽略') },
+  {
+    kind: 'ask',
+    hit: (value, has) =>
+      has('ask') || has('clarify') || has('confirm') || value.includes('询问') || value.includes('提问'),
+  },
+  { kind: 'meta', hit: (value, has) => has('meta') || value.includes('meta') || value.includes('插件') },
+  { kind: 'clear', hit: (value, has) => has('clear') || has('ready') || value.includes('直接执行') },
+]
+
 /** 把 kind 的同义写法收窄成四类；认不出返回 null（宁可当解析失败，也不猜） */
 function readIntentKind(raw: string | null): IntentKind | null {
   const value = (raw ?? '').trim().toLowerCase()
   if (!value) return null
-  // 按分词匹配，避免把 "task" 里的 "ask" 误认成提问
   const words = value.split(/[\s_\-/,]+/).filter(Boolean)
   const has = (word: string): boolean => words.includes(word) || value === word
-  if (has('ignore') || value.includes('忽略')) return 'ignore'
-  if (has('ask') || has('clarify') || has('confirm') || value.includes('询问') || value.includes('提问')) return 'ask'
-  if (has('meta') || value.includes('meta') || value.includes('插件')) return 'meta'
-  if (has('clear') || has('ready') || value.includes('直接执行')) return 'clear'
+  for (const matcher of KIND_MATCHERS) if (matcher.hit(value, has)) return matcher.kind
   return null
 }
 
@@ -132,6 +175,8 @@ export function parseIntentPayload(text: string): IntentResult | null {
   return { kind, questions, reason, source: 'model' }
 }
 
+/* ── 4. 独立入口（兼容用） ─────────────────────────────────────────── */
+
 export interface IntentDeps {
   callModel?: (prompt: string) => Promise<{ ok: true; text: string } | { ok: false; error: Failure }>
   fallback?: (text: string) => IntentResult
@@ -140,10 +185,7 @@ export interface IntentDeps {
 }
 
 /** 调一次模型并收窄结果；抛异常/失败/解析不出都返回 null，由调用方走兜底 */
-async function askModelForIntent(
-  deps: IntentDeps,
-  prompt: string,
-): Promise<IntentResult | null> {
+async function askModelForIntent(deps: IntentDeps, prompt: string): Promise<IntentResult | null> {
   if (typeof deps.callModel !== 'function') return null
   let answer: { ok: true; text: string } | { ok: false; error: Failure } | null = null
   try {

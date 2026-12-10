@@ -13,6 +13,8 @@ export type Workload = 'small' | 'medium' | 'large'
 export type EffortTier = 'light' | 'heavy' | 'critical'
 /** 档位来源：规则/模型/人工/失败升级/省钱模式/旧档默认 */
 export type EffortSource = 'rule' | 'model' | 'manual' | 'escalated' | 'economy' | 'fallback'
+/** 质量目标：quality 0.95 / balanced 0.90 / economy 0.80 */
+export type QualityMode = 'quality' | 'balanced' | 'economy'
 
 export interface AcceptanceCriterion {
   id: string
@@ -37,6 +39,14 @@ export interface Subtask {
   effortTier?: EffortTier
   effortReason?: string
   effortSource?: EffortSource
+  /** 共识档（三参谋+风险下限），用于记账时计算"差距" */
+  effortConsensus?: EffortTier
+  /** 期望值给出的成功率（0-1） */
+  effortConfidence?: number
+  /** 期望值给出的预估 token 花费 */
+  effortCost?: number
+  /** 拆解模型顺手给的难度建议（不额外调用） */
+  effortHint?: { tier: EffortTier; confidence: number }
 }
 
 export type ArtifactKind = 'file' | 'url' | 'note'
@@ -191,6 +201,8 @@ export interface Plan {
   degradation: string | null
   /** 可选：旧档/测试构造可缺省，运行时按 adaptive 处理 */
   effortMode?: EffortMode
+  /** 质量目标：quality/balanced/economy */
+  qualityMode?: QualityMode
   /** 用户显式开启"省钱模式"：降一档，critical 不降 */
   economyMode?: boolean
   /** 计划创建时按档位估算的 token 花费（null=未估算） */

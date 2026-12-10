@@ -1,6 +1,7 @@
-// 9.1.0 第三次重写（难度分级）界面与工具的单测：
-//   1. plan 工具的 effortMode / economyMode 可选参数校验与透传；
-//   2. plan 返回的子任务带 effortTier / effortReason（存在时），旧字段口径不变；
+// 9.1.0 第四次重写（期望值选档）界面与工具的单测：
+//   1. plan 工具的 effortMode / economyMode / qualityMode 可选参数校验与透传；
+//   2. plan 返回的子任务带 effortTier / effortReason（存在时），
+//      以及 effortConsensus / effortConfidence / effortCost（存在时），旧字段口径不变；
 //   3. 看板渲染档位小标签（轻 · low / 重 · high / 关键 · max，title=理由）与"难度分布"行；
 //   4. 旧数据（没有档位字段）正常显示、不报错、不出现空标签。
 //
@@ -119,6 +120,38 @@ test('plan 工具：effortMode / economyMode 非法值一律拒收，且不调�
   assert.equal(service.calls.length, 0, '参数不合格时不允许调用业务层')
 })
 
+test('plan 工具：qualityMode 透传给 service，缺省不传由 service 取默认', async () => {
+  const service = fakeService()
+  const planTool = createWorkplanPlanTool(service)
+
+  const value = await call(planTool, { task: '复杂任务', qualityMode: 'quality' })
+  assert.equal(value.ok, true)
+  const forwarded = service.calls.find((item) => item[0] === 'planTask')[1]
+  assert.equal(forwarded.qualityMode, 'quality', 'qualityMode 必须原样传给 service')
+
+  const economy = await call(planTool, { task: '复杂任务', qualityMode: 'economy' })
+  assert.equal(economy.ok, true)
+  const second = service.calls.filter((item) => item[0] === 'planTask')[1][1]
+  assert.equal(second.qualityMode, 'economy')
+
+  const plain = await call(planTool, { task: '复杂任务' })
+  assert.equal(plain.ok, true)
+  const third = service.calls.filter((item) => item[0] === 'planTask')[2][1]
+  assert.equal('qualityMode' in third, false, '没给 qualityMode 时不要伪造字段')
+})
+
+test('plan 工具：qualityMode 非法值拒收，且不调用业务层', async () => {
+  const service = fakeService()
+  const planTool = createWorkplanPlanTool(service)
+
+  const bad = await call(planTool, { task: '复杂任务', qualityMode: 'fast' })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error.code, 'CONFIG_INVALID')
+  assert.ok(bad.error.message.includes('qualityMode 只能是'), bad.error.message)
+  assert.ok(bad.error.message.includes('balanced'), '错误信息要告诉模型合法值')
+  assert.equal(service.calls.length, 0, '参数不合格时不允许调用业务层')
+})
+
 test('plan 工具：返回子任务档位字段（存在时），无字段/脏值不凭空造', async () => {
   const service = fakeService()
   const planTool = createWorkplanPlanTool(service)
@@ -145,6 +178,64 @@ test('plan 工具：返回子任务档位字段（存在时），无字段/脏�
   const denied = await call(createWorkplanPlanTool(fakeService()), { task: '复杂任务' }, CHILD)
   assert.equal(denied.ok, false)
   assert.equal(denied.error.code, 'NOT_AUTHORIZED')
+})
+
+test('plan 工具：返回期望值字段（存在时），越界/脏值丢弃，0 是合法值', async () => {
+  const service = fakeService({
+    async planTask(input) {
+      service.calls.push(['planTask', input])
+      return {
+        ok: true,
+        value: {
+          decision: 'plan',
+          triage: { kind: 'complex', confidence: 0.9, reason: '多步骤', source: 'model' },
+          plan: {
+            planId: 'P10',
+            state: 'ready',
+            pendingQuestions: [],
+            subtasks: [
+              subtask('E1', {
+                effortTier: 'heavy',
+                effortReason: '多步分析',
+                effortConsensus: 'critical',
+                effortConfidence: 0.82,
+                effortCost: 4600,
+              }),
+              subtask('E2', { effortConsensus: 'bogus', effortConfidence: 1.5, effortCost: -1 }),
+              subtask('E3', { effortConfidence: 0, effortCost: 0 }),
+              subtask('E4', { effortConfidence: '0.9', effortCost: 3999.6 }),
+              subtask('E5'),
+            ],
+          },
+          strategy: 'model',
+          note: '已建计划 P10',
+        },
+      }
+    },
+  })
+  const planTool = createWorkplanPlanTool(service)
+  const value = await call(planTool, { task: '复杂任务' })
+  assert.equal(value.ok, true)
+  assert.equal(value.subtasks.length, 5)
+
+  const [first, second, third, fourth, fifth] = value.subtasks
+  assert.deepEqual(first, {
+    id: 'E1',
+    title: '子任务 E1',
+    deliverable: 'out/E1.md',
+    dependsOn: [],
+    effortTier: 'heavy',
+    effortReason: '多步分析',
+    effortConsensus: 'critical',
+    effortConfidence: 0.82,
+    effortCost: 4600,
+  })
+  assert.deepEqual(second, { id: 'E2', title: '子任务 E2', deliverable: 'out/E2.md', dependsOn: [] }, '越界/脏值一律丢弃')
+  assert.equal(third.effortConfidence, 0, '0 是合法成功率，不能被当成没给')
+  assert.equal(third.effortCost, 0, '0 是合法花费，不能被当成没给')
+  assert.equal(fourth.effortConfidence, undefined, '字符串不是数字，丢弃')
+  assert.equal(fourth.effortCost, 4000, '花费按 tokens 取整')
+  assert.deepEqual(fifth, { id: 'E5', title: '子任务 E5', deliverable: 'out/E5.md', dependsOn: [] }, '旧数据保持四字段')
 })
 
 // ───────────────────────────── 看板：档位标签与兼容 ─────────────────────────────

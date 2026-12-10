@@ -1,4 +1,4 @@
-// 任务会诊（9.1.0 第三次全量重写）：用**一次**模型调用同时回答三件事：
+// 任务会诊（9.1.0 第四次全量重写）：用**一次**模型调用同时回答三件事：
 //   1) 这活是简单还是复杂？
 //   2) 要不要先问用户？
 //   3) 要问哪几个问题（必须带 2-4 个可点选选项、推荐项、multiSelect）？
@@ -6,10 +6,12 @@
 // 为什么合并成一次：每多一次调用就多一份输入钱，而且两次结论会互相打架
 // （一个说复杂、一个说信息够），最终让用户看到自相矛盾的计划。
 //
-// 顺序（省钱的硬约束）：
+// 顺序（省钱的硬约束，与上一版完全一致）：
 //   规则能定"明显简单"          → 直接结束，0 次模型调用；
 //   规则能定"明显复杂且结构清楚" → 0 次模型调用（编号步骤 + 明确产物，且用户没要求先问）；
-//   其余                        → 1 次模型调用（结论按"文本 + 模型 + 规则版本"缓存）。
+//   缓存命中                    → 0 次模型调用（键 = 文本 + 模型 + 规则版本）；
+//   其余                        → 1 次模型调用；
+//   模型不可用/输出不可用        → 如实标注 fallback，绝不编造结论。
 //
 // 硬闸门（契约 1.2）：
 //   用户明确写"不清楚先问、确认后再开始" → 必须问。模型只能补充问题，
@@ -18,8 +20,12 @@
 // 降级纪律：模型不可用时不假装成功。source='fallback' 会写进返回值，
 // 上层据此"建计划但不自动执行"，并在界面上说明原因。
 //
-// 第三次重写新增（可选、本次不产出）：TaskAssessment.effortHint 预留接口，
-// 供后续"按难度分配推理等级"时把规则/模型给出的档位建议一并带出；不填就是没有，不影响任何旧路径。
+// 第四次的写法：把"解析、规则结论、缓存结论、模型结论、兜底结论"拆成五个小函数，
+// assessTask 只负责按顺序试；每个小函数返回 null 表示"这一步给不出结论，交给下一步"。
+// 结论、来源标注、缓存写入时机、提示词原文全部与上一版逐字一致。
+//
+// TaskAssessment.effortHint 是拆解阶段的透传位（类型来自 plan/effort.ts 的 EffortHint）：
+// 会诊本身不产出档位建议，字段缺席即"没有建议"，不改变任何旧路径。
 
 import type { Failure } from '../core/errors.js'
 import type { TriageResult } from '../core/types.js'
@@ -40,8 +46,7 @@ export interface TaskAssessment {
   /** rule=规则定案（0 调用）；model=模型定案；cache=缓存；fallback=模型不可用 */
   source: 'rule' | 'model' | 'cache' | 'fallback'
   /**
-   * 预留接口（第三次重写新增，本次不产出）：
-   * 等"按难度分配推理等级"接进来时，由这里带出档位建议；不填=没有建议，行为与旧版一致。
+   * 拆解阶段的档位建议透传位（类型来自 plan/effort.ts）：会诊不产出，缺席=没有建议。
    */
   effortHint?: EffortHint
 }
@@ -53,6 +58,7 @@ export interface AssessDeps {
   modelKey?: string
 }
 
+/** 会诊提示词：原文与上一版逐字一致（提示词也是行为的一部分，不能顺手改） */
 export const ASSESS_INSTRUCTION = [
   '你是任务会诊器。读完用户消息，只输出一个 JSON：',
   '{"complex":true,"ask":false,"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2","选项3"],"recommended":0,"multiSelect":false}],"reason":"不超过30字"}',
@@ -75,9 +81,36 @@ export interface ParsedAssessment {
 }
 
 /** 置信度只做展示：没有就给 0.7，越界收回 [0.3, 0.95] */
+const CONFIDENCE_DEFAULT = 0.7
+const CONFIDENCE_FLOOR = 0.3
+const CONFIDENCE_CEIL = 0.95
+
 function clampConfidence(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return 0.7
-  return Math.min(0.95, Math.max(0.3, value))
+  if (typeof value !== 'number' || !Number.isFinite(value)) return CONFIDENCE_DEFAULT
+  return Math.min(CONFIDENCE_CEIL, Math.max(CONFIDENCE_FLOOR, value))
+}
+
+/** kind 字段的同义写法探测器：模型爱把结论塞进 kind/type 里 */
+const KIND_META = /meta|插件/
+const KIND_COMPLEX = /complex|复杂/
+const KIND_SIMPLE = /simple|简单/
+const KIND_ASK = /ask|问/
+
+interface KindFacts {
+  /** 讨论插件本身（不是提任务） */
+  meta: boolean
+  /** null=kind 没表态，交给 complex 布尔字段 */
+  complex: boolean | null
+  /** kind 说"要问"（ask 布尔字段缺席时的备选） */
+  asks: boolean
+}
+
+function readKindFacts(kind: string): KindFacts {
+  return {
+    meta: KIND_META.test(kind),
+    complex: KIND_COMPLEX.test(kind) ? true : KIND_SIMPLE.test(kind) ? false : null,
+    asks: KIND_ASK.test(kind),
+  }
 }
 
 /**
@@ -88,30 +121,31 @@ export function parseAssessmentPayload(text: string, task = ''): ParsedAssessmen
   const record = parseJsonObject(text)
   if (!record) return null
 
-  const kind = (pickString(record, ['kind', 'type'], 20) ?? '').toLowerCase()
-  const meta = /meta|插件/.test(kind)
-  const kindComplex = /complex|复杂/.test(kind) ? true : /simple|简单/.test(kind) ? false : null
-  const complex = typeof record.complex === 'boolean' ? record.complex : kindComplex
-  const askFromKind = /ask|问/.test(kind)
-  const ask = meta ? false : typeof record.ask === 'boolean' ? record.ask : askFromKind
-  const questions = meta ? [] : parseQuestionsPayload(text, task)
+  const kindFacts = readKindFacts((pickString(record, ['kind', 'type'], 20) ?? '').toLowerCase())
+  // 布尔字段优先，kind 只是备选：两者都在时以显式字段为准
+  const complex = typeof record.complex === 'boolean' ? record.complex : kindFacts.complex
+  const ask = kindFacts.meta ? false : typeof record.ask === 'boolean' ? record.ask : kindFacts.asks
+  // meta 消息不问问题；其余交给问题解析器（没有选项的问题在那里就被拒收）
+  const questions = kindFacts.meta ? [] : parseQuestionsPayload(text, task)
   const reason = (pickString(record, ['reason', 'why'], 60) ?? '模型判定').slice(0, 60)
 
   return {
     complex,
     ask,
     questions,
-    meta,
+    meta: kindFacts.meta,
     reason,
     confidence: clampConfidence(record.confidence),
   }
 }
 
 /** 结构已经清楚（编号步骤 + 明确产物），且用户没要求先问：不需要模型也敢直接做 */
+const CLEAR_BULLET = /^\s*(?:\d+[.、)）]|[-*•])\s+\S/
+const CLEAR_DELIVERABLE = /(报告|文档|表格|清单|脚本|代码|方案|readme|ppt|文件|页面|html)/i
+
 function looksStructurallyClear(text: string): boolean {
-  const steps = text.split('\n').filter((line) => /^\s*(?:\d+[.、)）]|[-*•])\s+\S/.test(line)).length
-  const deliverable = /(报告|文档|表格|清单|脚本|代码|方案|readme|ppt|文件|页面|html)/i.test(text)
-  return steps >= 2 && deliverable
+  const steps = text.split('\n').filter((line) => CLEAR_BULLET.test(line)).length
+  return steps >= 2 && CLEAR_DELIVERABLE.test(text)
 }
 
 /** 不需要建计划的会诊结论：给空消息与"模型不可用且没有干活信号"共用 */
@@ -167,14 +201,14 @@ async function consultModel(
 }
 
 /**
- * 任务会诊：规则 → 缓存 → 一次模型调用。
- * 永不抛异常（模型调用异常按不可用处理）；降级一律写进 source 与 reason。
+ * 规则层结论：明显简单 / 明显复杂且结构清楚。
+ * 只读文本，不碰缓存与模型；返回 null 表示"规则不敢定案"。
  */
-export async function assessTask(rawText: string, deps: AssessDeps = {}): Promise<TaskAssessment> {
-  const text = normalizeTaskText(rawText)
-  if (!text) return quietAssessment('空消息：没有可执行内容', 'rule')
-
-  const rule = ruleTriage(text)
+function ruleVerdict(
+  text: string,
+  rule: TriageResult | null,
+  directive: boolean,
+): TaskAssessment | null {
   // 明显简单：插件完全不参与（不建计划），因此不存在"问不问"的问题
   if (rule?.kind === 'simple') {
     return {
@@ -184,9 +218,6 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
       source: 'rule',
     }
   }
-
-  // 硬闸门：用户写了"不清楚先问"就必须问（不看"直接做"授权；后者在没有提问要求时才生效）
-  const directive = hasClarifyDirective(text)
 
   // 用户没要求先问、规则已判复杂、且结构清楚：0 次模型调用
   if (!directive && rule?.kind === 'complex' && looksStructurallyClear(text)) {
@@ -198,57 +229,79 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
     }
   }
 
-  // ——— 缓存：同样的文本 + 同样的模型 + 同样的规则版本，才允许复用旧结论 ———
-  const modelKey = deps.modelKey ?? 'unknown'
-  const cacheKey = deps.cache ? deps.cache.keyFor(text, modelKey) : null
-  const cached = cacheKey && deps.cache ? deps.cache.get(cacheKey) : null
-  if (cached) {
-    const usable = directive ? forceCachedAsk(cached) : cached
-    const questions = usable.intent.kind === 'ask' ? usable.questions : []
-    // 缓存里只有"要问"没有问题：留给 service 用模型现生成一次；模型失败才用兜底题
-    return {
-      triage: usable.triage,
-      intent: { ...usable.intent, questions: questions.map((item) => item.question) },
-      questions,
-      source: 'cache',
-    }
-  }
+  return null
+}
 
-  // ——— 一次模型会诊 ———
+/** 缓存层结论：同样的文本 + 同样的模型 + 同样的规则版本，才允许复用旧结论 */
+function cachedVerdict(
+  deps: AssessDeps,
+  text: string,
+  directive: boolean,
+): TaskAssessment | null {
+  if (!deps.cache) return null
+  const cached = deps.cache.get(deps.cache.keyFor(text, deps.modelKey ?? 'unknown'))
+  if (!cached) return null
+  const usable = directive ? forceCachedAsk(cached) : cached
+  const questions = usable.intent.kind === 'ask' ? usable.questions : []
+  // 缓存里只有"要问"没有问题：留给 service 用模型现生成一次；模型失败才用兜底题
+  return {
+    triage: usable.triage,
+    intent: { ...usable.intent, questions: questions.map((item) => item.question) },
+    questions,
+    source: 'cache',
+  }
+}
+
+/** 模型层结论：一次会诊调用；硬闸门在此重新套用，结论同时写回缓存 */
+async function modelVerdict(
+  deps: AssessDeps,
+  text: string,
+  rule: TriageResult | null,
+  directive: boolean,
+  cacheKey: string | null,
+): Promise<TaskAssessment | null> {
   const prompt = `${ASSESS_INSTRUCTION}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
   const parsed = await consultModel(deps, prompt, text)
-  if (parsed) {
-    const meta = parsed.meta && !directive
-    // 模型说"不用问"但用户明确要求先问：硬闸门优先，理由也要如实写清
-    const forcedAsk = directive && !parsed.ask
-    const reason = forcedAsk ? '用户明确要求先问，按硬闸门必须问' : parsed.reason
-    let complex = parsed.complex ?? rule?.kind === 'complex'
-    // 硬闸门：要求先问 / 模型说要问，都意味着这是需要建计划的任务
-    if (directive || parsed.ask) complex = true
-    const ask = meta ? false : parsed.ask || directive
-    // 模型说要问却没给出合格问题：留给 service 用专门的提问调用生成；失败才用兜底题
-    const questions = ask ? (meta ? [] : parsed.questions) : []
+  if (!parsed) return null
 
-    const triage: TriageResult = meta
-      ? { kind: 'simple', confidence: 0.9, reason: parsed.reason, source: 'model' }
-      : {
-          kind: complex ? 'complex' : 'simple',
-          confidence: parsed.confidence,
-          reason,
-          source: 'model',
-        }
-    const intent: IntentResult = meta
-      ? { kind: 'meta', questions: [], reason: parsed.reason, source: 'model' }
-      : ask
-        ? askIntent(questions, reason, 'model')
-        : { kind: 'clear', questions: [], reason, source: 'model' }
+  const meta = parsed.meta && !directive
+  // 模型说"不用问"但用户明确要求先问：硬闸门优先，理由也要如实写清
+  const forcedAsk = directive && !parsed.ask
+  const reason = forcedAsk ? '用户明确要求先问，按硬闸门必须问' : parsed.reason
 
-    if (cacheKey && deps.cache) deps.cache.set(cacheKey, { triage, intent, questions })
-    return { triage, intent, questions, source: 'model' }
-  }
+  let complex = parsed.complex ?? rule?.kind === 'complex'
+  // 硬闸门：要求先问 / 模型说要问，都意味着这是需要建计划的任务
+  if (directive || parsed.ask) complex = true
+  const ask = meta ? false : parsed.ask || directive
+  // 模型说要问却没给出合格问题：留给 service 用专门的提问调用生成；失败才用兜底题
+  const questions = ask ? (meta ? [] : parsed.questions) : []
 
-  // ——— 兜底：模型不可用/输出无法解析。如实标注来源，绝不编造成"模型结论" ———
+  const triage: TriageResult = meta
+    ? { kind: 'simple', confidence: 0.9, reason: parsed.reason, source: 'model' }
+    : {
+        kind: complex ? 'complex' : 'simple',
+        confidence: parsed.confidence,
+        reason,
+        source: 'model',
+      }
+  const intent: IntentResult = meta
+    ? { kind: 'meta', questions: [], reason: parsed.reason, source: 'model' }
+    : ask
+      ? askIntent(questions, reason, 'model')
+      : { kind: 'clear', questions: [], reason, source: 'model' }
+
+  if (cacheKey && deps.cache) deps.cache.set(cacheKey, { triage, intent, questions })
+  return { triage, intent, questions, source: 'model' }
+}
+
+/**
+ * 兜底层结论：模型不可用/输出无法解析时，按"确定性规则"给保守结论。
+ * 如实标注来源，绝不编造成"模型结论"。
+ */
+function fallbackVerdict(text: string, rule: TriageResult | null, directive: boolean): TaskAssessment {
   const reasonSuffix = '判定模型不可用，按保守策略处理且不自动执行'
+
+  // 讨论插件本身且没有干活信号：不建计划、不执行
   if (!directive && isMetaAboutPlugin(text) && !hasWorkSignal(text)) {
     return {
       triage: { kind: 'simple', confidence: 0.6, reason: '在讨论插件本身，不是提任务', source: 'fallback' },
@@ -258,6 +311,7 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
     }
   }
 
+  // 用户要求先问：没有模型也必须给出带选项的兜底题
   if (directive) {
     const questions = fallbackQuestions()
     return {
@@ -279,6 +333,32 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
   }
 
   return quietAssessment('没有干活信号；判定模型不可用，按简单处理', 'fallback')
+}
+
+/**
+ * 任务会诊：规则 → 缓存 → 一次模型调用 → 确定性兜底。
+ * 永不抛异常（模型调用异常按不可用处理）；降级一律写进 source 与 reason。
+ */
+export async function assessTask(rawText: string, deps: AssessDeps = {}): Promise<TaskAssessment> {
+  const text = normalizeTaskText(rawText)
+  if (!text) return quietAssessment('空消息：没有可执行内容', 'rule')
+
+  const rule = ruleTriage(text)
+  // 硬闸门：用户写了"不清楚先问"就必须问（不看"直接做"授权；后者在没有提问要求时才生效）
+  const directive = hasClarifyDirective(text)
+
+  const byRule = ruleVerdict(text, rule, directive)
+  if (byRule) return byRule
+
+  const byCache = cachedVerdict(deps, text, directive)
+  if (byCache) return byCache
+
+  const modelKey = deps.modelKey ?? 'unknown'
+  const cacheKey = deps.cache ? deps.cache.keyFor(text, modelKey) : null
+  const byModel = await modelVerdict(deps, text, rule, directive, cacheKey)
+  if (byModel) return byModel
+
+  return fallbackVerdict(text, rule, directive)
 }
 
 /**

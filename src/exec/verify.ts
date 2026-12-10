@@ -1,4 +1,4 @@
-// 机器核验（9.1.0 第三次全量重写，行为与第二次一致）。
+// 机器核验（9.1.0 第四次全量重写；口径与第二次/第三次一致，只重排实现与注释）。
 //
 // 一句话口径：只信"可复核的事实"，不信子代理的自述。逐条落地为：
 //   1. 证据块不合规（暗号错/回显模板/缺 status）→ 直接不通过；
@@ -9,7 +9,7 @@
 //   6. 只读任务用 mtime 判断"是不是这次被改写"（只读任务偷偷写文件 = 违规），
 //      插件自身数据目录（ignorePaths）的 mtime 变化是插件写的，不算违规；
 //   7. 安全允许清单内的命令由本模块真实执行，真实退出码覆盖自报值，其余如实保留
-//      source='self'（自报就写自报，绝不把自报当实测）。
+//      source='self'（自报就写自报，绝不把自报当实测）；
 //   8. 探测类命令（test/find/grep/ls/stat…）非 0 退出本身可能就是结论，不能当失败。
 //
 // 为什么不用 shell：spawnSync 不经过 shell，引号、空格、中文文件名都按字节传参；
@@ -53,6 +53,7 @@ const MAX_OUTPUT_CHARS = 400
 const MAX_GAPS = 12
 const MTIME_TOLERANCE_MS = 1_000
 const MAX_BUFFER = 2 * 1024 * 1024
+
 const SHA256_HEX = /^[a-f0-9]{64}$/i
 /** shell 元字符：本模块自己分词、不经 shell，这些都一律拒绝（含引号内） */
 const SHELL_META = /[;|&><`${}\[\]()\n\r]/
@@ -63,58 +64,61 @@ const PROBE_COMMAND = /^(?:test|if|find|grep|ls|stat|wc|shasum|sha256sum|git\s+(
 
 // ——————————————————————— 磁盘事实 ———————————————————————
 
-function isDirectory(path: string): boolean {
+/** 磁盘上"这一个路径"到底是目录、普通文件、别的东西，还是根本不存在 */
+type PathFact =
+  | { kind: 'missing' }
+  | { kind: 'dir' }
+  | { kind: 'other' }
+  | { kind: 'file'; bytes: number; mtimeMs: number }
+
+function statPath(target: string): PathFact {
+  let stat: ReturnType<typeof statSync>
   try {
-    return statSync(path).isDirectory()
+    stat = statSync(target)
+  } catch {
+    // 不存在与读不到在核验上等价：都拿不到"真实存在"这一事实
+    return { kind: 'missing' }
+  }
+  if (stat.isDirectory()) return { kind: 'dir' }
+  if (!stat.isFile()) return { kind: 'other' }
+  return { kind: 'file', bytes: stat.size, mtimeMs: stat.mtimeMs }
+}
+
+function isDirectory(target: string): boolean {
+  try {
+    return statSync(target).isDirectory()
   } catch {
     // 目录不存在/无权访问：当作"不能在这里执行命令"，由调用方按自报处理
     return false
   }
 }
 
-function resolvePath(cwd: string, ref: string): string {
+function toAbsolute(cwd: string, ref: string): string {
   return isAbsolute(ref) ? ref : join(cwd, ref)
 }
 
-function sha256Of(path: string): string | null {
+function fileDigest(target: string): string | null {
   try {
-    return createHash('sha256').update(readFileSync(path)).digest('hex')
+    return createHash('sha256').update(readFileSync(target)).digest('hex')
   } catch {
     // 读不到就算不出指纹：核验按缺口处理，不编造一个值
     return null
   }
 }
 
-type PathInfo =
-  | { kind: 'missing' }
-  | { kind: 'dir' }
-  | { kind: 'other' }
-  | { kind: 'file'; bytes: number; mtimeMs: number }
-
-function inspectPath(path: string): PathInfo {
-  try {
-    const stat = statSync(path)
-    if (stat.isDirectory()) return { kind: 'dir' }
-    if (!stat.isFile()) return { kind: 'other' }
-    return { kind: 'file', bytes: stat.size, mtimeMs: stat.mtimeMs }
-  } catch {
-    // 不存在与读不到在核验上等价：都拿不到"真实存在"这一事实
-    return { kind: 'missing' }
-  }
-}
-
-function isIgnoredPath(path: string, ignorePaths: readonly string[] | undefined): boolean {
+/** ignorePaths 里任一条是该路径本身或它的祖先目录 → 属于插件自己的写入，不算只读任务改写 */
+function underIgnoredPath(target: string, ignorePaths: readonly string[] | undefined): boolean {
   if (!ignorePaths || ignorePaths.length === 0) return false
-  const target = resolve(path)
+  const absolute = resolve(target)
   return ignorePaths.some((entry) => {
     const base = resolve(entry)
-    return target === base || target.startsWith(`${base}${sep}`)
+    return absolute === base || absolute.startsWith(`${base}${sep}`)
   })
 }
 
 // ——————————————————————— 命令分词 / 白名单 / 真实执行 ———————————————————————
 
-function clampTimeout(timeoutMs: number): number {
+function boundedTimeout(timeoutMs: number): number {
   const value = Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_TIMEOUT_MS
   return Math.max(1, Math.min(MAX_TIMEOUT_MS, value))
 }
@@ -124,25 +128,26 @@ function clampTimeout(timeoutMs: number): number {
  * 拒绝 `; | & > <`、反引号、`$`、`{ } [ ] ( )` 与换行；引号没闭合返回 null。
  */
 export function tokenizeCommand(cmd: string): CommandTokens | null {
-  const text = cmd.trim()
+  const text = typeof cmd === 'string' ? cmd.trim() : ''
   if (!text) return null
   // 换行/回车不是"参数分隔"，而是另一条命令：整体拒绝，绝不拆成两条执行
-  if (/[\n\r]/.test(text)) return null
+  if (text.includes('\n') || text.includes('\r')) return null
 
   const tokens: string[] = []
   let current = ''
   let hasToken = false
-  let quote: '"' | "'" | null = null
+  let openQuote: '"' | "'" | null = null
 
   for (let index = 0; index < text.length; index += 1) {
     const char = text.charAt(index)
 
-    if (quote) {
-      if (char === quote) {
-        quote = null
+    if (openQuote) {
+      if (char === openQuote) {
+        openQuote = null
         continue
       }
-      if (char === '\\' && quote === '"' && index + 1 < text.length) {
+      // 双引号里的反斜杠是转义；单引号里一律按字面处理
+      if (char === '\\' && openQuote === '"' && index + 1 < text.length) {
         index += 1
         current += text.charAt(index)
         hasToken = true
@@ -155,7 +160,7 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
     }
 
     if (char === '"' || char === "'") {
-      quote = char
+      openQuote = char
       hasToken = true
       continue
     }
@@ -178,7 +183,7 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
     hasToken = true
   }
 
-  if (quote) return null
+  if (openQuote) return null
   if (hasToken) tokens.push(current)
   const bin = tokens[0]
   if (!bin) return null
@@ -259,7 +264,7 @@ export function runCommand(
 
   const result = spawnSync(parsed.bin, parsed.args, {
     cwd,
-    timeout: clampTimeout(timeoutMs),
+    timeout: boundedTimeout(timeoutMs),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: MAX_BUFFER,
@@ -299,43 +304,44 @@ export function runCommand(
  * 产物与声明：存在性、非空、字节、指纹、只读改写。
  * 主产物与 artifacts 走同一套磁盘事实，只是主产物不做字节/指纹核对。
  */
-function checkArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyContext, gaps: string[]): void {
+function auditArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyContext, gaps: string[]): void {
   const mainRef = cleanPathRef(subtask.deliverable)
   if (mainRef && PATH_HINT.test(mainRef)) {
-    const info = inspectPath(resolvePath(ctx.cwd, mainRef))
-    if (info.kind === 'missing') gaps.push(`主产物不存在：${mainRef}`)
-    else if (info.kind === 'file' && info.bytes === 0) gaps.push(`主产物是空文件：${mainRef}`)
-    else if (info.kind === 'other') gaps.push(`主产物不是普通文件：${mainRef}`)
+    const fact = statPath(toAbsolute(ctx.cwd, mainRef))
+    if (fact.kind === 'missing') gaps.push(`主产物不存在：${mainRef}`)
+    else if (fact.kind === 'file' && fact.bytes === 0) gaps.push(`主产物是空文件：${mainRef}`)
+    else if (fact.kind === 'other') gaps.push(`主产物不是普通文件：${mainRef}`)
   }
 
   for (const artifact of report.artifacts) {
+    // url/note 类产物不落盘，没有可核对的磁盘事实
     if (artifact.kind !== 'file') continue
     const ref = cleanPathRef(artifact.ref)
     if (!ref) {
       gaps.push('产物路径是空的')
       continue
     }
-    const path = resolvePath(ctx.cwd, ref)
-    const info = inspectPath(path)
-    if (info.kind === 'missing') {
+    const absolute = toAbsolute(ctx.cwd, ref)
+    const fact = statPath(absolute)
+    if (fact.kind === 'missing') {
       gaps.push(`产物不存在：${ref}`)
       continue
     }
     // 目录产物：存在即通过（不核对字节/指纹，也不要求非空）
-    if (info.kind === 'dir') continue
-    if (info.kind !== 'file') {
+    if (fact.kind === 'dir') continue
+    if (fact.kind !== 'file') {
       gaps.push(`产物不是普通文件：${ref}`)
       continue
     }
-    if (info.bytes === 0) gaps.push(`产物是空文件：${ref}`)
-    if (artifact.bytes !== null && artifact.bytes !== info.bytes) {
-      gaps.push(`产物大小不符：${ref}（声明 ${artifact.bytes} 字节，实际 ${info.bytes} 字节）`)
+    if (fact.bytes === 0) gaps.push(`产物是空文件：${ref}`)
+    if (artifact.bytes !== null && artifact.bytes !== fact.bytes) {
+      gaps.push(`产物大小不符：${ref}（声明 ${artifact.bytes} 字节，实际 ${fact.bytes} 字节）`)
     }
     if (artifact.sha256 !== null) {
       if (!SHA256_HEX.test(artifact.sha256)) {
         gaps.push(`产物指纹格式不对（应为 64 位十六进制）：${ref}`)
       } else {
-        const actual = sha256Of(path)
+        const actual = fileDigest(absolute)
         if (actual === null) gaps.push(`产物无法读取，算不出指纹：${ref}`)
         else if (actual !== artifact.sha256.toLowerCase()) gaps.push(`产物指纹不一致：${ref}`)
       }
@@ -343,8 +349,8 @@ function checkArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyCont
     if (
       subtask.readOnly &&
       ctx.startedAt !== undefined &&
-      info.mtimeMs > ctx.startedAt + MTIME_TOLERANCE_MS &&
-      !isIgnoredPath(path, ctx.ignorePaths)
+      fact.mtimeMs > ctx.startedAt + MTIME_TOLERANCE_MS &&
+      !underIgnoredPath(absolute, ctx.ignorePaths)
     ) {
       gaps.push(`只读任务改写了文件：${ref}`)
     }
@@ -381,12 +387,12 @@ function executeDeclaredCommands(report: SubtaskReport, ctx: VerifyContext): Com
   return proofs
 }
 
-function isProbeCommand(cmd: string): boolean {
+function looksLikeProbe(cmd: string): boolean {
   return PROBE_COMMAND.test(cmd.trim())
 }
 
 /** 命令证据：代码类必须有命令；任何命令的真实退出码非 0 都是缺口（探测类除外） */
-function checkCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], gaps: string[]): void {
+function auditCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], gaps: string[]): void {
   if (subtask.kind === 'code') {
     if (proofs.length === 0) gaps.push('代码类任务没有给出任何命令证据')
     for (const proof of proofs) {
@@ -397,12 +403,23 @@ function checkCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], g
   }
   for (const proof of proofs) {
     if (proof.exit === null || proof.exit === 0) continue
-    if (isProbeCommand(proof.cmd)) continue // 探测类：非 0 本身是证据（例如文件不存在）
+    if (looksLikeProbe(proof.cmd)) continue // 探测类：非 0 本身是证据（例如文件不存在）
     gaps.push(`命令退出码非 0：${proof.cmd}（${proof.exit}）`)
   }
 }
 
 // ——————————————————————— 入口 ———————————————————————
+
+/** 去掉空串、去重、截断：界面与提示词里每一行都必须是"具体缺口" */
+function normalizeGaps(raw: readonly string[]): string[] {
+  const unique: string[] = []
+  for (const gap of raw) {
+    const text = gap.trim()
+    if (!text || unique.includes(text)) continue
+    unique.push(text)
+  }
+  return unique
+}
 
 /**
  * 核验一份子任务交卷：返回结构化结论（是否通过 + 逐条结果 + 缺口）。
@@ -426,11 +443,11 @@ export function verifyReport(subtask: Subtask, input: VerifyInput, ctx: VerifyCo
     if (!check.evidence.trim()) gaps.push(`${check.id} 判了通过但没有给出证据`)
   }
 
-  checkArtifacts(subtask, report, ctx, gaps)
+  auditArtifacts(subtask, report, ctx, gaps)
   const proofs = executeDeclaredCommands(report, ctx)
-  checkCommandProofs(subtask, proofs, gaps)
+  auditCommandProofs(subtask, proofs, gaps)
 
-  const unique = [...new Set(gaps.map((gap) => gap.trim()).filter(Boolean))]
+  const unique = normalizeGaps(gaps)
   return {
     passed: evidenceOk && unique.length === 0,
     checks,

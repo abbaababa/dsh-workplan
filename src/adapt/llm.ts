@@ -1,8 +1,8 @@
-// 模型调用唯一入口（9.1.0 第三次全量重写）。
+// 模型调用唯一入口（9.1.0 第四次全量重写）。
 //
 // 为什么只留一个入口：9.0.0 有多个 adapt 模块各自重试、各自解析、各自吞异常，
 // 于是出现"取消被当超时重试""截断被当成功""缓存 token 漏记""一次抖动永久降级"。
-// 9.1.0 把所有模型调用收口到这里，统一处理四件事：
+// 本模块把所有模型调用收口到这里，统一处理四件事：
 //   1. 取消 ≠ 超时：外部 signal 是用户取消（不重试），我们自己的计时器才是超时（可重试）。
 //   2. 用量只累加不覆盖：input / output / cacheRead / cacheWrite 四个口袋分开记账。
 //   3. 截断要加额度重试：需要 JSON 却拿到 max-tokens 半截时，额度翻倍重试（最多 2 次，
@@ -48,6 +48,7 @@ export interface ModelCallOptions {
   expectJson?: boolean
 }
 
+/** 默认输出额度与合法区间 */
 const TOKENS_DEFAULT = 800
 const TOKENS_FLOOR = 64
 /** 契约上限：额度翻倍最多到 16384 */
@@ -62,6 +63,8 @@ const TIMEOUT_CEILING_MS = 10 * 60_000
 const RETRY_WAIT_MS = 400
 /** 重试前的总等待上限：宁可早点失败，也不把用户挂在这里 */
 const RETRY_WAIT_CEILING_MS = 5_000
+/** 单次调用的总请求上限：1 正常 + 1 错误重试 + 2 截断加额度 */
+const REQUEST_CAP = 1 + ERROR_RETRY_LIMIT + TOKEN_ESCALATION_LIMIT
 
 /**
  * 从"代理对象"里读会话当前模型选择。
@@ -105,6 +108,10 @@ function toCount(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
 }
 
+function emptyUsage(): ModelCallUsage {
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+}
+
 /** 累加用量：四个口袋各加各的；非法值按 0 处理，绝不污染账本 */
 function mergeUsage(target: ModelCallUsage, incoming: unknown): void {
   if (!incoming || typeof incoming !== 'object') return
@@ -113,10 +120,6 @@ function mergeUsage(target: ModelCallUsage, incoming: unknown): void {
   target.outputTokens += toCount(usage.outputTokens)
   target.cacheReadTokens += toCount(usage.cacheReadTokens)
   target.cacheWriteTokens += toCount(usage.cacheWriteTokens)
-}
-
-function emptyUsage(): ModelCallUsage {
-  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
 }
 
 interface SignalGuard {
@@ -290,9 +293,7 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
   let tokenEscalations = 0
   let lastFailure: Failure | null = null
 
-  // 总请求上限：1 次正常 + 1 次错误重试 + 2 次截断加额度 = 4；每个分支各自还有闸门
-  const requestCap = 1 + ERROR_RETRY_LIMIT + TOKEN_ESCALATION_LIMIT
-  while (requests < requestCap) {
+  while (requests < REQUEST_CAP) {
     if (options.signal?.aborted) return fail(failure('CANCELLED', '模型调用被取消', { retryable: false }))
     const guard = guardSignals(options.signal, timeoutMs)
     let outcome: Result<AttemptValue, Failure>

@@ -1,20 +1,30 @@
-// 工具层基座（9.1.0 第三次全量重写）。
+// 工具层基座（9.1.0 第四次全量重写；行为与上一版一致）。
 //
-// 这一层不碰业务，只负责把宿主与工具之间的四件事做扎实：
-//   1. 参数自校验：必填 / 类型 / 枚举 / 数组元素 / 数字范围，一条不合格就拒收；
-//   2. 渲染：压成紧凑 JSON（不浪费 token）；
-//   3. 兜底：execute 永不抛异常，异常折叠成 {ok:false,error:{code,message}}；
-//   4. 身份：主代理还是子任务会话（宿主不能按身份过滤注册，只能在 execute 里拦）。
+// 宿主只负责把工具暴露给模型，参数校验、结果渲染、异常兜底、身份判定都由这一层完成：
+//   1. 校验：必填、类型、枚举、数组元素、数字范围，一条不合格就拒收（模型能看懂原因）；
+//   2. 归一：JSON 字符串参数、null/缺省、首尾空白、多余字段，统一成干净入参；
+//   3. 渲染：压成紧凑 JSON，一个 token 都不浪费；
+//   4. 兜底：execute 永不抛异常，异常一律折叠成 {ok:false,error:{code,message}}；
+//   5. 身份：主代理与子任务会话在 execute 内分流（宿主不能按身份过滤注册）。
 //
 // 宿主契约（@deepseek-ai/dsh 0.2.3-alpha.4）：register 只有一个参数；output 必填，
 // 模型只看 output.render() 的文本；参数不由宿主校验，必须自己做完。
 
-import type { Agent, ContentBlock, JsonSchema, SessionHeader, ToolDefinition, ToolRunContext } from '../core/dsh-types.js'
-import { classifyError, failure } from '../core/errors.js'
+import type {
+  Agent,
+  ContentBlock,
+  JsonSchema,
+  SessionHeader,
+  ToolDefinition,
+  ToolRunContext,
+} from '../core/dsh-types.js'
 import type { Failure } from '../core/errors.js'
+import { classifyError, failure } from '../core/errors.js'
 
+/** 工具入参/出参的统一形状：可 JSON 序列化的普通对象 */
 export type ToolValue = Record<string, unknown>
 
+/** 业务实现：只会拿到「已校验 + 已去空白」的参数；返回值必须是普通对象 */
 export type ToolRun = (args: ToolValue, exec: ToolRunContext) => Promise<ToolValue> | ToolValue
 
 export interface ToolSpec {
@@ -22,22 +32,25 @@ export interface ToolSpec {
   name: string
   /** 给模型看的一行说明：越短越省钱，但必须说清"什么时候调" */
   description: string
-  /** 参数表：同时生成 JSON Schema 与运行时校验 */
+  /** 参数表：同时用于生成 JSON Schema 与运行时校验 */
   properties: Record<string, JsonSchema>
   required?: readonly string[]
   /** 只在被调用时才加载完整说明（history 类工具用） */
   deferLoading?: boolean
-  /** 真正的业务；只拿到校验并去空白后的参数 */
+  /** 真正的业务 */
   run: ToolRun
 }
 
-// ————————————————————————— 参数校验 —————————————————————————
+/* ───────────────────────────── 一、参数校验 ───────────────────────────── */
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** 具体值 → 人能看懂的类型名；错误信息里不回显整段参数 */
+/**
+ * 具体值 → 人能看懂的类型名。
+ * 只截取前 20 个字符，错误信息里绝不回显整段参数（省 token，也避免把用户内容写进日志）。
+ */
 function describeValue(value: unknown): string {
   if (value === null) return 'null'
   if (Array.isArray(value)) return '数组'
@@ -47,15 +60,24 @@ function describeValue(value: unknown): string {
   return typeof value
 }
 
+/** JSON Schema 里声明的类型；没写类型就不做类型检查（只查枚举/范围） */
+function declaredTypeOf(schema: JsonSchema): string | null {
+  return typeof schema.type === 'string' ? schema.type : null
+}
+
 /** 校验单个值：通过返回 null，不通过返回一句中文原因 */
 function checkValue(key: string, schema: JsonSchema, value: unknown): string | null {
-  const declared = typeof schema.type === 'string' ? schema.type : null
+  const declared = declaredTypeOf(schema)
 
   if (declared === 'string') {
     if (typeof value !== 'string') return `参数 ${key} 必须是字符串，收到 ${describeValue(value)}`
   } else if (declared === 'number' || declared === 'integer') {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return `参数 ${key} 必须是数字，收到 ${describeValue(value)}`
-    if (declared === 'integer' && !Number.isInteger(value)) return `参数 ${key} 必须是整数，收到 ${describeValue(value)}`
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return `参数 ${key} 必须是数字，收到 ${describeValue(value)}`
+    }
+    if (declared === 'integer' && !Number.isInteger(value)) {
+      return `参数 ${key} 必须是整数，收到 ${describeValue(value)}`
+    }
   } else if (declared === 'boolean') {
     if (typeof value !== 'boolean') return `参数 ${key} 必须是 true/false，收到 ${describeValue(value)}`
   } else if (declared === 'array') {
@@ -112,6 +134,7 @@ function normalizeArgs(spec: ToolSpec, raw: unknown): Normalized {
 
   const record: Record<string, unknown> = input
 
+  // 必填检查先做：缺参时不必再看其它字段，错误也最短
   for (const key of spec.required ?? []) {
     const schema = spec.properties[key]
     if (!schema) continue
@@ -134,7 +157,7 @@ function normalizeArgs(spec: ToolSpec, raw: unknown): Normalized {
   return { ok: true, value }
 }
 
-// ————————————————————————— 结果与渲染 —————————————————————————
+/* ───────────────────────────── 二、结果与渲染 ───────────────────────────── */
 
 /** 紧凑 JSON：不加缩进与空格，一个 token 都不浪费 */
 export function compactJson(value: unknown): string {
@@ -161,7 +184,7 @@ export function renderToolValue(_args: Record<string, unknown>, value: unknown):
   return [{ type: 'text', text: compactJson(value) }]
 }
 
-/** 把 spec 变成宿主认识的 ToolDefinition */
+/** 把 spec 变成宿主认识的 ToolDefinition：注册、校验、渲染、兜底一次装好 */
 export function defineTool(spec: ToolSpec): ToolDefinition {
   const declared = spec.required ?? []
   const required = declared.filter((key) => Object.prototype.hasOwnProperty.call(spec.properties, key))
@@ -199,7 +222,7 @@ export function defineTool(spec: ToolSpec): ToolDefinition {
   }
 }
 
-// ————————————————————————— 身份判定 —————————————————————————
+/* ───────────────────────────── 三、身份判定 ───────────────────────────── */
 
 export interface ToolIdentity {
   agent: Agent | undefined
@@ -244,6 +267,7 @@ export function identityOf(exec: ToolRunContext): ToolIdentity {
     agent,
     sessionId,
     parentSessionId,
+    // 三件事同时成立才算主代理：会话头是真人会话、有会话 id、没有父会话
     isRoot: isRootSession(agent) && sessionId !== undefined && parentSessionId === null,
   }
 }

@@ -1,18 +1,21 @@
-// 零成本难易规则（9.1.0 第三次全量重写）。
+// 零成本难易规则（9.1.0 第四次全量重写）。
 //
 // 这一层只回答两个极端：**明显不用插件管**、**明显是正经活**。
 // 中间地带一律返回 null —— null 不是失败，而是"规则不敢猜"，
 // 把唯一一次模型判定机会（花钱的一次）留给上层。
 //
-// 四条纪律：
+// 四条纪律（与上一版逐字一致，只换了内部组织方式）：
 //   1. 可解释：每个非 null 结论都配一句人能看懂的理由，界面据此说明"为什么这么做"；
 //   2. 长度只是弱信号：没有任何干活迹象时，长聊天绝不能因为"长"被推成复杂；
 //   3. 问号 ≠ 简单：先排除动作词/产物/路径/编号步骤，剩下的纯提问才降级为简单
 //      （否则"能帮我补齐全部测试吗？"这类真活会被误杀）；
 //   4. 零成本：不读文件、不联网、不调用模型，纯字符串判断。
 //
-// 与 9.1.0 上一版相比，结论集合、阈值、理由文字全部保持一致，
-// 只把内部结构整理成"信号表 + 形状打分"，便于后续单独调信号。
+// 第四次的写法：把"词表、事实、打分"三层分开。
+//   ── 词表 LEXICON：所有正则集中一处，改信号只改这里；
+//   ── 事实 readFacts：一段文本一次性数出全部计数，不再反复扫同一句；
+//   ── 打分 SHAPE_SCORE：一张"命中即加分"的表，顺序不影响结论。
+// 结论集合、阈值、理由文字与上一版完全相同，任何一项都没动。
 
 import type { TriageResult } from '../core/types.js'
 
@@ -45,10 +48,29 @@ const GREETING = /^(你好|您好|hi|hello|hey|谢谢|多谢|早|晚安|在吗|o
 const CHITCHAT = /(^哈哈|笑死|好无聊|随便聊聊|讲个笑话|今天天气)/
 const ACK_ONLY = /^(?:好|行|可以|没问题|对的|是的|不是|不要|不用|不需要|继续|停|取消|暂停)[\s!！。.~，,]*$/i
 
+/** 一句话问句的两种收尾：问号，或"吗/呢"后带可选句末标点 */
+const TRAILING_QUESTION = /[？?]\s*$/
+const TRAILING_PARTICLE = /(吗|呢)\s*[。.!！]?\s*$/
+
+/** 词表：全部正则的唯一定义处，供"数事实"和"做判断"共用 */
+const LEXICON = {
+  workVerb: WORK_VERB,
+  workNoun: WORK_NOUN,
+  pathOrUrl: PATH_OR_URL,
+  bulletLine: BULLET_LINE,
+  sequence: SEQUENCE,
+  parallel: PARALLEL_TONE,
+  requirement: HARD_REQUIREMENT,
+  greeting: GREETING,
+  chitchat: CHITCHAT,
+  ackOnly: ACK_ONLY,
+} as const
+
 /** 统一换行与空白：规则匹配前必须先归一，否则 CRLF 会让行首编号匹配失败 */
 export function normalizeTaskText(text: string): string {
   return String(text ?? '')
-    .replace(/\r\n?/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -61,26 +83,51 @@ function countMatches(text: string, pattern: RegExp): number {
   return [...text.matchAll(global)].length
 }
 
-function numberedLines(text: string): string[] {
-  return text.split('\n').filter((line) => BULLET_LINE.test(line))
+function bulletLines(text: string): number {
+  return text.split('\n').filter((line) => LEXICON.bulletLine.test(line)).length
 }
 
-function makeVerdict(kind: 'simple' | 'complex', confidence: number, reason: string): TriageResult {
-  return { kind, confidence, reason, source: 'rule' }
+/** 一段文本的"结构事实"：只数一次，后面所有判断复用 */
+interface TextFacts {
+  verbs: number
+  deliverables: number
+  hasPath: boolean
+  bullets: number
+  multiStep: boolean
+  parallel: boolean
+  requirements: number
+  length: number
+}
+
+function readFacts(text: string): TextFacts {
+  return {
+    verbs: countMatches(text, LEXICON.workVerb),
+    deliverables: countMatches(text, LEXICON.workNoun),
+    hasPath: LEXICON.pathOrUrl.test(text),
+    bullets: bulletLines(text),
+    multiStep: LEXICON.sequence.test(text),
+    parallel: LEXICON.parallel.test(text),
+    requirements: countMatches(text, LEXICON.requirement),
+    length: text.length,
+  }
 }
 
 /**
  * 有没有"干活信号"：动作词 / 产物名词 / 路径网址 / 两条以上编号步骤 / 多步语气。
  * 只看有没有，不判断难度——难度由 ruleTriage 的形状打分负责。
  */
+function hasAnyWorkSignal(facts: TextFacts): boolean {
+  if (facts.verbs > 0) return true
+  if (facts.deliverables > 0) return true
+  if (facts.hasPath) return true
+  if (facts.bullets >= 2) return true
+  return facts.multiStep
+}
+
 export function hasWorkSignal(rawText: string): boolean {
   const text = normalizeTaskText(rawText)
   if (!text) return false
-  if (WORK_VERB.test(text)) return true
-  if (WORK_NOUN.test(text)) return true
-  if (PATH_OR_URL.test(text)) return true
-  if (numberedLines(text).length >= 2) return true
-  return SEQUENCE.test(text)
+  return hasAnyWorkSignal(readFacts(text))
 }
 
 /**
@@ -90,53 +137,54 @@ export function hasWorkSignal(rawText: string): boolean {
 export function isQuestionOnly(rawText: string): boolean {
   const text = normalizeTaskText(rawText)
   if (!text) return false
-  const asksSomething = /[？?]\s*$/.test(text) || /(吗|呢)\s*[。.!！]?\s*$/.test(text)
-  if (!asksSomething) return false
-  if (WORK_VERB.test(text)) return false
-  if (WORK_NOUN.test(text)) return false
-  if (PATH_OR_URL.test(text)) return false
-  if (SEQUENCE.test(text)) return false
-  return numberedLines(text).length < 2
-}
-
-interface ShapeFacts {
-  score: number
-  steps: number
-  deliverables: number
-  requirements: number
-  clearlyComplex: boolean
+  if (!TRAILING_QUESTION.test(text) && !TRAILING_PARTICLE.test(text)) return false
+  return !hasAnyWorkSignal(readFacts(text))
 }
 
 /**
- * 结构打分：只用来区分"明显复杂"，不是精确刻度。
- * 任何一项分值变化都不改变"中间地带返回 null"这一纪律。
+ * 形状打分表：命中即加分，顺序与组合不影响结论。
+ * 只用来区分"明显复杂"，不是精确刻度；任何一项分值变化都不改变"中间地带返回 null"的纪律。
  */
-function measureShape(text: string): ShapeFacts {
-  const verbs = countMatches(text, WORK_VERB)
-  const deliverables = countMatches(text, WORK_NOUN)
-  const hasFile = PATH_OR_URL.test(text)
-  const steps = numberedLines(text).length
-  const multiStep = SEQUENCE.test(text)
-  const parallel = PARALLEL_TONE.test(text)
-  const requirements = countMatches(text, HARD_REQUIREMENT)
+interface ShapeRule {
+  readonly name: string
+  readonly points: number
+  readonly hit: (facts: TextFacts) => boolean
+}
 
+const SHAPE_RULES: readonly ShapeRule[] = [
+  { name: '编号步骤≥2', points: 2, hit: (facts) => facts.bullets >= 2 },
+  { name: '单条编号', points: 1, hit: (facts) => facts.bullets === 1 },
+  { name: '有交付物', points: 1, hit: (facts) => facts.deliverables > 0 },
+  { name: '有路径/网址', points: 1, hit: (facts) => facts.hasPath },
+  { name: '多步语气', points: 1, hit: (facts) => facts.multiStep },
+  { name: '并列语气', points: 1, hit: (facts) => facts.parallel },
+  { name: '硬要求≥2', points: 1, hit: (facts) => facts.requirements >= 2 },
+  { name: '动作词≥2', points: 1, hit: (facts) => facts.verbs >= 2 },
+  { name: '长文本', points: 1, hit: (facts) => facts.length >= 140 },
+]
+
+function scoreShape(facts: TextFacts): number {
   let score = 0
-  if (steps >= 2) score += 2
-  else if (steps === 1) score += 1
-  if (deliverables > 0) score += 1
-  if (hasFile) score += 1
-  if (multiStep) score += 1
-  if (parallel) score += 1
-  if (requirements >= 2) score += 1
-  if (verbs >= 2) score += 1
-  if (text.length >= 140) score += 1
+  for (const rule of SHAPE_RULES) if (rule.hit(facts)) score += rule.points
+  return score
+}
 
-  const strong = verbs > 0 || deliverables > 0 || hasFile || steps >= 2
-  const clearlyComplex =
-    strong &&
-    (score >= 2 || steps >= 2 || (requirements >= 2 && text.length >= 100) || (verbs >= 2 && deliverables > 0))
+/** "有很硬的干活底子"：动作/产物/路径/编号步骤任一成立（多步语气不算底子） */
+function hasStrongEvidence(facts: TextFacts): boolean {
+  return facts.verbs > 0 || facts.deliverables > 0 || facts.hasPath || facts.bullets >= 2
+}
 
-  return { score, steps, deliverables, requirements, clearlyComplex }
+/** 结构足够清楚才敢不花模型钱直接定"复杂"；否则交回模型（null 路径） */
+function isClearlyComplex(facts: TextFacts, score: number): boolean {
+  if (!hasStrongEvidence(facts)) return false
+  if (score >= 2) return true
+  if (facts.bullets >= 2) return true
+  if (facts.requirements >= 2 && facts.length >= 100) return true
+  return facts.verbs >= 2 && facts.deliverables > 0
+}
+
+function makeVerdict(kind: 'simple' | 'complex', confidence: number, reason: string): TriageResult {
+  return { kind, confidence, reason, source: 'rule' }
 }
 
 /**
@@ -148,9 +196,9 @@ export function ruleTriage(rawText: string): TriageResult | null {
 
   // ① 一眼就不需要插件：空、寒暄、应答、闲聊、纯提问
   if (!text) return makeVerdict('simple', 0.99, '空消息：没有可执行内容')
-  if (GREETING.test(text)) return makeVerdict('simple', 0.97, '问候/寒暄，不是任务')
-  if (ACK_ONLY.test(text)) return makeVerdict('simple', 0.96, '应答词，不是任务')
-  if (CHITCHAT.test(text) && !hasWorkSignal(text)) return makeVerdict('simple', 0.9, '闲聊，没有动作要求')
+  if (LEXICON.greeting.test(text)) return makeVerdict('simple', 0.97, '问候/寒暄，不是任务')
+  if (LEXICON.ackOnly.test(text)) return makeVerdict('simple', 0.96, '应答词，不是任务')
+  if (LEXICON.chitchat.test(text) && !hasWorkSignal(text)) return makeVerdict('simple', 0.9, '闲聊，没有动作要求')
   if (isQuestionOnly(text) && text.length < 120) {
     return makeVerdict('simple', 0.85, '纯提问句：没有动作、产物或文件路径')
   }
@@ -162,11 +210,12 @@ export function ruleTriage(rawText: string): TriageResult | null {
   }
 
   // ③ 有活儿：结构足够清楚才敢直接判复杂，否则原样交回给模型
-  const shape = measureShape(text)
-  if (!shape.clearlyComplex) return null
+  const facts = readFacts(text)
+  const score = scoreShape(facts)
+  if (!isClearlyComplex(facts, score)) return null
   return makeVerdict(
     'complex',
-    Math.min(0.95, 0.6 + shape.score * 0.05),
-    `动作/产物信号明确，结构分 ${shape.score}（步骤 ${shape.steps}、产物 ${shape.deliverables}、硬要求 ${shape.requirements}）`,
+    Math.min(0.95, 0.6 + score * 0.05),
+    `动作/产物信号明确，结构分 ${score}（步骤 ${facts.bullets}、产物 ${facts.deliverables}、硬要求 ${facts.requirements}）`,
   )
 }

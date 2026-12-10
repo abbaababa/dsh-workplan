@@ -1,4 +1,4 @@
-// 依赖图（9.1.0 第三次全量重写）：子任务之间"谁先谁后"的唯一算法来源。
+// 依赖图（9.1.0 第四次全量重写）：子任务之间"谁先谁后"的唯一算法来源。
 //
 // 三条与旧实现不同的硬规矩（一条都不许松）：
 //   1. 依赖只认 `done`。pending/ready/waiting/running/blocked/skipped 都不放行。
@@ -19,7 +19,8 @@ export interface GraphProblem {
   message: string
 }
 
-function duplicateProblems(subtasks: readonly Subtask[]): GraphProblem[] {
+/** 重复 id：每个重复项各报一次（第一个出现的算合法） */
+function findDuplicates(subtasks: readonly Subtask[]): GraphProblem[] {
   const problems: GraphProblem[] = []
   const seen = new Set<string>()
   for (const subtask of subtasks) {
@@ -32,7 +33,7 @@ function duplicateProblems(subtasks: readonly Subtask[]): GraphProblem[] {
 }
 
 /** 自依赖与指向不存在节点的依赖：同一个子任务里重复写同一依赖只报一次 */
-function referenceProblems(subtasks: readonly Subtask[]): GraphProblem[] {
+function findBadReferences(subtasks: readonly Subtask[]): GraphProblem[] {
   const problems: GraphProblem[] = []
   const known = new Set(subtasks.map((item) => item.id))
   for (const subtask of subtasks) {
@@ -58,7 +59,7 @@ function referenceProblems(subtasks: readonly Subtask[]): GraphProblem[] {
 
 /** 静态校验依赖图：重复 id、自依赖、未知依赖、成环。空数组 = 图合法 */
 export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem[] {
-  const problems = [...duplicateProblems(subtasks), ...referenceProblems(subtasks)]
+  const problems = [...findDuplicates(subtasks), ...findBadReferences(subtasks)]
   // 结构性问题已经存在时不再报环：先让调用方修最直接的那一条，避免一次报一堆互相掩盖
   if (problems.length === 0 && detectsCycle(subtasks)) {
     problems.push({ code: 'CYCLE', subtaskId: subtasks[0]?.id ?? 'T1', message: '依赖关系成环，永远无法开始' })
@@ -85,6 +86,7 @@ export function detectsCycle(subtasks: readonly Subtask[]): boolean {
   return subtasks.some((item) => visit(item.id))
 }
 
+/** T 序号：用于同层稳定排序；其它命名排在后面 */
 function numericId(id: string): number {
   const match = /^T(\d+)$/.exec(id)
   return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER

@@ -1,9 +1,9 @@
-// 状态机（9.1.0 第三次全量重写）。
+// 状态机（9.1.0 第四次全量重写）。
 // 迁移表是唯一裁判：表里没有的迁移一律拒绝，且拒绝时不许改动任何字段。
-// 三个易混口径在此固定：
-//   1) waiting = 上游失败，自己在等，不是自己的错；
+// 三个易混口径在这里钉死：
+//   1) waiting = 上游失败、自己在等，不是自己的错；上游恢复自动放回 pending；
 //   2) blocked 只代表自身失败，但允许"旧证据重放核验通过"后直接 done；
-//   3) 只有 done 算完成，skipped/blocked/waiting 都不算。
+//   3) 只有 done 算完成，skipped / blocked / waiting 都不算。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -11,7 +11,7 @@ import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import type { Plan, PlanState, SubtaskRecord, SubtaskState } from '../core/types.js'
 
-/** 计划状态迁移表 */
+/** 计划状态迁移表：表外迁移一律非法 */
 export const PLAN_TRANSITIONS: Readonly<Record<PlanState, readonly PlanState[]>> = {
   draft: ['awaiting-confirm', 'ready', 'cancelled'],
   'awaiting-confirm': ['ready', 'cancelled'],
@@ -38,30 +38,36 @@ export const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly Subtask
   skipped: ['pending', 'ready'],
 }
 
+/** 表驱动判定：表里有目标才允许 */
+function allowedBy<S extends string>(table: Readonly<Record<S, readonly S[]>>, from: S, to: S): boolean {
+  return table[from].includes(to)
+}
+
 export function canTransitionPlan(from: PlanState, to: PlanState): boolean {
-  return PLAN_TRANSITIONS[from].includes(to)
+  return allowedBy(PLAN_TRANSITIONS, from, to)
 }
 
 export function canTransitionSubtask(from: SubtaskState, to: SubtaskState): boolean {
-  return SUBTASK_TRANSITIONS[from].includes(to)
+  return allowedBy(SUBTASK_TRANSITIONS, from, to)
 }
 
 export function isTerminalPlanState(state: PlanState): boolean {
   return state === 'done' || state === 'cancelled'
 }
 
-/** 只有 done 算完成；waiting/blocked/skipped 一律不算 */
+/** 只有 done 算完成；waiting / blocked / skipped 一律不算 */
 export function countsAsComplete(state: SubtaskState): boolean {
   return state === 'done'
 }
 
-/** 迁移被拒时统一构造失败：带上下文，界面与日志都能定位 */
+/** 计划迁移被拒时的失败对象：带计划号与起止状态，界面与日志都能定位 */
 function invalidPlanTransition(plan: Plan, from: PlanState, to: PlanState): Failure {
   return failure('PLAN_STATE_INVALID', `非法状态迁移 ${from} → ${to}（计划 ${plan.planId}）`, {
     detail: { planId: plan.planId, from, to },
   })
 }
 
+/** 子任务迁移被拒时的失败对象：带计划号、子任务号与起止状态 */
 function invalidSubtaskTransition(plan: Plan, subtaskId: string, from: SubtaskState, to: SubtaskState): Failure {
   return failure('PLAN_STATE_INVALID', `非法子任务状态迁移 ${subtaskId}: ${from} → ${to}`, {
     detail: { planId: plan.planId, subtaskId, from, to },
@@ -70,9 +76,9 @@ function invalidSubtaskTransition(plan: Plan, subtaskId: string, from: SubtaskSt
 
 /**
  * 设置计划状态：
- * - 目标与当前相同：直接成功（不刷新 updatedAt、不写备注）；
- * - 表里没有：返回失败且不改任何字段；
- * - 合法：改状态、刷新 updatedAt、可选追加备注。
+ * - 目标与当前相同：直接成功，不刷新 updatedAt、不写备注；
+ * - 表里没有：返回失败且一个字段都不改；
+ * - 合法：改状态、刷新 updatedAt、按需追加备注。
  */
 export function setPlanState(plan: Plan, to: PlanState, note?: string): Result<PlanState, Failure> {
   const from = plan.state
@@ -84,7 +90,7 @@ export function setPlanState(plan: Plan, to: PlanState, note?: string): Result<P
   return ok(to)
 }
 
-/** 子任务状态补丁：只写显式给出的字段，null 表示"清空" */
+/** 子任务状态补丁：只写显式给出的字段；null 表示"清空" */
 export interface SubtaskPatch {
   startedAt?: number | null
   finishedAt?: number | null
@@ -96,7 +102,7 @@ export interface SubtaskPatch {
 /**
  * 设置子任务状态：
  * - 目标与当前相同：仍应用补丁并刷新 updatedAt（例如 running 时续写子代理 id）；
- * - 表里没有：返回失败且不改任何字段；
+ * - 表里没有：返回失败且一个字段都不改；
  * - 合法：改状态、应用补丁、刷新 updatedAt。
  */
 export function setSubtaskState(
@@ -108,13 +114,10 @@ export function setSubtaskState(
   const record = plan.records[subtaskId]
   if (!record) return fail(failure('PLAN_NOT_FOUND', `计划 ${plan.planId} 里没有子任务 ${subtaskId}`))
   const from = record.state
-  if (from === to) {
-    applyPatch(record, patch)
-    plan.updatedAt = Date.now()
-    return ok(record)
+  if (from !== to) {
+    if (!canTransitionSubtask(from, to)) return fail(invalidSubtaskTransition(plan, subtaskId, from, to))
+    record.state = to
   }
-  if (!canTransitionSubtask(from, to)) return fail(invalidSubtaskTransition(plan, subtaskId, from, to))
-  record.state = to
   applyPatch(record, patch)
   plan.updatedAt = Date.now()
   return ok(record)
@@ -122,7 +125,7 @@ export function setSubtaskState(
 
 /**
  * 恢复时复位：skipped、blocked、waiting 都回到 pending（用户明确要求重试）。
- * 旧证据重放由调度器在复位之前完成，通过的直接 done，不会被这里重置。
+ * 旧证据重放由调度器在复位之前完成，已通过的直接 done，不会被这里重置。
  */
 export function resetRetryableSubtasks(plan: Plan): number {
   let reset = 0
@@ -139,10 +142,10 @@ export function resetRetryableSubtasks(plan: Plan): number {
   return reset
 }
 
-/** 兼容旧名：语义同 resetRetryableSubtasks（历史上只复位 skipped） */
+/** 兼容旧名：语义与 resetRetryableSubtasks 完全一致（历史上只复位 skipped） */
 export const resetSkippedSubtasks = resetRetryableSubtasks
 
-/** 上游失败时把自己标成"等待"（不是自己的错）；上游恢复后放回 pending */
+/** 上游失败时把自己标成"等待"（不是自己的错）；上游恢复后由复位放回 pending */
 export function markWaiting(plan: Plan, subtaskId: string, reason: string): void {
   const record = plan.records[subtaskId]
   if (!record) return
@@ -152,7 +155,7 @@ export function markWaiting(plan: Plan, subtaskId: string, reason: string): void
   plan.updatedAt = Date.now()
 }
 
-/** 计划可以最终判 done 的唯一口径：至少一个子任务，且每个子任务都 done */
+/** 计划可最终判 done 的唯一口径：至少一个子任务，且每个子任务都 done */
 export function canFinalizePlan(plan: Plan): boolean {
   if (plan.subtasks.length === 0) return false
   return plan.subtasks.every((subtask) => plan.records[subtask.id]?.state === 'done')

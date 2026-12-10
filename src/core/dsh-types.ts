@@ -1,8 +1,8 @@
-// DSH 宿主接口声明（9.1.0 第三次全量重写）。
-// 只声明"我们真的会用到"的宿主契约；逐项对照本机 @deepseek-ai/dsh 的公开 .d.ts。
-// 全部为类型声明，运行时只导出 extractTextContent 一个纯函数，方便单测与 mock。
+// DSH 宿主接口声明（9.1.0 第四次全量重写）。
+// 原则：只声明"本插件真的会用到"的宿主契约，逐项对照本机 @deepseek-ai/dsh 的公开声明。
+// 本文件几乎全是类型；运行时只导出一个纯函数 extractTextContent，方便单测与 mock。
 
-/* ── 1. JSON Schema 与工具 ─────────────────────────────────────────── */
+/* ── 一、JSON Schema 与工具定义 ─────────────────────────────────────── */
 
 export type JsonSchema = {
   type?: string
@@ -15,7 +15,7 @@ export type JsonSchema = {
   [key: string]: unknown
 }
 
-/** 模型输出内容块：文本块是唯一需要解析的形态，其它按宿主原文透传 */
+/** 模型输出内容块：文本块是唯一需要解析的形态；其它块按宿主原文透传，不猜结构 */
 export type ContentBlock = { type: 'text'; text: string } | { type: string; [key: string]: unknown }
 
 export interface ToolRunContext {
@@ -25,6 +25,7 @@ export interface ToolRunContext {
   [key: string]: unknown
 }
 
+/** 工具结果如何转成内容块：schema 描述结构，render 负责渲染 */
 export interface ToolOutputDefinition {
   schema: JsonSchema
   render: (args: Record<string, unknown>, value: unknown) => ContentBlock[]
@@ -41,7 +42,7 @@ export interface ToolDefinition {
   [key: string]: unknown
 }
 
-/* ── 2. 会话与智能体 ───────────────────────────────────────────────── */
+/* ── 二、会话与智能体 ───────────────────────────────────────────────── */
 
 export interface SessionHeader {
   parentSession?: string
@@ -69,9 +70,9 @@ export interface Agent {
   [key: string]: unknown
 }
 
-/* ── 3. 消息与模型调用 ─────────────────────────────────────────────── */
+/* ── 三、消息与模型调用 ─────────────────────────────────────────────── */
 
-/** 消息来源：只有真人消息（kind='user'）才允许触发计划，其它一律忽略 */
+/** 消息来源：只有真人消息（kind='user'）才允许触发计划，其余一律忽略 */
 export interface MessageSource {
   kind: string
   [key: string]: unknown
@@ -100,12 +101,19 @@ export interface TokenUsage {
   [key: string]: unknown
 }
 
+/** 失败原因只需 message/code/status 三项，其余字段一律忽略 */
+interface LlmFailureInfo {
+  message?: string
+  code?: string
+  status?: number
+}
+
 export type LlmFinishReason =
   | { kind: 'stop' }
   | { kind: 'tool-calls' }
   | { kind: 'max-tokens' }
-  | { kind: 'aborted'; failure?: { message?: string; code?: string; status?: number } }
-  | { kind: 'error'; failure?: { message?: string; code?: string; status?: number } }
+  | { kind: 'aborted'; failure?: LlmFailureInfo }
+  | { kind: 'error'; failure?: LlmFailureInfo }
 
 export type LlmChunk =
   | { type: 'block-start'; index: number; blockType: string }
@@ -135,7 +143,7 @@ export interface LlmService {
   resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<unknown>
 }
 
-/* ── 4. 子代理 ─────────────────────────────────────────────────────── */
+/* ── 四、子代理 ─────────────────────────────────────────────────────── */
 
 export type SubagentStopReason = 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal'
 
@@ -180,7 +188,7 @@ export interface SubagentsService {
   [key: string]: unknown
 }
 
-/* ── 5. 宿主平台服务 ───────────────────────────────────────────────── */
+/* ── 五、宿主平台服务 ───────────────────────────────────────────────── */
 
 export interface SystemPromptService {
   section(input: {
@@ -239,7 +247,7 @@ export interface WorkingDirectoryService {
   environment?(session: Session): { id: string; cwd: string } | undefined
 }
 
-/* ── 6. 提问（先问后做硬闸门） ────────────────────────────────────── */
+/* ── 六、提问（先问后做的硬闸门） ──────────────────────────────────── */
 
 export interface QuestionOption {
   label: string
@@ -270,7 +278,7 @@ export interface UserQuestionsService {
   askTimed?(request: QuestionRequest, callId: string, timeoutMs: number): Promise<QuestionAnswer | { pending: true; callId: string }>
 }
 
-/* ── 7. 回合前拦截（触发与去重入口） ──────────────────────────────── */
+/* ── 七、回合前拦截（触发与去重的唯一入口） ────────────────────────── */
 
 export interface PreStepPayload {
   agent: Agent
@@ -283,7 +291,7 @@ export interface PreStepPayload {
 
 export type PreStepDecision = { kind: 'reject' } | { kind: 'enter'; messages: readonly UserMessage[] }
 
-/* ── 8. 日志与插件上下文 ───────────────────────────────────────────── */
+/* ── 八、日志与插件上下文 ───────────────────────────────────────────── */
 
 export interface DshLogger {
   debug?(...args: unknown[]): void
@@ -292,6 +300,12 @@ export interface DshLogger {
   error?(...args: unknown[]): void
 }
 
+/**
+ * 通用宿主事件处理器：宿主事件种类繁多、参数各异，这里只保证"能挂监听"。
+ * 用 never[] 表达"任意参数都接受"，不引入 any。
+ */
+type HostListener = (...args: never[]) => unknown
+
 export interface DshContext {
   get(key: 'workingDirectory'): WorkingDirectoryService | undefined
   get(key: 'userQuestions'): UserQuestionsService | undefined
@@ -299,9 +313,12 @@ export interface DshContext {
   get(key: string): unknown
   effect(fn: () => void | (() => void)): () => void
   inject(deps: readonly string[], callback: (scope: DshContext) => void): void
-  on(event: 'agent/pre-step', handler: (payload: PreStepPayload, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): () => void
-  // 宿主事件很多，这里只保证"能挂监听"的最低契约；具体参数由调用方按事件自行收窄。
-  on(event: string, handler: (...args: any[]) => unknown): () => void
+  on(
+    event: 'agent/pre-step',
+    handler: (payload: PreStepPayload, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>,
+  ): () => void
+  // 其余事件只保留最低契约；具体参数由调用方按事件自行收窄。
+  on(event: string, handler: HostListener): () => void
   systemPrompt: SystemPromptService
   tools: ToolsService
   llm: LlmService
@@ -310,16 +327,16 @@ export interface DshContext {
   logger?: DshLogger
 }
 
-/* ── 9. 纯函数 ─────────────────────────────────────────────────────── */
+/* ── 九、纯函数 ─────────────────────────────────────────────────────── */
 
-/** 单个内容块是否文本块 */
+/** 是否为"文本块"：type 必须是 'text' 且 text 是字符串 */
 function isTextBlock(block: unknown): block is { type: 'text'; text: string } {
   if (!block || typeof block !== 'object') return false
   const record = block as { type?: unknown; text?: unknown }
   return record.type === 'text' && typeof record.text === 'string'
 }
 
-/** ContentBlock[] → 纯文本。字符串原样返回；非数组返回空；文本块用换行拼接。 */
+/** ContentBlock[] → 纯文本：字符串原样返回；非数组返回空串；文本块之间用换行连接 */
 export function extractTextContent(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''

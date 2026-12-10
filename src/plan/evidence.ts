@@ -1,4 +1,4 @@
-// 证据协议（9.1.0 第三次全量重写）：容错解析 + 严格核验。
+// 证据协议（9.1.0 第四次全量重写）：容错解析 + 严格核验。
 //
 // 这个模块只做两件事：**把交卷文本解析成结构化报告**、**判断这份交卷合不合规**。
 // 真执行命令、真核文件是 exec/verify.ts 的事；这里绝不采信"我跑过了"这种自述。
@@ -16,6 +16,9 @@
 //   - 分节段头可以写英文或中文；段头写漏了也尽量兜底认；
 //   - 命令支持单行 `cmd | exit | output` 与多行 `cmd` / `exit` / `output`；
 //   - 产物支持目录、中文路径、空字节、可空指纹；散文行绝不当产物。
+//
+// 第四次重写保持对外行为与上一版完全一致：解析结果、错误文案、判定顺序都不动，
+// 因为 exec 层、界面与测试都按这些可读原因展示"为什么不算交卷"。
 
 import type { Artifact, Check, CommandProof, Subtask, SubtaskReport } from '../core/types.js'
 
@@ -82,6 +85,8 @@ interface LocatedBlock {
   raw: string
 }
 
+// ————————————————————— 定位证据块 —————————————————————
+
 /** 最后一个完整块；没有完整块才退到最后一个残块（残块内容仍要过全部严格校验） */
 function locateBlock(text: string): LocatedBlock | null {
   const source = String(text ?? '')
@@ -98,6 +103,8 @@ function locateBlock(text: string): LocatedBlock | null {
   }
   return open
 }
+
+// ————————————————————— 文本与路径清洗 —————————————————————
 
 function oneLine(text: string, maxChars: number): string {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -145,6 +152,8 @@ export function cleanPathRef(raw: string): string {
     .trim()
 }
 
+// ————————————————————— 分节 —————————————————————
+
 interface Sections {
   status: string[]
   summary: string[]
@@ -190,6 +199,8 @@ function splitSections(body: string): Sections {
   }
   return sections
 }
+
+// ————————————————————— 逐段解析 —————————————————————
 
 function parseStatus(value: string): SubtaskReport['status'] | null {
   const text = value.toLowerCase()
@@ -341,6 +352,8 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
   return commands
 }
 
+// ————————————————————— 合规判定 —————————————————————
+
 function looksPlaceholder(value: string): boolean {
   return PLACEHOLDER_VALUE.test(value.replace(/\s+/g, '')) || PLACEHOLDER_VALUE.test(value.trim())
 }
@@ -355,6 +368,33 @@ function looksTemplateValue(value: string): boolean {
 function invalid(error: string, nonce: string | null): EvidenceParseResult {
   return { ok: false, report: null, error, nonce }
 }
+
+/** 验收项与交卷里的 A1/A2… 对齐：没回应的记 unverified，绝不让缺项变通过 */
+function alignChecks(criteria: readonly { id: string; text: string }[], hits: Map<string, AcceptanceHit>): Check[] {
+  const checks: Check[] = criteria.map((criterion) => {
+    const hit = hits.get(criterion.id.toUpperCase())
+    if (!hit) return { id: criterion.id, criterion: criterion.text, result: 'unverified', evidence: '未回应此项' }
+    return { id: criterion.id, criterion: criterion.text, result: hit.result, evidence: hit.evidence }
+  })
+  if (criteria.length === 0) {
+    for (const [id, hit] of hits) checks.push({ id, criterion: '', result: hit.result, evidence: hit.evidence })
+  }
+  return checks
+}
+
+/** 严格核验：pass 必须有可核对内容；空话与模板句式一律判不合规（这是"证据"的底线） */
+function firstBadCheck(checks: readonly Check[]): string | null {
+  for (const check of checks) {
+    if (check.result !== 'pass') continue
+    const evidence = check.evidence.trim()
+    if (!evidence) return `验收 ${check.id} 写了 pass 却没有给任何证据`
+    if (looksPlaceholder(evidence)) return `验收 ${check.id} 的"证据"是空话（「${oneLine(evidence, 20)}」），按未通过处理`
+    if (looksTemplateValue(evidence)) return `验收 ${check.id} 的证据像是抄任务书里的示例占位符`
+  }
+  return null
+}
+
+// ————————————————————— 对外入口 —————
 
 /**
  * 解析证据块。
@@ -413,28 +453,9 @@ export function parseEvidence(text: string, options: { nonce?: string | null; su
     return invalid('commands 段格式不对：每行要写成 `- cmd: <命令> | exit: <退出码> | output: <摘要>`', actual)
   }
 
-  const criteria = options.subtask?.acceptance ?? []
-  const checks: Check[] = criteria.map((criterion) => {
-    const hit = hits.get(criterion.id.toUpperCase())
-    if (!hit) return { id: criterion.id, criterion: criterion.text, result: 'unverified', evidence: '未回应此项' }
-    return { id: criterion.id, criterion: criterion.text, result: hit.result, evidence: hit.evidence }
-  })
-  if (criteria.length === 0) {
-    for (const [id, hit] of hits) checks.push({ id, criterion: '', result: hit.result, evidence: hit.evidence })
-  }
-
-  // 严格核验：pass 必须有可核对内容；空话与模板句式一律判不合规（这是"证据"的底线）
-  for (const check of checks) {
-    if (check.result !== 'pass') continue
-    const evidence = check.evidence.trim()
-    if (!evidence) return invalid(`验收 ${check.id} 写了 pass 却没有给任何证据`, actual)
-    if (looksPlaceholder(evidence)) {
-      return invalid(`验收 ${check.id} 的"证据"是空话（「${oneLine(evidence, 20)}」），按未通过处理`, actual)
-    }
-    if (looksTemplateValue(evidence)) {
-      return invalid(`验收 ${check.id} 的证据像是抄任务书里的示例占位符`, actual)
-    }
-  }
+  const checks = alignChecks(options.subtask?.acceptance ?? [], hits)
+  const badCheck = firstBadCheck(checks)
+  if (badCheck) return invalid(badCheck, actual)
 
   const report: SubtaskReport = {
     status,

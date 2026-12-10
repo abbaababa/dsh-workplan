@@ -1,21 +1,26 @@
-// 六个对外工具（9.1.0 第三次全量重写）：plan / run / status / control / subtask / learn。
+// 六个对外工具（9.1.0 第四次全量重写：期望值选档）：plan / run / status / control / subtask / learn。
 //
 // 三条原则：
 //   1. 说明一句话读完：参数规则写进参数描述，总 schema 有硬上限（省 token）；
 //   2. 返回值只给"下一步要用的字段"：不把整份计划塞回上下文，详情看板里看；
 //   3. 身份门禁在 execute 内部：主代理 5 个、子任务会话只有 subtask，越权一律 NOT_AUTHORIZED。
 //
-// 第三次重写新增：plan 可选 effortMode / economyMode（透传 service），
-// 子任务返回值在字段存在时带上 effortTier / effortReason，其它字段与裁剪口径不变。
+// 第四次重写新增：
+//   - plan 可选 qualityMode（quality/balanced/economy），只在显式给值时透传 service；
+//     effortMode / economyMode 保留，缺省仍不伪造字段；
+//   - 子任务返回值在字段存在时带上 effortConfidence / effortCost / effortConsensus；
+//     effortTier / effortReason 的裁剪口径与上一版完全一致（脏值丢弃、不凭空造字段）。
 
 import type { Agent, ToolDefinition, ToolRunContext } from '../core/dsh-types.js'
 import { failure } from '../core/errors.js'
-import type { EffortMode, EffortTier } from '../core/types.js'
+import type { EffortMode, EffortTier, QualityMode } from '../core/types.js'
 import type { WorkplanService } from '../service.js'
 import { defineTool, failResult, identityOf } from './define.js'
 import type { ToolValue } from './define.js'
 
 type Gate = { ok: true; sessionId: string; agent: Agent } | { ok: false; value: ToolValue }
+
+/* ───────────────────────────── 一、门禁与小工具 ───────────────────────────── */
 
 /** 主代理门禁：建计划/执行/查看/控制/复盘只有真人会话能调 */
 function rootGate(exec: ToolRunContext, action: string): Gate {
@@ -51,10 +56,13 @@ function numberArg(args: ToolValue, key: string, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
+/** 模型只读一行：超长一律截断，避免把整段原文带回上下文 */
 function brief(text: string, max: number): string {
   const clean = text.trim()
   return clean.length > max ? `${clean.slice(0, max)}…` : clean
 }
+
+/* ───────────────────────────── 二、档位与期望值字段 ───────────────────────────── */
 
 /** 只认三档；其它值（旧档脏数据）当作没给，不把垃圾带进上下文 */
 function effortTierOf(value: unknown): EffortTier | null {
@@ -62,39 +70,69 @@ function effortTierOf(value: unknown): EffortTier | null {
   return null
 }
 
+/** 质量目标只认三档；缺省/脏值返回 null，由 service 取默认（balanced） */
+function qualityModeOf(value: unknown): QualityMode | null {
+  if (value === 'quality' || value === 'balanced' || value === 'economy') return value
+  return null
+}
+
+/**
+ * 成功率：必须在 0..1 之间且是有限数字。
+ * 越界/布尔/字符串一律当作没给——宁可不显示，也不把错误把握度交给模型。
+ */
+function confidenceOf(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  if (value < 0 || value > 1) return null
+  return value
+}
+
+/** 预估花费（tokens）：有限非负数，四舍五入到整数；其它值当作没给 */
+function costOf(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  if (value < 0) return null
+  return Math.round(value)
+}
+
+/* ───────────────────────────── 三、六个工具 ───────────────────────────── */
+
 /** plan：判断难易 + 拆解；简单任务返回 skip，复杂任务给出可派活的子任务清单 */
 export function createWorkplanPlanTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_plan',
     // 说明压缩过：6 个工具的 schema 有硬上限（1920 字符），措辞取最短可理解版本
-    description: '判断难易并建计划；简单 skip，复杂拆解。',
+    description: '判断难易建计划，复杂拆解。',
     properties: {
       task: { type: 'string', description: '任务原文' },
-      mode: { type: 'string', enum: ['auto', 'force'], description: 'auto 默认 / force 直接建' },
-      effortMode: {
-        type: 'string',
-        enum: ['adaptive', 'uniform'],
-        description: 'adaptive 默认/uniform 全高',
-      },
+      mode: { type: 'string', enum: ['auto', 'force'], description: '默认 auto' },
+      effortMode: { type: 'string', enum: ['adaptive', 'uniform'], description: '默认 adaptive' },
       economyMode: { type: 'boolean', description: '省钱' },
+      // 期望值选档的质量目标：quality 0.95 / balanced 0.90 / economy 0.80
+      qualityMode: { type: 'string', enum: ['quality', 'balanced', 'economy'], description: '质量 0.95/.90/.80' },
     },
     required: ['task'],
     run: async (args, exec) => {
       const gate = rootGate(exec, '建计划')
       if (!gate.ok) return gate.value
       const mode = args.mode === 'force' ? 'force' : 'auto'
-      // 可选参数：没给就不传，由 service 取默认（adaptive / 不省钱）
+      // 可选参数：没给就不传，由 service 取默认（adaptive / 不省钱 / balanced）
       const effortMode: EffortMode | null =
         args.effortMode === 'uniform' ? 'uniform' : args.effortMode === 'adaptive' ? 'adaptive' : null
       const economyMode = typeof args.economyMode === 'boolean' ? args.economyMode : null
-      const result = await service.planTask({
+      // 枚举已由参数校验拦过；这里只做类型收窄 + 脏值兜底
+      const qualityMode = qualityModeOf(args.qualityMode)
+
+      // 入参类型直接取自 service（单一事实来源）：service 新增可选字段时这里无需跟着改；
+      // 显式标注也避免对象字面量把 'auto'/'force' 拓宽成 string
+      const input: Parameters<WorkplanService['planTask']>[0] = {
         sessionId: gate.sessionId,
         agent: gate.agent,
         task: textArg(args, 'task') ?? '',
         mode,
         ...(effortMode !== null ? { effortMode } : {}),
         ...(economyMode !== null ? { economyMode } : {}),
-      })
+        ...(qualityMode !== null ? { qualityMode } : {}),
+      }
+      const result = await service.planTask(input)
       if (!result.ok) return failResult(result.error)
       const decision = result.value
       const triage = {
@@ -117,6 +155,10 @@ export function createWorkplanPlanTool(service: WorkplanService): ToolDefinition
         subtasks: plan.subtasks.map((item) => {
           const tier = effortTierOf(item.effortTier)
           const reason = typeof item.effortReason === 'string' ? item.effortReason.trim() : ''
+          // 期望值字段独立裁剪：只保留类型正确的值，旧档/脏值不凭空造字段
+          const consensus = effortTierOf(item.effortConsensus)
+          const confidence = confidenceOf(item.effortConfidence)
+          const cost = costOf(item.effortCost)
           return {
             id: item.id,
             title: item.title,
@@ -126,6 +168,9 @@ export function createWorkplanPlanTool(service: WorkplanService): ToolDefinition
             ...(tier ? { effortTier: tier } : {}),
             // 理由只解释档位：档位不合法时理由没有意义，一并丢弃
             ...(tier && reason ? { effortReason: brief(reason, 120) } : {}),
+            ...(consensus ? { effortConsensus: consensus } : {}),
+            ...(confidence !== null ? { effortConfidence: confidence } : {}),
+            ...(cost !== null ? { effortCost: cost } : {}),
           }
         }),
         ...(plan.pendingQuestions.length > 0 ? { pendingQuestions: plan.pendingQuestions.slice(0, 3) } : {}),
@@ -138,10 +183,10 @@ export function createWorkplanPlanTool(service: WorkplanService): ToolDefinition
 export function createWorkplanRunTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_run',
-    description: '执行计划；核验+评审，不合格返修一次。',
+    description: '执行计划，核验+返修一次。',
     properties: {
       planId: { type: 'string', description: '计划 id' },
-      mode: { type: 'string', enum: ['wait', 'async'], description: 'wait 默认 / async 后台' },
+      mode: { type: 'string', enum: ['wait', 'async'], description: '默认 wait' },
     },
     run: async (args, exec) => {
       const gate = rootGate(exec, '执行计划')
@@ -216,7 +261,7 @@ export function createWorkplanControlTool(service: WorkplanService): ToolDefinit
     properties: {
       planId: { type: 'string', description: '计划 id' },
       action: { type: 'string', enum: [...actions], description: '动作' },
-      value: { type: 'number', minimum: 2000, description: 'budget 预算' },
+      value: { type: 'number', minimum: 2000, description: '预算' },
     },
     required: ['action'],
     run: async (args, exec) => {
@@ -253,12 +298,12 @@ export function createWorkplanControlTool(service: WorkplanService): ToolDefinit
 export function createWorkplanSubtaskTool(service: WorkplanService): ToolDefinition {
   return defineTool({
     name: 'dsh_workplan_subtask',
-    description: '子任务专用：上报进度或受阻。',
+    description: '子任务上报进度/受阻。',
     properties: {
-      action: { type: 'string', enum: ['progress', 'escalate'], description: 'progress/escalate' },
+      action: { type: 'string', enum: ['progress', 'escalate'] },
       note: { type: 'string', description: '进度/结论' },
-      question: { type: 'string', description: 'escalate 问什么' },
-      options: { type: 'array', items: { type: 'string' }, description: 'escalate 选项' },
+      question: { type: 'string', description: '问什么' },
+      options: { type: 'array', items: { type: 'string' }, description: '选项' },
     },
     required: ['action'],
     run: (args, exec) => {

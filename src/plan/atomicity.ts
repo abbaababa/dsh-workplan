@@ -1,4 +1,4 @@
-// 原子性检查（9.1.0 第三次全量重写）。
+// 原子性检查（9.1.0 第四次全量重写）。
 //
 // 只回答一个问题：这个子任务是不是"拆到位"了？
 // 拆到位的定义（四条，缺一条就该退回重拆）：
@@ -11,6 +11,9 @@
 //   - error 只留给真拆不动的问题；"同时/以及/分别/；"这类日常词单独给 warn，只提示不否决。
 //     否则"统计同时在线人数"这种正常标题会被误杀，整份模型拆解跟着作废。
 //   - 阈值一律用**原始值**判定。先把标题截到 40 字再判"超 40 字"，规则永远不会触发。
+//
+// 第四次重写只动了组织方式：判定逻辑、消息文案、阈值、issue 顺序全部与上一版一致，
+// 因为调用方（拆解的那次自纠、任务书提醒、核验缺口）依赖的就是这些可读文案与原顺序。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -78,8 +81,8 @@ export function isFileDeliverable(deliverable: string): boolean {
   return FILE_DELIVERABLE.test(String(deliverable ?? '').trim())
 }
 
-/** 按并列词/分号切小句 */
-function clausesOf(text: string): string[] {
+/** 按并列词/分号切小句（切完去掉空段：连续分隔符不产生"空的一件"） */
+function splitClauses(text: string): string[] {
   const clauses: string[] = []
   for (const part of text.split(SEPARATOR)) {
     const value = part.trim()
@@ -97,7 +100,7 @@ function clausesOf(text: string): string[] {
  */
 function looksLikeTwoJobs(text: string): boolean {
   if (!CONJUNCTION.test(text) && !/[；;]/.test(text)) return false
-  const parts = clausesOf(text)
+  const parts = splitClauses(text)
   if (parts.length < 2) return false
   if (parts.filter((part) => ACTION_VERB.test(part)).length < 2) return false
   if (parts.filter((part) => DELIVERABLE_NOUN.test(part)).length >= 2) return true
@@ -107,6 +110,97 @@ function looksLikeTwoJobs(text: string): boolean {
     .map((half) => half.trim())
     .filter((half) => half.length > 0)
   return halves.length >= 2 && halves.every((half) => ACTION_VERB.test(half) && half.length >= 3)
+}
+
+/** 缺目标：子代理不知道该干什么 */
+function checkGoal(goal: string, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
+  if (!goal) add('NO_GOAL', 'error', '缺少单一目标（goal 为空）')
+}
+
+/** 缺主产物：做完了没有可交付的东西 */
+function checkDeliverable(deliverable: string, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
+  if (!deliverable) add('NO_DELIVERABLE', 'error', '缺少主产物（deliverable 为空）')
+}
+
+/** 缺验收：没法判断算不算做完；空白字符串等于没写 */
+function checkAcceptance(
+  subtask: Subtask,
+  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
+): void {
+  const filled = subtask.acceptance.filter((item) => item.text.trim().length > 0)
+  if (subtask.acceptance.length === 0 || filled.length === 0) {
+    add('NO_ACCEPTANCE', 'error', '缺少验收项（acceptance 为空）')
+  }
+}
+
+/** 标题上限：按原始长度判，先截断再判等于没判 */
+function checkTitle(title: string, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
+  if (title.length > TITLE_MAX) {
+    add('TITLE_TOO_LONG', 'error', `标题超过 ${TITLE_MAX} 字（实际 ${title.length} 字），必须重写成一句话标题`)
+    return
+  }
+  if (title.length > TITLE_WARN) {
+    add('TITLE_TOO_LONG', 'warn', `标题偏长（${title.length} 字），建议压到 ${TITLE_WARN} 字内`)
+  }
+}
+
+/** 工作量：large 表示单个子代理一趟干不完，必须继续拆 */
+function checkWorkload(subtask: Subtask, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
+  if (subtask.workload === 'large') {
+    add('WORKLOAD_LARGE', 'error', '工作量超出单个子代理一趟能做完的范围（workload=large），必须继续拆小')
+  }
+}
+
+/** 多目标：只拦"两件要分别动手、各自带产物"的真问题；并列词只提示 */
+function checkObjectives(
+  objectiveText: string,
+  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
+): void {
+  if (looksLikeTwoJobs(objectiveText)) {
+    add('MULTI_OBJECTIVE', 'error', '一个子任务里塞了两件需要分别动手的事，必须拆成两个子任务')
+    return
+  }
+  if (CONJUNCTION.test(objectiveText) || /[；;]/.test(objectiveText)) {
+    add('CONJUNCTION', 'warn', '出现并列词或分号；如果确实只有一件事，可以保留')
+  }
+}
+
+/** 只读却把文件当主产物：交卷时必然要么违规、要么假完成 */
+function checkReadOnlyConflict(
+  deliverable: string,
+  readOnly: boolean,
+  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
+): void {
+  if (isFileDeliverable(deliverable) && readOnly) {
+    add('READONLY_FILE_DELIVERABLE', 'error', '主产物是文件，却把任务设成了只读（readOnly: true），两者只能留一个')
+  }
+}
+
+/** 验收条数与文字长度：只提示，不否决 */
+function checkAcceptanceShape(
+  subtask: Subtask,
+  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
+): void {
+  if (subtask.acceptance.length > ACCEPTANCE_MAX) {
+    add('TOO_MANY_ACCEPTANCE', 'warn', `验收项偏多（${subtask.acceptance.length} 条），建议并成 ${ACCEPTANCE_MAX} 条以内`)
+  }
+  for (const item of subtask.acceptance) {
+    if (item.text.length > ACCEPTANCE_TEXT_MAX) {
+      add('ACCEPTANCE_TOO_LONG', 'warn', `验收 ${item.id} 的文字偏长（${item.text.length} 字），建议压到 ${ACCEPTANCE_TEXT_MAX} 字内`)
+    }
+  }
+}
+
+/** 依赖必须指向真实存在的子任务（传了全集才查） */
+function checkDependencies(
+  dependsOn: readonly string[],
+  ids: readonly string[],
+  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
+): void {
+  const known = new Set(ids)
+  for (const dependency of dependsOn) {
+    if (!known.has(dependency)) add('UNKNOWN_DEPENDENCY', 'error', `依赖了不存在的子任务 ${dependency}`)
+  }
 }
 
 /**
@@ -123,62 +217,16 @@ export function checkAtomic(subtask: Subtask, ids?: readonly string[]): Atomicit
   const title = subtask.title.trim()
   const goal = subtask.goal.trim()
   const deliverable = subtask.deliverable.trim()
-  // 只有写进正文的验收才算数：空白字符串等于没写
-  const filledAcceptance = subtask.acceptance.filter((item) => item.text.trim().length > 0)
 
-  // ① 缺目标：子代理不知道该干什么
-  if (!goal) add('NO_GOAL', 'error', '缺少单一目标（goal 为空）')
-
-  // ② 缺主产物：做完了没有可交付的东西
-  if (!deliverable) add('NO_DELIVERABLE', 'error', '缺少主产物（deliverable 为空）')
-
-  // ③ 缺验收：没法判断算不算做完
-  if (subtask.acceptance.length === 0 || filledAcceptance.length === 0) {
-    add('NO_ACCEPTANCE', 'error', '缺少验收项（acceptance 为空）')
-  }
-
-  // ④ 标题上限：按原始长度判，先截断再判等于没判
-  if (title.length > TITLE_MAX) {
-    add('TITLE_TOO_LONG', 'error', `标题超过 ${TITLE_MAX} 字（实际 ${title.length} 字），必须重写成一句话标题`)
-  } else if (title.length > TITLE_WARN) {
-    add('TITLE_TOO_LONG', 'warn', `标题偏长（${title.length} 字），建议压到 ${TITLE_WARN} 字内`)
-  }
-
-  // ⑤ 工作量：large 表示单个子代理一趟干不完，必须继续拆
-  if (subtask.workload === 'large') {
-    add('WORKLOAD_LARGE', 'error', '工作量超出单个子代理一趟能做完的范围（workload=large），必须继续拆小')
-  }
-
-  // ⑥ 多目标：只拦"两件要分别动手、各自带产物"的真问题；并列词只提示
-  const objectiveText = `${title} ${goal}`
-  if (looksLikeTwoJobs(objectiveText)) {
-    add('MULTI_OBJECTIVE', 'error', '一个子任务里塞了两件需要分别动手的事，必须拆成两个子任务')
-  } else if (CONJUNCTION.test(objectiveText) || /[；;]/.test(objectiveText)) {
-    add('CONJUNCTION', 'warn', '出现并列词或分号；如果确实只有一件事，可以保留')
-  }
-
-  // ⑦ 只读却把文件当主产物：交卷时必然要么违规、要么假完成
-  if (isFileDeliverable(deliverable) && subtask.readOnly) {
-    add('READONLY_FILE_DELIVERABLE', 'error', '主产物是文件，却把任务设成了只读（readOnly: true），两者只能留一个')
-  }
-
-  // ⑧ 验收条数与文字长度：只提示，不否决
-  if (subtask.acceptance.length > ACCEPTANCE_MAX) {
-    add('TOO_MANY_ACCEPTANCE', 'warn', `验收项偏多（${subtask.acceptance.length} 条），建议并成 ${ACCEPTANCE_MAX} 条以内`)
-  }
-  for (const item of subtask.acceptance) {
-    if (item.text.length > ACCEPTANCE_TEXT_MAX) {
-      add('ACCEPTANCE_TOO_LONG', 'warn', `验收 ${item.id} 的文字偏长（${item.text.length} 字），建议压到 ${ACCEPTANCE_TEXT_MAX} 字内`)
-    }
-  }
-
-  // ⑨ 依赖必须指向真实存在的子任务（传了全集才查）
-  if (ids !== undefined) {
-    const known = new Set(ids)
-    for (const dependency of subtask.dependsOn) {
-      if (!known.has(dependency)) add('UNKNOWN_DEPENDENCY', 'error', `依赖了不存在的子任务 ${dependency}`)
-    }
-  }
+  checkGoal(goal, add)
+  checkDeliverable(deliverable, add)
+  checkAcceptance(subtask, add)
+  checkTitle(title, add)
+  checkWorkload(subtask, add)
+  checkObjectives(`${title} ${goal}`, add)
+  checkReadOnlyConflict(deliverable, subtask.readOnly, add)
+  checkAcceptanceShape(subtask, add)
+  if (ids !== undefined) checkDependencies(subtask.dependsOn, ids, add)
 
   return issues
 }
@@ -194,7 +242,7 @@ export function atomicityScore(subtask: Subtask): number {
  * 单句返回空数组，表示这句话没有可拆之处。
  */
 export function suggestSplits(text: string): string[] {
-  const parts = clausesOf(String(text ?? ''))
+  const parts = splitClauses(String(text ?? ''))
   if (parts.length < 2) return []
   return parts.map((part) => part.replace(/^[，,、。；;\s]+/, '').trim()).filter((part) => part.length > 0)
 }

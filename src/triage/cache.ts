@@ -1,4 +1,4 @@
-// 判定缓存（9.1.0 第三次全量重写）。
+// 判定缓存（9.1.0 第四次全量重写）。
 //
 // 目标只有一个：同样的任务、同样的模型、同样的规则版本，绝不重复花钱问模型。
 //
@@ -12,8 +12,11 @@
 //
 // 缓存的定位是"可重算的加速层"：读写失败只返回 false，不抛异常、不影响主流程。
 //
-// 对外契约（9.1.0 上一版一致）：CACHE_VERSION=11、RULES_VERSION=3、
+// 对外契约（与上一版一致）：CACHE_VERSION=11、RULES_VERSION=3、
 // 默认文件 ~/.dsh/workplan/triage-cache-v10.json、TTL 24 小时、最多 500 条。
+//
+// 第四次的写法：把"形状校验"独立成一组纯函数（先字段、再整条），
+// 类本身只负责"取/存/淘汰/落盘"。校验顺序、丢弃时机、键的计算口径全部未变。
 
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -48,10 +51,12 @@ const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_ENTRIES = 500
 const DEFAULT_FILE_NAME = 'triage-cache-v10.json'
 
-const TRIAGE_KINDS = new Set(['simple', 'complex', 'unknown'])
-const TRIAGE_SOURCES = new Set(['explicit', 'rule', 'model', 'cache', 'fallback'])
-const INTENT_KINDS = new Set(['ask', 'meta', 'clear', 'ignore'])
-const INTENT_SOURCES = new Set(['model', 'fallback'])
+/* ── 1. 形状校验（纯函数，全部只读） ───────────────────────────────── */
+
+const TRIAGE_KINDS: ReadonlySet<string> = new Set(['simple', 'complex', 'unknown'])
+const TRIAGE_SOURCES: ReadonlySet<string> = new Set(['explicit', 'rule', 'model', 'cache', 'fallback'])
+const INTENT_KINDS: ReadonlySet<string> = new Set(['ask', 'meta', 'clear', 'ignore'])
+const INTENT_SOURCES: ReadonlySet<string> = new Set(['model', 'fallback'])
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -62,7 +67,7 @@ function isFilledString(value: unknown): value is string {
 }
 
 /** 枚举字段：必须是非空字符串且落在允许集合里 */
-function isEnumMember(value: unknown, allowed: Set<string>): boolean {
+function isMemberOf(value: unknown, allowed: ReadonlySet<string>): boolean {
   return isFilledString(value) && allowed.has(value)
 }
 
@@ -72,21 +77,22 @@ function isConfidence(value: unknown): boolean {
 
 function isValidTriage(value: unknown): value is TriageResult {
   if (!isPlainObject(value)) return false
-  if (!isEnumMember(value.kind, TRIAGE_KINDS)) return false
+  if (!isMemberOf(value.kind, TRIAGE_KINDS)) return false
   if (!isConfidence(value.confidence)) return false
   if (!isFilledString(value.reason)) return false
-  return isEnumMember(value.source, TRIAGE_SOURCES)
+  return isMemberOf(value.source, TRIAGE_SOURCES)
 }
 
 function isValidIntent(value: unknown): value is IntentResult {
   if (!isPlainObject(value)) return false
-  if (!isEnumMember(value.kind, INTENT_KINDS)) return false
+  if (!isMemberOf(value.kind, INTENT_KINDS)) return false
   if (!Array.isArray(value.questions)) return false
   if (!value.questions.every((item) => typeof item === 'string')) return false
   if (!isFilledString(value.reason)) return false
-  return isEnumMember(value.source, INTENT_SOURCES)
+  return isMemberOf(value.source, INTENT_SOURCES)
 }
 
+/** 问题列表：最多 3 条，且每条都必须是"带 2-4 个选项"的合法问题 */
 function isValidQuestions(value: unknown): value is AskQuestion[] {
   if (!Array.isArray(value)) return false
   if (value.length > 3) return false
@@ -94,7 +100,7 @@ function isValidQuestions(value: unknown): value is AskQuestion[] {
 }
 
 /**
- * 形状校验：随便一条不合格就整条丢弃（宁可多调一次模型，也不用可疑结论）。
+ * 整条形状校验：随便一个字段不合格就整条丢弃（宁可多调一次模型，也不用可疑结论）。
  */
 function isValidAssessment(value: unknown): value is CachedAssessment {
   if (!isPlainObject(value)) return false
@@ -118,11 +124,14 @@ function cacheKeyOf(text: string, modelKey: string): string {
   return stableId(`${normalizeTaskText(text)}::${model}::c${CACHE_VERSION}::r${RULES_VERSION}`, 32)
 }
 
+/* ── 2. 缓存本体 ───────────────────────────────────────────────────── */
+
 export class TriageCache {
   private readonly entries = new Map<string, CacheEntry>()
   private readonly file: string | null
   private readonly now: () => number
   private readonly ttlMs: number
+  /** 有未落盘的改动才值得写文件；没改过就不写，省 IO */
   private dirty = false
 
   constructor(options: { file?: string | null; now?: () => number; ttlMs?: number; autoload?: boolean } = {}) {
@@ -138,6 +147,7 @@ export class TriageCache {
     return cacheKeyOf(text, modelKey)
   }
 
+  /** 取一条结论：过期或形状不对就地淘汰，来源如实改标 cache */
   get(key: string): CachedAssessment | null {
     const entry = this.entries.get(key)
     if (!entry) return null
@@ -149,10 +159,10 @@ export class TriageCache {
       this.drop(key)
       return null
     }
-    // 来源标注必须诚实：结论来自缓存，就必须写 cache
     return { ...cloneAssessment(entry.result), triage: { ...entry.result.triage, source: 'cache' } }
   }
 
+  /** 存一条结论：空键或形状不对直接拒绝（不写脏数据） */
   set(key: string, result: CachedAssessment): void {
     if (!key || !isValidAssessment(result)) return
     this.entries.set(key, { key, result: cloneAssessment(result), createdAt: this.now() })
@@ -229,6 +239,7 @@ export class TriageCache {
       this.entries.clear()
       return
     }
+    // 版本或规则版本不符：旧结论一律不认（不迁移，重算一次更便宜）
     if (Number(raw.version) !== CACHE_VERSION || Number(raw.rulesVersion) !== RULES_VERSION) return
     if (!Array.isArray(raw.entries)) return
     this.entries.clear()
@@ -252,6 +263,7 @@ export class TriageCache {
     return { key, result: cloneAssessment(item.result), createdAt }
   }
 
+  /** 淘汰一条：被淘汰也算"内容变了"，需要落盘 */
   private drop(key: string): void {
     this.entries.delete(key)
     this.dirty = true

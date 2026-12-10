@@ -1,17 +1,19 @@
-// 计划存储（9.1.0 第三次全量重写）：原子写、可对账索引、会话状态、v9 只读兼容。
+// 计划存储（9.1.0 第四次全量重写）：原子写、可对账索引、会话状态、v9 只读兼容、难度统计。
 //
 // 目录约定（dir = v10 根目录，默认 ~/.dsh/workplan/v10）：
 //   <dir>/plans/<planId>.json         一份计划一个文件（唯一事实来源）
 //   <dir>/plans/<planId>.events.jsonl 追加式事件日志（解释"当时发生了什么"）
 //   <dir>/plans/index.json            派生索引（可随时从计划文件重建）
 //   <dir>/session-state.json          会话级状态（处理过的消息、当前计划）
+//   <dir>/effort-stats.json           期望值记账与校准（原子写、最多 5000 桶）
 //   <dir>/../v9/plans/index.json      9.0.0 旧索引：只读展示，legacy: true，绝不执行
 //
-// 四条硬规矩：
+// 五条硬规矩：
 //   1. 原子写：临时文件 → fsync → rename → 尽力 fsync 目录；任一步失败返回 STORE_IO，绝不假装成功。
 //   2. 索引不许是"长期不失效的旧快照"：每次 list/save 都重新读盘并与计划文件对账，文件为准。
 //   3. 坏档隔离：单个计划/单行索引坏掉只跳过它并写错误记录，不让整个列表崩。
 //   4. 错误可读：所有失败进内存错误列表（errors()）并写 stderr，界面/排查都能看到原因。
+//   5. 统计文件坏掉只是"从空账重新校准"：读不出就返回空账并记录，绝不阻断计划执行。
 
 import {
   closeSync,
@@ -34,6 +36,8 @@ import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import { SCHEMA_VERSION } from '../core/types.js'
 import type { Plan, PlanState, SessionEntry, SessionState } from '../core/types.js'
+import { MAX_BUCKETS, emptyEffortStats, normalizeEffortStats } from '../plan/effort.js'
+import type { EffortStats } from '../plan/effort.js'
 import { planFromFile, planProgress, planToFile } from '../plan/plan.js'
 
 /** 索引行：看板与"当前计划"只看这一份派生数据，内容必须与计划文件一致 */
@@ -49,7 +53,7 @@ export interface PlanIndexRow {
   legacy?: boolean
 }
 
-export type StoreErrorScope = 'index' | 'plan' | 'event' | 'session-state' | 'legacy' | 'directory'
+export type StoreErrorScope = 'index' | 'plan' | 'event' | 'session-state' | 'legacy' | 'directory' | 'effort-stats'
 
 /** 一条可读的存储错误：时间、范围、涉及计划、原因 */
 export interface StoreError {
@@ -66,6 +70,8 @@ export interface PlanStoreOptions {
 const PLANS_DIR = 'plans'
 const INDEX_FILE = 'index.json'
 const SESSION_STATE_FILE = 'session-state.json'
+/** 期望值记账文件：与 plans/ 同级，默认 ~/.dsh/workplan/v10/effort-stats.json */
+const EFFORT_STATS_FILE = 'effort-stats.json'
 const INDEX_VERSION = 10
 const TASK_LIMIT = 80
 const MAX_ERRORS = 200
@@ -235,9 +241,24 @@ function normalizeSessionState(state: SessionState): SessionState {
   return { schemaVersion: SCHEMA_VERSION, sessions }
 }
 
+/** 统计规范化：先按契约清洗坏条目，再限制桶数量（先到先留，避免文件无限长大） */
+function normalizeStats(raw: unknown): EffortStats {
+  const stats = normalizeEffortStats(raw)
+  const keys = Object.keys(stats.buckets)
+  if (keys.length <= MAX_BUCKETS) return stats
+  const buckets: EffortStats['buckets'] = {}
+  for (const key of keys.slice(0, MAX_BUCKETS)) {
+    const bucket = stats.buckets[key]
+    if (bucket) buckets[key] = bucket
+  }
+  return { schemaVersion: 1, buckets, updatedAt: stats.updatedAt }
+}
+
 export class PlanStore {
-  /** v10 根目录（计划文件在 <dir>/plans/ 下，会话状态在 <dir>/session-state.json） */
+  /** v10 根目录（计划文件在 <dir>/plans/ 下，会话状态与难度统计在 <dir>/ 下） */
   readonly dir: string
+  /** 期望值记账文件的完整路径（与 plans/ 同级） */
+  readonly effortStatsPath: string
 
   private readonly plansDir: string
   private readonly legacyIndexPath: string
@@ -254,6 +275,7 @@ export class PlanStore {
     this.legacyIndexPath = join(dirname(this.dir), 'v9', PLANS_DIR, INDEX_FILE)
     this.indexPath = join(this.plansDir, INDEX_FILE)
     this.sessionStatePath = join(this.dir, SESSION_STATE_FILE)
+    this.effortStatsPath = join(this.dir, EFFORT_STATS_FILE)
   }
 
   // —————————————————————————— 对外 API ——————————————————————————
@@ -459,6 +481,44 @@ export class PlanStore {
     })
   }
 
+  /**
+   * 读取期望值记账：文件缺失 → 空账；文件损坏/坏条目 → normalizeEffortStats 兜底。
+   * 任何情况下都不抛异常、不阻断计划执行，只把原因写进 errors()。
+   */
+  loadEffortStats(): EffortStats {
+    if (!existsSync(this.effortStatsPath)) return emptyEffortStats()
+    try {
+      const text = readFileSync(this.effortStatsPath, 'utf8')
+      return normalizeStats(JSON.parse(text))
+    } catch (error) {
+      this.logOnce(
+        'effort-stats-read',
+        `难度统计读取失败，按空账继续（不影响计划执行）：${describe(error)}`,
+        'effort-stats',
+        null,
+      )
+      return emptyEffortStats()
+    }
+  }
+
+  /**
+   * 原子保存期望值记账（临时文件 + fsync + rename + 尽力 fsync 目录）。
+   * 写入前再规范化一次（坏条目丢弃、最多 5000 桶）；失败返回 STORE_IO，不抛异常。
+   */
+  saveEffortStats(stats: EffortStats): Result<void, Failure> {
+    let payload: string
+    try {
+      payload = `${JSON.stringify(normalizeStats(stats))}\n`
+    } catch (error) {
+      return fail(failure('STORE_IO', `难度统计无法序列化：${describe(error)}`, { retryable: false }))
+    }
+    return this.exclusive(() => {
+      const written = this.writeAtomic(this.effortStatsPath, payload, '写难度统计')
+      if (!written.ok) this.record('effort-stats', null, written.error.message)
+      return written
+    })
+  }
+
   /** 9.0.0 旧计划（~/.dsh/workplan/v9）：只读展示；索引读不出来就安静跳过并记录一次 */
   listLegacy(): PlanIndexRow[] {
     // 没有 v9 目录是正常情况（新装机器），不写日志、不算错误
@@ -501,7 +561,7 @@ export class PlanStore {
     })
   }
 
-  /** 内存里的失败记录（索引/计划/事件/会话状态/旧档），供界面或排查读取 */
+  /** 内存里的失败记录（索引/计划/事件/会话状态/旧档/难度统计），供界面或排查读取 */
   errors(): StoreError[] {
     return this.errorLog.map((entry) => ({ ...entry }))
   }
@@ -767,4 +827,19 @@ export class PlanStore {
       // 某些宿主可能移除了 console；日志失败不能反过来影响存储结果
     }
   }
+}
+
+// —————————————————————————— 模块级便捷入口 ——————————————————————————
+//
+// 给"手里没有 PlanStore 实例"的调用方（例如执行结束后的记账钩子）使用。
+// 传 dir 时与该目录下的 PlanStore 完全同源；不传则用默认根目录。
+
+/** 读取期望值记账（默认 ~/.dsh/workplan/v10）；坏文件返回空账，不抛 */
+export function loadEffortStats(dir?: string): EffortStats {
+  return new PlanStore(dir === undefined ? {} : { dir }).loadEffortStats()
+}
+
+/** 原子保存期望值记账（默认 ~/.dsh/workplan/v10）；失败返回 Result，不抛 */
+export function saveEffortStats(stats: EffortStats, dir?: string): Result<void, Failure> {
+  return new PlanStore(dir === undefined ? {} : { dir }).saveEffortStats(stats)
 }

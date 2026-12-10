@@ -1,9 +1,16 @@
-// 9.1.0 界面（第二次全量重写）单测：不依赖浏览器，直接读 src/client.ts、剥掉类型后求值，
+// 9.1.0 界面（第四次全量重写）单测：不依赖浏览器，直接读 src/client.ts、剥掉类型后求值，
 // 再用 react-dom/server 渲染成真实 HTML 字符串做断言。
 //
 // 为什么不用 client.js：client.js 是构建产物，测试不应依赖"先 build 成功"；
 // 这里校验的就是本次改动的源码本身。断言全部落在渲染出来的 HTML（或 apply() 真实注入的 CSS）上，
 // 不检查"函数是否存在"。
+//
+// 第四次重写新增的覆盖（既有渲染行为一条都不许退化）：
+//   · 子任务档位标签在 effortConfidence / effortCost 存在时追加"把握 90% · 约 4100 tokens"，
+//     理由 effortReason 仍然只做 title；
+//   · 计划头部在 qualityMode 存在时显示"质量模式：质量优先/平衡/省钱"；
+//   · 越界、字符串、负数等脏值一律不显示（不出现 NaN / undefined）；
+//   · 旧数据（一个字段都没有）渲染结果与上一版一致。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -762,4 +769,221 @@ test('错误边界：渲染异常降级成一块提示，不抛出、不白屏',
   const healthy = new Boundary({ label: '读取失败，可重试', children: React.createElement('span', null, '正常内容') })
   healthy.state = { failed: false }
   assert.match(renderToStaticMarkup(healthy.render()), /正常内容/)
+})
+
+// ───────────────────── 第四次重写新增：期望值字段（把握 / 花费）与质量模式 ─────────────────────
+
+test('档位标签追加：有 effortConfidence / effortCost 时显示"把握 90% · 约 4100 tokens"，理由仍是 title', () => {
+  const plugin = loadPlugin()
+  const html = renderWith(plugin, {
+    subtasks: [
+      subtask('T1', { effortTier: 'heavy', effortReason: '多步分析', effortConfidence: 0.9, effortCost: 4100 }),
+      subtask('T2', { effortTier: 'light', effortReason: '只读整理' }),
+    ],
+    records: { T1: record('T1', 'running'), T2: record('T2', 'running') },
+  })
+
+  assert.match(
+    html,
+    /class="wp9-effort" data-tier="heavy" title="多步分析">重 · high · 把握 90% · 约 4100 tokens<\/span>/,
+    '档位、等级、把握、花费要按顺序拼在同一个中性标签里',
+  )
+  // 没有新字段时，标签文字与上一版逐字节一致
+  assert.match(html, /class="wp9-effort" data-tier="light" title="只读整理">轻 · low<\/span>/)
+  assert.equal(html.includes('undefined'), false)
+  assert.equal(html.includes('NaN'), false)
+  // 标签仍在子任务头行内，既有结构不变
+  const head = html.match(/class="wp9-subtask-head"[\s\S]*?<\/div>/)
+  assert.ok(head, '子任务头行仍然存在')
+  assert.match(head[0], /wp9-effort/)
+  assert.match(head[0], />正在做</)
+  assert.equal((html.match(/class="wp9-subtask"/g) ?? []).length, 2, '子任务卡一个不少')
+})
+
+test('档位标签追加：只有把握 / 只有花费都能显示，0 也是合法值', () => {
+  const plugin = loadPlugin()
+  const html = renderWith(plugin, {
+    subtasks: [
+      subtask('T1', { effortTier: 'light', effortConfidence: 0.72 }),
+      subtask('T2', { effortTier: 'critical', effortCost: 9100 }),
+      subtask('T3', { effortTier: 'light', effortReason: '零值也是数据', effortConfidence: 0, effortCost: 0 }),
+    ],
+    records: { T1: record('T1', 'running'), T2: record('T2', 'running'), T3: record('T3', 'running') },
+  })
+
+  assert.match(html, /class="wp9-effort" data-tier="light">轻 · low · 把握 72%<\/span>/, '只有把握时只追加把握')
+  assert.match(html, /class="wp9-effort" data-tier="critical">关键 · max · 约 9100 tokens<\/span>/, '只有花费时只追加花费')
+  assert.match(
+    html,
+    /class="wp9-effort" data-tier="light" title="零值也是数据">轻 · low · 把握 0% · 约 0 tokens<\/span>/,
+    '0 是合法值，不能被当成"没给"',
+  )
+  assert.equal(html.includes('title=""'), false, '没有理由不能渲染空 title')
+})
+
+test('档位标签追加：越界与脏值一律丢弃，绝不出 NaN / undefined / 半截标签', () => {
+  const plugin = loadPlugin()
+  const html = renderWith(plugin, {
+    subtasks: [
+      subtask('T1', { effortTier: 'heavy', effortConfidence: 1.5, effortCost: -5 }),
+      subtask('T2', { effortTier: 'heavy', effortConfidence: '0.9', effortCost: '3999.6' }),
+      subtask('T3', { effortTier: 'heavy', effortConfidence: 0.876, effortCost: 3999.6 }),
+      subtask('T4', { effortTier: 'heavy', effortConfidence: true, effortCost: null }),
+    ],
+    records: {
+      T1: record('T1', 'running'),
+      T2: record('T2', 'running'),
+      T3: record('T3', 'running'),
+      T4: record('T4', 'running'),
+    },
+  })
+
+  assert.equal((html.match(/class="wp9-effort"/g) ?? []).length, 4, '档位合法时标签本身还在')
+  assert.equal((html.match(/把握 /g) ?? []).length, 1, '只有合法把握度会被显示')
+  assert.equal((html.match(/约 /g) ?? []).length, 1, '只有合法花费会被显示')
+  assert.match(html, /重 · high · 把握 88% · 约 4000 tokens/, '0.876 取整成 88%，3999.6 取整成 4000')
+  assert.equal(html.includes('NaN'), false)
+  assert.equal(html.includes('undefined'), false)
+  assert.equal(html.includes('Infinity'), false)
+
+  // 档位不合法时，额外的把握 / 花费也不能单独冒出来（不产生无档位的半截标签）
+  const noTier = renderWith(plugin, {
+    subtasks: [subtask('T1', { effortConfidence: 0.9, effortCost: 4100 })],
+    records: { T1: record('T1', 'running') },
+  })
+  assert.equal(noTier.includes('wp9-effort'), false, '没有档位就不出现档位标签')
+  assert.equal(noTier.includes('把握'), false)
+  assert.equal(noTier.includes('tokens'), false)
+})
+
+test('计划头：qualityMode 显示"质量模式：质量优先 / 平衡 / 省钱"，旧数据与脏值不显示', () => {
+  const plugin = loadPlugin()
+  const modes = [
+    ['quality', '质量优先'],
+    ['balanced', '平衡'],
+    ['economy', '省钱'],
+  ]
+
+  for (const [mode, label] of modes) {
+    const html = renderWith(plugin, { qualityMode: mode })
+    assert.match(html, new RegExp(`<div class="wp9-note">质量模式：${label}</div>`), `质量模式 ${mode} 应显示"${label}"`)
+    assert.match(html, /class="wp9-hero"/, '质量模式是计划头的一部分，不新增独立卡片')
+  }
+
+  // 旧数据（没有 qualityMode）：整行都不出现在 DOM 里，界面与上一版一致
+  const legacy = renderWith(plugin, {})
+  assert.equal(legacy.includes('质量模式'), false, '旧数据不显示质量模式')
+  assert.equal(legacy.includes('undefined'), false)
+
+  // 非法值同样不显示，也不报错
+  const dirty = renderWith(plugin, { qualityMode: 'fast' })
+  assert.equal(dirty.includes('质量模式'), false, '脏值当作没给')
+  assert.match(dirty, /按两步完成任务：先写说明，再核对/)
+})
+
+test('旧数据（全部新字段缺失）：渲染结果与上一版一致，不出现档位标签、质量模式或空值', () => {
+  const plugin = loadPlugin()
+  const html = renderWith(plugin)
+
+  assert.equal(html.includes('wp9-effort'), false, '旧数据没有档位标签')
+  assert.equal(html.includes('质量模式'), false, '旧数据没有质量模式')
+  assert.equal(html.includes('难度分布'), false, '旧数据没有难度分布')
+  assert.equal(html.includes('把握'), false)
+  assert.equal(html.includes('undefined'), false)
+  assert.equal(html.includes('NaN'), false)
+  // 既有渲染行为照旧
+  assert.match(html, /class="wp9-root wp9-scope"/)
+  assert.match(html, /1\/2/)
+  assert.match(html, /50%/)
+  assert.match(html, /产物：out\/T1.md/)
+  assert.match(html, /查看证据 · 1/)
+  assert.match(html, />已通过</)
+  assert.match(html, />正在做</)
+  assert.equal((html.match(/class="wp9-subtask"/g) ?? []).length, 2)
+})
+
+test('数据层：新字段被规范化（合法保留、越界丢弃、无档位不造字段、旧档不带字段）', () => {
+  const plugin = loadPlugin()
+  const { normalizePlanDetail } = plugin.internals
+
+  const detail = normalizePlanDetail(
+    makeDetail({
+      qualityMode: 'balanced',
+      subtasks: [
+        subtask('T1', { effortTier: 'heavy', effortReason: '  多步分析  ', effortConfidence: 0.9, effortCost: 4100.4 }),
+        subtask('T2', { effortTier: 'light', effortConfidence: 0, effortCost: 0 }),
+        subtask('T3', { effortTier: 'critical', effortConfidence: 1.4, effortCost: -2 }),
+        subtask('T4', { effortTier: 'bogus', effortConfidence: 0.9, effortCost: 4100 }),
+        subtask('T5', { effortConfidence: 0.9, effortCost: 4100 }),
+      ],
+    }),
+  )
+
+  assert.equal(detail.qualityMode, 'balanced')
+  assert.equal(detail.subtasks[0].effortReason, '多步分析', '理由首尾空白去掉')
+  assert.equal(detail.subtasks[0].effortConfidence, 0.9)
+  assert.equal(detail.subtasks[0].effortCost, 4100, '花费按 tokens 取整')
+  assert.equal(detail.subtasks[1].effortConfidence, 0, '0 是合法成功率，不能被当成没给')
+  assert.equal(detail.subtasks[1].effortCost, 0, '0 是合法花费，不能被当成没给')
+  assert.equal('effortConfidence' in detail.subtasks[2], false, '越界把握丢弃')
+  assert.equal('effortCost' in detail.subtasks[2], false, '负数花费丢弃')
+  assert.equal('effortTier' in detail.subtasks[3], false, '非法档位当作没给')
+  assert.equal('effortConfidence' in detail.subtasks[3], false, '档位不合法时附加字段一并丢弃')
+  assert.equal('effortCost' in detail.subtasks[3], false)
+  assert.equal('effortConfidence' in detail.subtasks[4], false, '没有档位就没有档位标签')
+  assert.equal('effortCost' in detail.subtasks[4], false)
+
+  const dirtyMode = normalizePlanDetail(makeDetail({ qualityMode: 'fast' }))
+  assert.equal('qualityMode' in dirtyMode, false, '非法质量模式当作没给')
+  const oldDetail = normalizePlanDetail(makeDetail())
+  assert.equal('qualityMode' in oldDetail, false, '旧数据不凭空造字段')
+  assert.equal('effortConfidence' in oldDetail.subtasks[0], false)
+  assert.equal('effortCost' in oldDetail.subtasks[0], false)
+})
+
+test('数据层：把握 / 花费的收窄口径与工具层一致（0 合法、字符串丢弃、花费取整）', () => {
+  const plugin = loadPlugin()
+  const { confidenceOf, costOf, normalizeQualityMode, qualityLabelKey, effortMetaOf, effortBadgeText } = plugin.internals
+  const t = makeT(plugin)
+
+  assert.equal(confidenceOf(0), 0)
+  assert.equal(confidenceOf(1), 1)
+  assert.equal(confidenceOf(0.9), 0.9)
+  assert.equal(confidenceOf(1.01), null)
+  assert.equal(confidenceOf(-0.1), null)
+  assert.equal(confidenceOf('0.9'), null, '字符串不是数字')
+  assert.equal(confidenceOf(NaN), null)
+  assert.equal(confidenceOf(null), null)
+
+  assert.equal(costOf(0), 0)
+  assert.equal(costOf(3999.6), 4000, '花费取整')
+  assert.equal(costOf(-1), null)
+  assert.equal(costOf('4100'), null)
+  assert.equal(costOf(Infinity), null)
+
+  assert.equal(normalizeQualityMode('quality'), 'quality')
+  assert.equal(normalizeQualityMode('economy'), 'economy')
+  assert.equal(normalizeQualityMode(' fast '), '')
+  assert.equal(normalizeQualityMode(undefined), '')
+  assert.equal(qualityLabelKey('balanced'), 'quality_balanced')
+  assert.equal(qualityLabelKey('bogus'), '')
+
+  const badge = (extra) => {
+    const meta = effortMetaOf({
+      id: 'T',
+      title: '子任务 T',
+      goal: '',
+      deliverable: '',
+      dependsOn: [],
+      acceptance: [],
+      kind: 'doc',
+      readOnly: false,
+      ...extra,
+    })
+    return meta === null ? null : effortBadgeText(meta, t)
+  }
+  assert.equal(badge({ effortTier: 'light' }), '轻 · low')
+  assert.equal(badge({ effortTier: 'heavy', effortConfidence: 0.9, effortCost: 4100 }), '重 · high · 把握 90% · 约 4100 tokens')
+  assert.equal(badge({ effortTier: 'critical', effortConfidence: 1 }), '关键 · max · 把握 100%')
+  assert.equal(badge({ effortConfidence: 0.9 }), null, '没有档位就没有档位标签')
 })

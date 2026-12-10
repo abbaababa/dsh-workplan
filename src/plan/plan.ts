@@ -1,4 +1,4 @@
-// 计划模型（9.1.0 第三次全量重写）：创建、状态推进、进度、摘要、序列化。
+// 计划模型（9.1.0 第四次全量重写）：创建、状态推进、进度、摘要、序列化。
 //
 // 唯一事实来源原则：计划对象就是账本，状态只经 state.ts 迁移表变更，用量只经
 // economy/usage.ts 入账；这里负责把它们拼成一份可保存、可校验、可展示的数据。
@@ -8,8 +8,9 @@
 //   2. setSubtaskState 支持 RecordPatch：状态与记录字段一起改，迁移失败则字段一个都不动。
 //   3. 读档严格校验：非法状态/重复 id/没有子任务都报 STORE_CORRUPT，绝不静默改成 paused。
 //   4. v9 旧档只读升级：填默认值并写清"旧计划"，不冒充 9.1.0 计划。
-//   5. 9.1.0 新增难度分级：计划带 effortMode/economyMode/estimatedCost，记录带
-//      effortUsed/effortFallback/escalations；旧档缺这些字段一律补默认，绝不因此拒载。
+//   5. 9.1.0 新增难度分级：计划带 effortMode/economyMode/estimatedCost/qualityMode，记录带
+//      effortUsed/effortFallback/escalations；子任务还有可选的共识档、把握、花费与模型建议。
+//      旧档缺这些字段一律补默认，绝不因此拒载。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -26,6 +27,7 @@ import type {
   PlanFile,
   PlanState,
   PlanUsage,
+  QualityMode,
   Subtask,
   SubtaskRecord,
   SubtaskState,
@@ -55,15 +57,17 @@ export function defaultBudget(subtaskCount: number): PlanBudget {
   }
 }
 
-// ————————————————————————— 难度档的默认值 —————————————————————————
+// ————————————————————————— 难度与质量目标的默认值 —————————————————————————
 //
-// 9.1.0 契约（docs/rewrite3-contract.md §2）：新字段全部可选，旧档可读。
+// 9.1.0 契约（docs/rewrite4-contract.md §1）：新字段全部可选，旧档可读。
 // 缺档位时按"重档"处理，与 plan/effort.ts 的 tierOf() 口径一致——读档、建计划、
 // 运行时三处必须是同一个默认值，否则同一个计划在内存里和磁盘上会给出不同答案。
+// 质量目标缺省按"均衡"（success 目标 0.90）；quality/economy 只由用户显式选择。
 
 const EFFORT_TIERS: readonly EffortTier[] = ['light', 'heavy', 'critical']
 const EFFORT_SOURCES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy', 'fallback']
 const EFFORT_MODES: readonly EffortMode[] = ['adaptive', 'uniform']
+const QUALITY_MODES: readonly QualityMode[] = ['quality', 'balanced', 'economy']
 
 /** 旧档/未定档计划缺档位时用的默认值：一句人话，界面直接能显示 */
 export const DEFAULT_EFFORT_TIER: EffortTier = 'heavy'
@@ -71,6 +75,8 @@ export const DEFAULT_EFFORT_SOURCE: EffortSource = 'fallback'
 export const DEFAULT_EFFORT_REASON = '旧计划默认'
 /** 新建计划时没带档位（例如测试或降级路径）用的理由：说清"没定档，按默认" */
 export const UNSET_EFFORT_REASON = '未定档，按默认重档处理'
+/** 质量目标缺省值：均衡（契约 §1 的默认 q=0.90） */
+export const DEFAULT_QUALITY_MODE: QualityMode = 'balanced'
 
 /** 新建一条子任务记录：所有计数字段从 0 开始，状态从 pending 开始 */
 export function createRecord(subtaskId: string): SubtaskRecord {
@@ -113,6 +119,8 @@ export interface CreatePlanInput {
   degradation?: string | null
   /** 难度分配模式：adaptive=按难度（默认）；uniform=全部最高档（A/B 对照） */
   effortMode?: EffortMode
+  /** 质量目标：quality / balanced（默认）/ economy */
+  qualityMode?: QualityMode
   /** 用户显式开启的"省钱模式"：降一档，critical 不降 */
   economyMode?: boolean
   /** 按档位估算的计划花费（null=未估算）；只用于提前算账，绝不参与定档 */
@@ -130,6 +138,11 @@ function readEstimatedCost(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
 }
 
+/** 质量目标：只认三个合法值；缺失/脏值按契约默认 balanced */
+function readQualityMode(value: unknown): QualityMode {
+  return isOneOf(value, QUALITY_MODES) ? value : DEFAULT_QUALITY_MODE
+}
+
 /** 档位三件套：非法值一律回落到默认，绝不把脏字符串带进运行时 */
 function normalizeEffortFields(subtask: Subtask): Pick<Subtask, 'effortTier' | 'effortReason' | 'effortSource'> {
   const tier = EFFORT_TIERS.includes(subtask.effortTier as EffortTier) ? (subtask.effortTier as EffortTier) : DEFAULT_EFFORT_TIER
@@ -138,6 +151,50 @@ function normalizeEffortFields(subtask: Subtask): Pick<Subtask, 'effortTier' | '
     : DEFAULT_EFFORT_SOURCE
   const reason = typeof subtask.effortReason === 'string' && subtask.effortReason.trim() ? subtask.effortReason : UNSET_EFFORT_REASON
   return { effortTier: tier, effortReason: reason, effortSource: source }
+}
+
+/** 可选档位扩展：只保留类型正确的值；缺失/非法就是"没有"，绝不硬凑 */
+type EffortExtras = Pick<Subtask, 'effortConsensus' | 'effortConfidence' | 'effortCost' | 'effortHint'>
+
+function readEffortExtras(raw: Record<string, unknown>): EffortExtras {
+  const extras: EffortExtras = {}
+  if (isOneOf(raw.effortConsensus, EFFORT_TIERS)) extras.effortConsensus = raw.effortConsensus
+  if (typeof raw.effortConfidence === 'number' && Number.isFinite(raw.effortConfidence)) {
+    extras.effortConfidence = Math.max(0, Math.min(1, raw.effortConfidence))
+  }
+  if (typeof raw.effortCost === 'number' && Number.isFinite(raw.effortCost) && raw.effortCost >= 0) {
+    extras.effortCost = Math.floor(raw.effortCost)
+  }
+  const hint = raw.effortHint
+  if (hint && typeof hint === 'object' && !Array.isArray(hint)) {
+    const record = hint as Record<string, unknown>
+    if (
+      isOneOf(record.tier, EFFORT_TIERS) &&
+      typeof record.confidence === 'number' &&
+      Number.isFinite(record.confidence)
+    ) {
+      extras.effortHint = { tier: record.tier, confidence: Math.max(0, Math.min(1, record.confidence)) }
+    }
+  }
+  return extras
+}
+
+/** 建计划时复制一条子任务：补齐暗号与档位默认值，可选扩展只保留合法值 */
+function copySubtask(subtask: Subtask): Subtask {
+  const {
+    effortConsensus: _consensus,
+    effortConfidence: _confidence,
+    effortCost: _cost,
+    effortHint: _hint,
+    ...rest
+  } = subtask
+  return {
+    ...rest,
+    nonce: subtask.nonce || newNonce(),
+    dependsOn: [...subtask.dependsOn],
+    ...normalizeEffortFields(subtask),
+    ...readEffortExtras(subtask as unknown as Record<string, unknown>),
+  }
 }
 
 function mergedBudget(partial: Partial<PlanBudget> | undefined, count: number): PlanBudget {
@@ -157,17 +214,12 @@ function mergedBudget(partial: Partial<PlanBudget> | undefined, count: number): 
 /**
  * 建计划：复制子任务（补齐暗号与档位默认值）、建记录、算预算、按依赖刷新就绪。
  *
- * 档位三件套在这里补齐，好处是"计划对象自己就是完整档案"：落盘再读回、
+ * 档位与质量目标在这里补齐，好处是"计划对象自己就是完整档案"：落盘再读回、
  * 界面展示、调度派活都看同一份值，不用各自再猜默认。
  */
 export function createPlan(input: CreatePlanInput): Plan {
   const now = input.now ?? Date.now()
-  const subtasks: Subtask[] = input.subtasks.map((subtask) => ({
-    ...subtask,
-    nonce: subtask.nonce || newNonce(),
-    dependsOn: [...subtask.dependsOn],
-    ...normalizeEffortFields(subtask),
-  }))
+  const subtasks: Subtask[] = input.subtasks.map((subtask) => copySubtask(subtask))
   const records: Record<string, SubtaskRecord> = {}
   for (const subtask of subtasks) records[subtask.id] = createRecord(subtask.id)
   const plan: Plan = {
@@ -200,6 +252,7 @@ export function createPlan(input: CreatePlanInput): Plan {
     degradation: input.degradation ?? null,
     // 预算只决定"跑不跑"，永不降档：这里只记录用户的模式选择与估算，不改任何档位
     effortMode: input.effortMode ?? 'adaptive',
+    qualityMode: readQualityMode(input.qualityMode),
     economyMode: input.economyMode === true,
     estimatedCost: readEstimatedCost(input.estimatedCost),
   }
@@ -632,6 +685,8 @@ function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
     effortTier: isOneOf(record.effortTier, EFFORT_TIERS) ? record.effortTier : DEFAULT_EFFORT_TIER,
     effortSource: isOneOf(record.effortSource, EFFORT_SOURCES) ? record.effortSource : DEFAULT_EFFORT_SOURCE,
     effortReason: readText(record.effortReason).trim() || DEFAULT_EFFORT_REASON,
+    // 可选扩展：缺失就是缺失（保持"没给建议/没算过"），非法值丢弃，不拒载也不硬凑
+    ...readEffortExtras(record),
   })
 }
 
@@ -719,6 +774,7 @@ function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
     degradation: readTextOrNull(body.degradation),
     // 9.1.0 新增：缺字段按默认补齐（旧 v10 档照样能读，不许因此拒载）
     effortMode: isOneOf(body.effortMode, EFFORT_MODES) ? body.effortMode : 'adaptive',
+    qualityMode: readQualityMode(body.qualityMode),
     economyMode: body.economyMode === true,
     estimatedCost: readEstimatedCost(body.estimatedCost),
   }
@@ -774,6 +830,7 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
     degradation,
     // 旧档没有这些新字段：一律按契约默认值补齐，保证只读展示也不缺信息
     effortMode: 'adaptive',
+    qualityMode: DEFAULT_QUALITY_MODE,
     economyMode: false,
     estimatedCost: null,
   })

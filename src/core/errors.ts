@@ -1,8 +1,10 @@
-// 失败分类（9.1.0 第三次全量重写）。
-// 一条失败记录必须能回答四件事：属于哪类、能不能重试、日志里写什么、给用户看什么。
-// 给用户的话（publicMessage）与给日志的话（message）严格分开，界面绝不显示英文栈信息。
+// 失败分类（9.1.0 第四次全量重写）。
+// 一条失败记录要同时回答四件事：是哪一类、能不能重试、日志里写什么、给用户看什么。
+// 对外话术（publicMessage）与内部诊断（message）严格分开：界面绝不出现英文栈信息。
+// 本版把"失败码 → 默认可重试性 + 用户话术"收进同一张总表，构造与归类都从表里取，
+// 避免"码表"和"话术表"两处口径漂移。
 
-/** 失败码：覆盖模型、拆解、状态机、核验、存储、配置六类 */
+/** 失败码：模型、拆解、状态机、核验、存储、配置六类全覆盖 */
 export type FailureCode =
   | 'MODEL_RATE_LIMITED'
   | 'MODEL_QUOTA_EXCEEDED'
@@ -48,72 +50,70 @@ export interface Failure {
   detail?: unknown
 }
 
-/** 默认可重试的失败码：限流、超时、暂时不可用、格式不合规（已自动修复）、网络抖动、存储重试 */
-const RETRYABLE_CODES: ReadonlySet<FailureCode> = new Set<FailureCode>([
-  'MODEL_RATE_LIMITED',
-  'MODEL_TIMEOUT',
-  'MODEL_UNAVAILABLE',
-  'MODEL_BAD_OUTPUT',
-  'MODEL_EMPTY_OUTPUT',
-  'NETWORK_ERROR',
-  'TRIAGE_FAILED',
-  'STORE_IO',
-])
+/** 一个失败码的固定属性：默认能否重试、给用户看的中文一句话 */
+interface FailureSpec {
+  retryable: boolean
+  publicMessage: string
+}
 
-/** 每类失败给用户看的一句话：必须是中文、人话、说清后果与下一步 */
-const PUBLIC_MESSAGES: Record<FailureCode, string> = {
-  MODEL_RATE_LIMITED: '模型被限流了，稍等会自动重试；仍不行会换备用模型',
-  MODEL_QUOTA_EXCEEDED: '模型额度用完了，需要换模型或等额度恢复',
-  MODEL_TIMEOUT: '模型响应超时了，已中止这次请求',
-  MODEL_CONTEXT_OVERFLOW: '内容太长，超过模型能一次处理的长度',
-  MODEL_UNSUPPORTED_PARAM: '这个模型不支持某个请求参数，已自动去掉重试',
-  MODEL_UNAVAILABLE: '模型暂时不可用',
-  MODEL_BAD_OUTPUT: '模型返回的内容格式不合规，已尝试自动修复',
-  MODEL_EMPTY_OUTPUT: '模型没有返回正文（额度可能被思考耗尽），已自动加大额度重试',
-  CANCELLED: '已按你的要求取消',
-  NETWORK_ERROR: '网络连接不稳定，稍后自动重试',
-  TRIAGE_FAILED: '判断任务难易时出错',
-  DECOMPOSE_EMPTY: '没能把任务拆成可执行的子任务',
-  DECOMPOSE_TOO_MANY: '拆出的子任务超过上限',
-  DECOMPOSE_NOT_ATOMIC: '拆出的子任务还不够单一',
-  DECOMPOSE_INVALID: '拆解结果结构不合法，已要求模型重出一遍',
-  PLAN_NOT_FOUND: '找不到这个计划',
-  PLAN_STATE_INVALID: '当前计划状态不允许这个操作',
-  PLAN_BUDGET_EXCEEDED: '计划预算用完了，已暂停以免继续花钱',
-  PLAN_SUBTASK_EXCEEDED: '计划子任务数量超过上限',
-  PLAN_NOT_READY: '计划还没准备好执行（可能在等待你的确认）',
-  SUBTASK_FAILED: '子任务没有完成',
-  SUBTASK_BLOCKED: '子任务卡住了，需要你决定',
-  SUBTASK_WAITING: '等待上游完成，不是自身失败',
-  SUBTASK_TIMEOUT: '子任务超时',
-  SUBTASK_PARTIAL: '子任务只交了一部分，按未完成处理',
-  VERIFY_FAILED: '机器核验没通过',
-  JUDGE_FAILED: '独立评审没通过',
-  EVIDENCE_MISSING: '交卷没有带证据块',
-  EVIDENCE_INVALID: '交卷的证据块格式不对或暗号不匹配',
-  STORE_IO: '读写计划文件失败',
-  STORE_CORRUPT: '计划文件内容损坏',
-  CONFIG_INVALID: '插件配置不合法',
-  NOT_AUTHORIZED: '当前会话无权执行这个操作',
-  UNEXPECTED: '发生了未预期的错误',
+/**
+ * 失败码总表：话术必须是中文人话，并说清后果与下一步。
+ * 默认可重试 = 限流、超时、暂时不可用、格式不合规（已自动修复）、网络抖动、存储重试。
+ */
+const FAILURE_SPECS: Readonly<Record<FailureCode, FailureSpec>> = {
+  MODEL_RATE_LIMITED: { retryable: true, publicMessage: '模型被限流了，稍等会自动重试；仍不行会换备用模型' },
+  MODEL_QUOTA_EXCEEDED: { retryable: false, publicMessage: '模型额度用完了，需要换模型或等额度恢复' },
+  MODEL_TIMEOUT: { retryable: true, publicMessage: '模型响应超时了，已中止这次请求' },
+  MODEL_CONTEXT_OVERFLOW: { retryable: false, publicMessage: '内容太长，超过模型能一次处理的长度' },
+  MODEL_UNSUPPORTED_PARAM: { retryable: false, publicMessage: '这个模型不支持某个请求参数，已自动去掉重试' },
+  MODEL_UNAVAILABLE: { retryable: true, publicMessage: '模型暂时不可用' },
+  MODEL_BAD_OUTPUT: { retryable: true, publicMessage: '模型返回的内容格式不合规，已尝试自动修复' },
+  MODEL_EMPTY_OUTPUT: { retryable: true, publicMessage: '模型没有返回正文（额度可能被思考耗尽），已自动加大额度重试' },
+  CANCELLED: { retryable: false, publicMessage: '已按你的要求取消' },
+  NETWORK_ERROR: { retryable: true, publicMessage: '网络连接不稳定，稍后自动重试' },
+  TRIAGE_FAILED: { retryable: true, publicMessage: '判断任务难易时出错' },
+  DECOMPOSE_EMPTY: { retryable: false, publicMessage: '没能把任务拆成可执行的子任务' },
+  DECOMPOSE_TOO_MANY: { retryable: false, publicMessage: '拆出的子任务超过上限' },
+  DECOMPOSE_NOT_ATOMIC: { retryable: false, publicMessage: '拆出的子任务还不够单一' },
+  DECOMPOSE_INVALID: { retryable: false, publicMessage: '拆解结果结构不合法，已要求模型重出一遍' },
+  PLAN_NOT_FOUND: { retryable: false, publicMessage: '找不到这个计划' },
+  PLAN_STATE_INVALID: { retryable: false, publicMessage: '当前计划状态不允许这个操作' },
+  PLAN_BUDGET_EXCEEDED: { retryable: false, publicMessage: '计划预算用完了，已暂停以免继续花钱' },
+  PLAN_SUBTASK_EXCEEDED: { retryable: false, publicMessage: '计划子任务数量超过上限' },
+  PLAN_NOT_READY: { retryable: false, publicMessage: '计划还没准备好执行（可能在等待你的确认）' },
+  SUBTASK_FAILED: { retryable: false, publicMessage: '子任务没有完成' },
+  SUBTASK_BLOCKED: { retryable: false, publicMessage: '子任务卡住了，需要你决定' },
+  SUBTASK_WAITING: { retryable: false, publicMessage: '等待上游完成，不是自身失败' },
+  SUBTASK_TIMEOUT: { retryable: false, publicMessage: '子任务超时' },
+  SUBTASK_PARTIAL: { retryable: false, publicMessage: '子任务只交了一部分，按未完成处理' },
+  VERIFY_FAILED: { retryable: false, publicMessage: '机器核验没通过' },
+  JUDGE_FAILED: { retryable: false, publicMessage: '独立评审没通过' },
+  EVIDENCE_MISSING: { retryable: false, publicMessage: '交卷没有带证据块' },
+  EVIDENCE_INVALID: { retryable: false, publicMessage: '交卷的证据块格式不对或暗号不匹配' },
+  STORE_IO: { retryable: true, publicMessage: '读写计划文件失败' },
+  STORE_CORRUPT: { retryable: false, publicMessage: '计划文件内容损坏' },
+  CONFIG_INVALID: { retryable: false, publicMessage: '插件配置不合法' },
+  NOT_AUTHORIZED: { retryable: false, publicMessage: '当前会话无权执行这个操作' },
+  UNEXPECTED: { retryable: false, publicMessage: '发生了未预期的错误' },
 }
 
 /** 网络层错误码：可重试 */
-const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE'])
-/** 文件层错误码：可归类为存储读写失败，重试通常无意义 */
-const FS_ERROR_CODES: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOSPC', 'EMFILE'])
+const NETWORK_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE'])
+/** 文件层错误码：归为存储读写失败；重试通常无意义 */
+const FILE_CODES: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOSPC', 'EMFILE'])
 
-/** 构造一条失败：默认重试性来自码表，可显式覆盖 */
+/** 构造一条失败：默认重试性来自总表，可被调用方显式覆盖 */
 export function failure(
   code: FailureCode,
   message: string,
   extra: { retryable?: boolean; retryAfterMs?: number; detail?: unknown } = {},
 ): Failure {
+  const spec = FAILURE_SPECS[code]
   const built: Failure = {
     code,
     message,
-    publicMessage: PUBLIC_MESSAGES[code],
-    retryable: extra.retryable ?? RETRYABLE_CODES.has(code),
+    publicMessage: spec.publicMessage,
+    retryable: extra.retryable ?? spec.retryable,
   }
   if (extra.retryAfterMs !== undefined) built.retryAfterMs = extra.retryAfterMs
   if (extra.detail !== undefined) built.detail = extra.detail
@@ -124,7 +124,7 @@ export function isRetryable(value: Failure): boolean {
   return value.retryable
 }
 
-/** 取消判定：AbortSignal/AbortError/宿主取消原因都算取消，绝不当成超时（9.0.0 的病根） */
+/** 取消判定：AbortSignal / AbortError / 宿主取消原因都算取消，绝不当成超时（9.0.0 的病根） */
 export function isAbortLike(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const record = error as Record<string, unknown>
@@ -133,8 +133,8 @@ export function isAbortLike(error: unknown): boolean {
   return message.includes('aborted by') || message.includes('cancelled by') || message.includes('canceled by')
 }
 
-/** HTTP 状态码：只接受 100-599 的数值，字段名 status 或 statusCode */
-function statusOf(error: unknown): number | null {
+/** 错误对象上的 HTTP 状态码：只认 100-599 的数值，字段名 status 或 statusCode */
+function httpStatusOf(error: unknown): number | null {
   if (!error || typeof error !== 'object') return null
   const record = error as Record<string, unknown>
   for (const key of ['status', 'statusCode']) {
@@ -144,8 +144,8 @@ function statusOf(error: unknown): number | null {
   return null
 }
 
-/** 429 的 Retry-After：优先响应头（秒），其次错误对象上的 retryAfterMs */
-function retryAfterOf(error: unknown): number | undefined {
+/** 429 的 Retry-After：优先响应头（秒），其次错误对象自带的 retryAfterMs */
+function retryAfterMsOf(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return undefined
   const record = error as Record<string, unknown>
   const headers = record.headers
@@ -158,6 +158,7 @@ function retryAfterOf(error: unknown): number | undefined {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined
 }
 
+/** 任何形态的异常都取出一段可读文本：字符串原样、Error 取 message、其余尽量 JSON */
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message
   if (typeof error === 'string') return error
@@ -168,10 +169,34 @@ function messageOf(error: unknown): string {
   }
 }
 
-function errorCodeOf(error: unknown): string | null {
+/** 系统错误码（ECONNRESET、ENOENT 之类），没有就返回 null */
+function systemCodeOf(error: unknown): string | null {
   if (!error || typeof error !== 'object') return null
   const code = (error as Record<string, unknown>).code
   return typeof code === 'string' ? code : null
+}
+
+function includesAny(haystack: string, needles: readonly string[]): boolean {
+  return needles.some((needle) => haystack.includes(needle))
+}
+
+/** HTTP 状态这一层的归类：429/402/401/403/400（内容或参数）/5xx；其它 4xx 交给后续规则 */
+function classifyStatus(status: number, message: string, lower: string, retryAfterMs: number | undefined): Failure | null {
+  if (status === 429) {
+    return retryAfterMs === undefined
+      ? failure('MODEL_RATE_LIMITED', message, { retryable: true })
+      : failure('MODEL_RATE_LIMITED', message, { retryable: true, retryAfterMs })
+  }
+  if (status === 402) return failure('MODEL_QUOTA_EXCEEDED', message, { retryable: false })
+  if (status === 401 || status === 403) return failure('MODEL_UNAVAILABLE', message, { retryable: false })
+  if (status === 400 && includesAny(lower, ['context', 'too long', 'maximum'])) {
+    return failure('MODEL_CONTEXT_OVERFLOW', message, { retryable: false })
+  }
+  if (status === 400 && includesAny(lower, ['parameter', 'unsupported', 'not support'])) {
+    return failure('MODEL_UNSUPPORTED_PARAM', message, { retryable: true })
+  }
+  if (status >= 500) return failure('MODEL_UNAVAILABLE', message, { retryable: true })
+  return null
 }
 
 /**
@@ -181,35 +206,24 @@ function errorCodeOf(error: unknown): string | null {
 export function classifyError(error: unknown): Failure {
   const message = messageOf(error)
   const lower = message.toLowerCase()
-  const status = statusOf(error)
-  const retryAfterMs = retryAfterOf(error)
+  const status = httpStatusOf(error)
+  const retryAfterMs = retryAfterMsOf(error)
 
   if (isAbortLike(error)) return failure('CANCELLED', message, { retryable: false })
 
-  if (status === 429) {
-    return failure('MODEL_RATE_LIMITED', message, {
-      retryable: true,
-      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-    })
+  if (status !== null) {
+    const byStatus = classifyStatus(status, message, lower, retryAfterMs)
+    if (byStatus !== null) return byStatus
   }
-  if (status === 402) return failure('MODEL_QUOTA_EXCEEDED', message, { retryable: false })
-  if (status === 401 || status === 403) return failure('MODEL_UNAVAILABLE', message, { retryable: false })
-  if (status === 400 && (lower.includes('context') || lower.includes('too long') || lower.includes('maximum'))) {
-    return failure('MODEL_CONTEXT_OVERFLOW', message, { retryable: false })
-  }
-  if (status === 400 && (lower.includes('parameter') || lower.includes('unsupported') || lower.includes('not support'))) {
-    return failure('MODEL_UNSUPPORTED_PARAM', message, { retryable: true })
-  }
-  if (status !== null && status >= 500) return failure('MODEL_UNAVAILABLE', message, { retryable: true })
 
-  const code = errorCodeOf(error)
+  const code = systemCodeOf(error)
   if (code !== null) {
-    if (NETWORK_ERROR_CODES.has(code)) return failure('NETWORK_ERROR', message, { retryable: true })
-    if (FS_ERROR_CODES.has(code)) return failure('STORE_IO', message, { retryable: false })
+    if (NETWORK_CODES.has(code)) return failure('NETWORK_ERROR', message, { retryable: true })
+    if (FILE_CODES.has(code)) return failure('STORE_IO', message, { retryable: false })
   }
 
   if (lower.includes('timeout') || lower.includes('timed out')) return failure('MODEL_TIMEOUT', message, { retryable: true })
-  if (lower.includes('econnreset') || lower.includes('socket hang up') || lower.includes('fetch failed')) {
+  if (includesAny(lower, ['econnreset', 'socket hang up', 'fetch failed'])) {
     return failure('NETWORK_ERROR', message, { retryable: true })
   }
   if (lower.includes('context') && (lower.includes('overflow') || lower.includes('length'))) {

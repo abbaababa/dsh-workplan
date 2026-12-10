@@ -1,4 +1,4 @@
-// 返修决策（9.1.0 第三次全量重写，行为与第二次一致）。
+// 返修决策（9.1.0 第四次全量重写；口径与第二次/第三次一致，只重排实现与措辞）。
 //
 // 病根回顾：
 //   - 返修失败被静默吞掉，唯一一次机会被消耗，用户只看到旧的"核验没通过"文案；
@@ -31,14 +31,18 @@ export interface RepairDecision {
   reason: string
 }
 
+/** 返修只补最关键的几处，不扩散：多带一条缺口就多一次"顺手重做"的风险 */
 const MAX_REPAIR_GAPS = 6
 
-/** 去重、去掉空串并截断到前 6 条：返修只补最关键的几处，不扩散 */
+/**
+ * 缺口合并：核验没通过就带核验缺口，评审没通过就带评审缺口；
+ * 去重、去空、截断到前 6 条，顺序保持"机器先、评审后"。
+ */
 function collectGaps(verify: VerifyOutcome, judge: JudgeOutcome | null): string[] {
   const raw = [...(verify.passed ? [] : verify.gaps), ...(judge && !judge.passed ? judge.gaps : [])]
   const unique: string[] = []
   for (const item of raw) {
-    const text = item.trim()
+    const text = typeof item === 'string' ? item.trim() : ''
     if (!text || unique.includes(text)) continue
     unique.push(text)
     if (unique.length >= MAX_REPAIR_GAPS) break
@@ -69,7 +73,7 @@ export function decideRepair(input: RepairInput): RepairDecision {
  */
 export function buildRepairBrief(brief: string, gaps: readonly string[]): string {
   const list = gaps
-    .map((item) => item.trim())
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
     .filter(Boolean)
     .slice(0, MAX_REPAIR_GAPS)
   if (list.length === 0) return brief

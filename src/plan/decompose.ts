@@ -1,4 +1,4 @@
-// 任务拆解（9.1.0 第三次全量重写）。
+// 任务拆解（9.1.0 第四次全量重写：拆解顺手投"模型票"）。
 //
 // 四条路径，按"先省钱、后智能"排：
 //   ① explicit —— 用户自己给了编号清单：零模型调用，直接拆；
@@ -6,14 +6,22 @@
 //   ③ single   —— 明显的一趟活：零模型调用，单子任务；
 //   ④ template —— 只有模型不可用/拆不动时才用领域模板兜底，并把原因写进 degradation。
 //
-// 注意分工（第三次重写的边界）：本模块只负责"拆成几个、每个干什么"，**不定推理档位**。
-// 档位（light/heavy/critical）由 service 统一分配：拆解路径与定档是两件事，
-// 混在一起会让"模板兜底"顺手把档位也降了。
+// 本模块只回答"拆成几个、每个干什么"。定档（light/heavy/critical）仍由 service 统一做，
+// 但第四次重写多了一件事：**模型在拆解的同一次输出里顺手给出 effortHint（难度建议）**，
+// 这里负责把这张"模型票"读出来、校验干净、写进 Subtask.effortHint。
+// 为什么放在拆解里：模型已经读完整个任务，它顺口说一句"这步是重活"几乎不额外花钱；
+// 单独再调一次模型专门定档，既慢又贵，还会多一次失败点。
 //
-// 9.0.0 的四个病根，这里从设计上根除：
-//   1) 模型拆解被原子性检查误杀后"静默"退回模板 → 现在失败把原因交给调用方，
+// 这张票只做三件事，绝不多做：
+//   - 缺失 → 弃权（本地清单/大纲/单任务/模板路径天然没有票，保持缺省）；
+//   - 非法（tier 不认识 / confidence 不是 0..1 的有限数）→ 弃权，绝不猜、绝不"修"成合法值；
+//   - 合法 → 原样写进 Subtask.effortHint，由 service 的共识档（规则票 + 模型票 + 风险下限）去用。
+// 换句话说：这里**不决定**最终档位，只是把模型的意见如实登记。
+//
+// 9.0.0 的四个病根，这里从设计上根除（第四次重写继续保持）：
+//   1) 模型拆解被原子性检查误杀后"静默"退回模板 → 失败把原因交给调用方，
 //      调用方据此让模型自纠一次；模板兜底必须带 degradation，界面看得见。
-//   2) 依赖序号按"过滤前"的原始列表计，过滤后错位 → 现在先定最终顺序，建好
+//   2) 依赖序号按"过滤前"的原始列表计，过滤后错位 → 先定最终顺序，建好
 //      "旧序号 → 新 id"映射再解析依赖；越界依赖直接报错，绝不猜。
 //   3) analysis 一律强制只读、交付物是文件也不许写 → 由"主产物是不是文件"决定读写。
 //   4) 超长清单/大纲静默截断丢内容 → 截断写进 notes，并由覆盖对账（coverageGaps）拦住漏项。
@@ -23,7 +31,7 @@ import type { Failure } from '../core/errors.js'
 import { acceptanceId, newNonce, subtaskId } from '../core/ids.js'
 import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
-import type { Subtask, TaskKind, Workload } from '../core/types.js'
+import type { EffortTier, Subtask, TaskKind, Workload } from '../core/types.js'
 import { normalizeTaskText } from '../triage/rules.js'
 import { checkAtomic, checkSubtasks, isFileDeliverable, MAX_SUBTASKS } from './atomicity.js'
 import { validateDependencies } from './graph.js'
@@ -52,6 +60,8 @@ export interface DecomposeResult {
 
 const TASK_KINDS = ['code', 'data', 'doc', 'analysis', 'mixed'] as const
 const WORKLOADS = ['small', 'medium', 'large'] as const
+/** 模型票只认这三档；与 core/types.ts 的 EffortTier 保持一致 */
+const EFFORT_TIERS = ['light', 'heavy', 'critical'] as const
 
 /** 一次本地拆解（清单/大纲）最多收多少项：再多就该交给模型重拆 */
 export const MAX_LOCAL_ITEMS = 12
@@ -160,8 +170,7 @@ const LIST_LINE = /^\s*(?:\d+[.、)）]|[-*•])\s+(.+)$/
 /** 清单里出现路径：说明这是要动手的具体事项，不是纯口径约束 */
 const LIST_PATH = /(\/Users\/|~\/|src\/|\/[\w.\-]+\/|\.(ts|tsx|js|mjs|json|md|csv|xlsx|py|html)\b)/i
 /** 清单里的动作词：至少一项在"做事"，才算步骤清单 */
-const LIST_ACTION =
-  /(写|读|改|查|跑|测|算|画|建|拆|移|做|生成|整理|分析|核对|验证|部署|实现|提取|提交|导出|修复|重构|清洗|补|加|删)/
+const LIST_ACTION = /(写|读|改|查|跑|测|算|画|建|拆|移|做|生成|整理|分析|核对|验证|部署|实现|提取|提交|导出|修复|重构|清洗|补|加|删)/
 
 export function splitExplicitList(text: string): string[] {
   const items: string[] = []
@@ -255,21 +264,16 @@ const KIND_READONLY_DELIVERABLE: Readonly<Record<TaskKind, string>> = {
   mixed: '材料清单（每条带出处）',
 }
 
-/**
- * 只读判定：主产物是文件 → 必须可写；句子里没有"产出"动作 → 只读。
- * 不按"analysis 一律只读"这种瞎规矩判（那会把"生成分析报告"锁死成只读）。
- */
-function readOnlyOf(line: string, deliverable: string): boolean {
-  if (isFileDeliverable(deliverable)) return false
-  return !WRITE_MARK.test(line)
-}
-
 function titleOf(line: string): string {
   const clean = shortenPaths(line)
   if (!clean) return ''
   return clean.length <= 38 ? clean : `${clean.slice(0, 36)}…`
 }
 
+/**
+ * 只读判定：主产物是文件 → 必须可写；句子里没有"产出"动作 → 只读。
+ * 不按"analysis 一律只读"这种瞎规矩判（那会把"生成分析报告"锁死成只读）。
+ */
 function deliverableFor(line: string): { deliverable: string; readOnly: boolean } {
   const path = outputPathOf(line)
   if (path) return { deliverable: path, readOnly: false }
@@ -299,7 +303,7 @@ function draftFromLine(line: string): SubtaskDraft {
 
 // ————————————————————— 草稿 → 子任务 —————————————————————
 
-/** 草稿 → 子任务：id 由最终序号决定（依赖由调用方按 id 解析） */
+/** 草稿 → 子任务：id 由最终序号决定（依赖由调用方按 id 解析）；本地路径不写 effortHint */
 export function draftToSubtask(draft: SubtaskDraft, index: number, ids: readonly string[]): Subtask {
   const position = Math.max(1, Math.floor(index))
   return {
@@ -348,6 +352,7 @@ function cloneDrafts(drafts: readonly SubtaskDraft[]): SubtaskDraft[] {
 /**
  * 领域模板：**只在模型不可用时**兜底。
  * 每条都必须自己通过原子性检查（有目标、有产物、有验收、不 large），否则兜底本身就是坏计划。
+ * 第四次重写保持模板文字不变：兜底计划的质量不能因为"重写"而缩水。
  */
 export function templateDrafts(task: string, kind: TaskKind): SubtaskDraft[] {
   const hint = oneLineText(shortenPaths(task), 120)
@@ -566,6 +571,7 @@ function singleDraft(text: string): SubtaskDraft {
 /**
  * 本地拆解：清单 → 大纲 → 单任务 → 模板。
  * 返回的 subtasks 已经可用；strategy 是 template 时调用方应该让模型重拆一次（needsModelPlanning）。
+ * 这四条路径都**不写** effortHint：本地规则没有"模型票"，留空让 service 按规则票 + 风险下限定档。
  */
 export function decomposeLocal(rawText: string): DecomposeResult {
   const text = normalizeTaskText(String(rawText ?? ''))
@@ -616,11 +622,12 @@ export function needsModelPlanning(text: string, local: DecomposeResult): boolea
  * 拆解器指令。要点：
  *   - 只输出 JSON，不许解释、不许 Markdown 围栏；
  *   - 每个子任务单一目标 + 唯一主产物 + 可核验验收；
+ *   - 每个子任务顺手给一张"模型票" effortHint（同一次调用，不额外收费）；
  *   - 已有【用户补充确认】时，**不要再拆确认口径类子任务**（用户已经确认过口径）。
  */
 export const PLANNER_INSTRUCTION = [
   '你是任务拆解器：把用户任务拆成"每个都能独立执行、独立验收"的子任务。只输出一个 JSON 对象，不要解释，不要 Markdown 代码围栏。',
-  'JSON 结构：{"intent":"一句话概括用户真正想要的结果","subtasks":[{"title":"≤20字","goal":"单一目标的一句话","inputs":["执行前需要拿到的东西"],"deliverable":"唯一主产物（文件路径或可核对的产物名）","acceptance":["怎么算过，必须可核验"],"quality":["必须守住的质量要求"],"dependsOn":[1],"kind":"code|data|doc|analysis|mixed","readOnly":false,"workload":"small|medium|large"}]}',
+  'JSON 结构：{"intent":"一句话概括用户真正想要的结果","subtasks":[{"title":"≤20字","goal":"单一目标的一句话","inputs":["执行前需要拿到的东西"],"deliverable":"唯一主产物（文件路径或可核对的产物名）","acceptance":["怎么算过，必须可核验"],"quality":["必须守住的质量要求"],"dependsOn":[1],"kind":"code|data|doc|analysis|mixed","readOnly":false,"workload":"small|medium|large","effortHint":{"tier":"light|heavy|critical","confidence":0.9}}]}',
   '硬规则：',
   '1) 3-6 个子任务；每个只能有一个目标、一个主产物；不许用"并且/同时/再"把两件事塞进一个子任务。',
   '2) dependsOn 用从 1 起的序号指向排在前面的子任务；不能指向自己，也不能指向后面的；没有依赖就写 []。',
@@ -630,6 +637,7 @@ export const PLANNER_INSTRUCTION = [
   '6) 如果用户任务里已经有【用户补充确认】，说明口径用户已经确认过了：不要再拆"确认需求/确认口径/问用户"类子任务，直接按已确认的内容执行。',
   '7) 原文里每一条硬要求（字数、数量、格式、必须包含的内容）都要落进某个子任务的 deliverable 或 acceptance，一条都不能漏。',
   '8) 需要读现有文件才能判断的任务，先拆一个只读"取证/定位"子任务，再拆写文件的子任务，并让后者依赖前者。',
+  '9) 每个子任务都要给 effortHint（就写在这一次 JSON 里，不额外收费），它是你对"这步需要多强的推理"的判断：tier=light 表示读一读、整理、简单改写这类一趟就能干完的轻活；tier=heavy 表示要多步分析、写文档、改代码，需要认真推演；tier=critical 表示高风险、强约束、涉及资金/不可逆操作或最终对外交付，错一步代价很大。confidence 是 0 到 1 的数，表示你有多确定；拿不准就给低一点，不要硬给高。这一项只作参考，最终档位由系统的规则票和风险下限共同决定。',
 ].join('\n')
 
 /** 给模型的拆解提示（service 直接拼成 prompt；previousError 是上一轮没通过的原因） */
@@ -652,6 +660,8 @@ interface ModelSubtask {
   kind: TaskKind
   readOnly: boolean
   workload: Workload
+  /** 模型票：同一次拆解输出里顺手给的难度建议（已校验；缺失/非法为 undefined） */
+  effortHint?: { tier: EffortTier; confidence: number }
 }
 
 /** 读模型输出时的上限：超过 MAX_SUBTASKS 会明确报错，绝不静默截断 */
@@ -680,6 +690,21 @@ function workloadOf(value: unknown): Workload | null {
   return WORKLOADS.find((candidate) => candidate === value) ?? null
 }
 
+/**
+ * 读并校验模型票。只认 `{tier: 'light'|'heavy'|'critical', confidence: 0..1 的有限数}`：
+ *   - 整个字段缺失、不是对象、tier 不认识、confidence 缺失/不是有限数/越界 → 一律返回 undefined（弃权）；
+ *   - 绝不把 confidence 截断成 0/1、也绝不把陌生 tier 猜成某一档——猜出来的票比没有票更坏。
+ */
+function effortHintOf(value: unknown): ModelSubtask['effortHint'] | undefined {
+  if (!isRecord(value)) return undefined
+  const tier = EFFORT_TIERS.find((candidate) => candidate === value.tier)
+  if (!tier) return undefined
+  const confidence = value.confidence
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return undefined
+  if (confidence < 0 || confidence > 1) return undefined
+  return { tier, confidence }
+}
+
 function readModelSubtasks(payload: unknown): ModelSubtask[] {
   const record = isRecord(payload) ? payload : {}
   const raw = Array.isArray(record.subtasks) ? record.subtasks : []
@@ -698,7 +723,8 @@ function readModelSubtasks(payload: unknown): ModelSubtask[] {
         if (!dependsOnIndexes.includes(index)) dependsOnIndexes.push(index)
       }
     }
-    subtasks.push({
+    const effortHint = effortHintOf(item.effortHint)
+    const model: ModelSubtask = {
       title,
       goal,
       inputs: textListOf(item.inputs, 6),
@@ -709,7 +735,10 @@ function readModelSubtasks(payload: unknown): ModelSubtask[] {
       kind: kindOf(item.kind) ?? detectTaskKind(`${title} ${goal}`),
       readOnly: item.readOnly === true,
       workload: workloadOf(item.workload) ?? 'medium',
-    })
+    }
+    // exactOptionalPropertyTypes：只有真拿到合法票才写这个键，不写 undefined
+    if (effortHint) model.effortHint = effortHint
+    subtasks.push(model)
   }
   return subtasks
 }
@@ -730,6 +759,9 @@ export interface NormalizedPlan {
 /**
  * 模型输出规范化：先按最终顺序建"旧序号 → 新 id"映射，再发 id，再校验依赖、原子性与覆盖。
  * 任何一步不通过都返回失败与**可读原因**：调用方拿这个原因让模型自纠一次。
+ *
+ * 第四次重写新增：把每个子任务的 effortHint（模型票）校验后原样带进 Subtask。
+ * 这张票不参与本模块的任何判断（原子性/依赖/覆盖都只看任务内容），只是登记给 service。
  */
 export function normalizeModelPayload(payload: unknown, task: string): Result<NormalizedPlan, Failure> {
   const record = isRecord(payload) ? payload : {}
@@ -772,7 +804,7 @@ export function normalizeModelPayload(payload: unknown, task: string): Result<No
     const deliverable = flatten(model.deliverable)
     // 主产物是文件 → 只读必然自相矛盾：按可写处理，并由原子性提示暴露出来
     const readOnly = isFileDeliverable(deliverable) ? false : model.readOnly
-    subtasks.push({
+    const subtask: Subtask = {
       id,
       title: flatten(model.title),
       goal: flatten(model.goal),
@@ -785,7 +817,9 @@ export function normalizeModelPayload(payload: unknown, task: string): Result<No
       readOnly,
       nonce: newNonce(),
       workload: model.workload,
-    })
+    }
+    if (model.effortHint) subtask.effortHint = { tier: model.effortHint.tier, confidence: model.effortHint.confidence }
+    subtasks.push(subtask)
   }
 
   const graphProblems = validateDependencies(subtasks)
