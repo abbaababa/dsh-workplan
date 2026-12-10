@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { verifyReport, commandAllowed } from '../lib/exec/verify.js'
+import { verifyReport, commandAllowed, tokenizeCommand, runCommand } from '../lib/exec/verify.js'
 import { judgeReport, buildJudgePrompt, parseJudgePayload } from '../lib/exec/judge.js'
 import { decideRepair, buildRepairBrief } from '../lib/exec/repair.js'
 import { runPlan, finalizePlan } from '../lib/exec/scheduler.js'
@@ -375,4 +375,23 @@ test('子代理执行器：没有 subagents 服务时明确失败，不假装成
   const outcome = await executor.run({ subtask: subtask(), brief: 'b', attempt: 1 })
   assert.equal(outcome.ok, false)
   assert.equal(outcome.error.code, 'MODEL_UNAVAILABLE')
+})
+test('命令解析：带引号的中文文件名不再被误判失败（真机缺陷回归）', () => {
+  const name = 'workplan9-smoke-文件清单.csv'
+  writeFileSync(join(cwd, name), 'path,type,size\na,md,1\n')
+  assert.deepEqual(tokenizeCommand(`wc -l "${name}"`), { bin: 'wc', args: ['-l', name] })
+  assert.equal(commandAllowed(`shasum -a 256 "${name}"`), true)
+  const proof = runCommand(`wc -l "${name}"`, cwd, 20_000)
+  assert.equal(proof?.exit, 0, `引号路径必须能真实执行：${JSON.stringify(proof)}`)
+  const quotedHash = runCommand(`shasum -a 256 "${name}"`, cwd, 20_000)
+  assert.equal(quotedHash?.exit, 0)
+  assert.match(String(quotedHash?.output), /^[a-f0-9]{64}/)
+})
+
+test('命令解析：缺引号/带 shell 元字符一律拒绝', () => {
+  assert.equal(tokenizeCommand('wc -l "半截'), null)
+  assert.equal(commandAllowed('cat a.txt; rm -rf b'), false)
+  assert.equal(commandAllowed('cat a.txt | wc -l'), false)
+  assert.equal(commandAllowed('echo $(whoami)'), false)
+  assert.equal(tokenizeCommand('cat "a b.txt"')?.args[0], 'a b.txt')
 })

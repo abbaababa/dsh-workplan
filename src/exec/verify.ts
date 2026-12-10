@@ -53,15 +53,66 @@ function looksLikeFile(value: string): boolean {
   return /(\.(ts|tsx|js|mjs|json|md|csv|xlsx|docx|pdf|html|py|png|jpg)\b|\/)/.test(value)
 }
 
+/**
+ * 解析命令：支持引号（文件名里有空格/中文也不怕），禁止 shell 展开。
+ * 为什么要自己解析：之前直接按空格切，`wc -l "某文件.csv"` 会把引号当成文件名的一部分，
+ * 导致真实存在的文件被判定"命令失败"——这是把真交付误杀成 blocked 的根因。
+ */
+export function tokenizeCommand(cmd: string): { bin: string; args: string[] } | null {
+  const text = cmd.trim()
+  if (!text) return null
+  if (/[\n\r;|&<>]/.test(text)) return null
+  const tokens: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text.charAt(index)
+    if (quote) {
+      if (char === quote) {
+        quote = null
+        continue
+      }
+      if (char === '\\' && quote === '"' && index + 1 < text.length) {
+        current += text.charAt((index += 1))
+        continue
+      }
+      current += char
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (/\s/.test(char)) {
+      if (current) {
+        tokens.push(current)
+        current = ''
+      }
+      continue
+    }
+    if (char === '\\' && index + 1 < text.length) {
+      current += text.charAt((index += 1))
+      continue
+    }
+    if (/[()${}[\]]/.test(char)) return null
+    current += char
+  }
+  if (quote) return null
+  if (current) tokens.push(current)
+  if (tokens.length === 0) return null
+  const [bin, ...args] = tokens
+  if (!bin) return null
+  return { bin, args }
+}
+
 /** 安全允许清单：只允许"只读/测试/构建"类命令，且不许任何 shell 元字符 */
 export function commandAllowed(cmd: string): boolean {
-  const text = cmd.trim()
-  if (!text || FORBIDDEN_SHELL.test(text)) return false
-  const parts = text.split(/\s+/)
-  const bin = parts[0] ?? ''
-  const rest = parts.slice(1).join(' ')
+  const parsed = tokenizeCommand(cmd)
+  if (!parsed) return false
+  const { bin, args } = parsed
+  const rest = args.join(' ')
   if (bin === 'npm') return /^(test|run (test|check|build|lint))$/.test(rest)
-  if (bin === 'node') return /^(--test|--version)$/.test(rest) || /^--test\s+\S/.test(rest)
+  if (bin === 'node') return /^--(test|version)$/.test(rest) || /^--test\s+\S/.test(rest)
   if (bin === 'npx') return /^tsc(\s+--noEmit)?$/.test(rest)
   if (bin === 'pytest') return true
   if (bin === 'python3' || bin === 'python') return /^-m pytest(\s+\S+)?$/.test(rest)
@@ -73,9 +124,9 @@ export function commandAllowed(cmd: string): boolean {
 /** 真实执行允许清单内的命令；返回真实退出码与输出摘要；失败返回 null */
 export function runCommand(cmd: string, cwd: string, timeoutMs = 60_000, signal?: AbortSignal): CommandProof | null {
   if (!commandAllowed(cmd) || signal?.aborted) return null
-  const parts = cmd.trim().split(/\s+/)
-  const bin = parts[0] ?? ''
-  const args = parts.slice(1)
+  const parsed = tokenizeCommand(cmd)
+  if (!parsed) return null
+  const { bin, args } = parsed
   try {
     const output = execFileSync(bin, args, {
       cwd,
