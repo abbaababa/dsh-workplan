@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { apply } from '../lib/host.js'
 import { latestUserText } from '../lib/service.js'
 
-function fakeCtx(modelText, askImpl) {
+function fakeCtx(modelText, askImpl, responder) {
   const handlers = {}
   const tools = new Map()
   const streamCalls = []
@@ -33,7 +33,8 @@ function fakeCtx(modelText, askImpl) {
       stream(options) {
         streamCalls.push(options)
         return (async function* generate() {
-          yield { type: 'text-delta', text: modelText ?? '{"kind":"complex","confidence":0.8,"reason":"需要多步"}' }
+          const text = responder ? responder(options) : (modelText ?? '{"kind":"complex","confidence":0.8,"reason":"需要多步"}')
+          yield { type: 'text-delta', text }
           yield { type: 'finish', reason: { kind: 'stop' } }
         })()
       },
@@ -63,9 +64,9 @@ const complexText = `请完成这次整理：
 2. 把要点写成 /Users/open/Documents/Stocks/summary.md
 3. 读回 summary.md 确认字数`
 
-function boot(modelText, askImpl) {
+function boot(modelText, askImpl, responder) {
   const dir = mkdtempSync(join(tmpdir(), 'wp-auto-'))
-  const fake = fakeCtx(modelText, askImpl)
+  const fake = fakeCtx(modelText, askImpl, responder)
   const service = apply(fake.ctx, { storeDir: dir, modelRegistryFile: null, triageCacheFile: null })
   return { ...fake, service, dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
 }
@@ -219,6 +220,42 @@ test('只在该问的时候问：没有明确要求"先问"的模糊任务不弹
     assert.equal(asked, 0, '没有明确要求先问时，绝不能自己弹问题')
     const status = app.service.status('session-1')
     assert.equal(status.ok, true, '应该照常建计划')
+  } finally {
+    app.cleanup()
+  }
+})
+
+const intentResponder = (intentJson) => (options) => {
+  const text = JSON.stringify(options.messages ?? [])
+  if (text.includes('ask|meta|clear')) return intentJson
+  return '{"kind":"complex","confidence":0.8,"reason":"需要多步"}'
+}
+
+test('语义判定：模型说是"元讨论"就不建计划（不靠关键词）', async () => {
+  const app = boot(undefined, undefined, intentResponder('{"kind":"meta","reason":"在抱怨产品行为"}'))
+  try {
+    const handler = app.handlers['agent/pre-step']
+    // 这句话里没有任何"插件/逻辑"关键词，规则兜底会判 clear；只有模型才能判成 meta
+    await handler({ agent: rootAgent, messages: [userMessage('你最近怎么老是自作主张，我很不满意')] }, async () => ({ kind: 'continue' }))
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    assert.equal(app.service.status('session-1').ok, false, '模型判定 meta 时不应建计划')
+  } finally {
+    app.cleanup()
+  }
+})
+
+test('语义判定：模型说"要先问"，就用模型给出的问题问用户', async () => {
+  const asked = []
+  const app = boot(undefined, async (request) => {
+    asked.push(...(request.questions ?? []).map((item) => item.question))
+    return { answers: [{ id: 'q1', selected: [], custom: '整理 README.md' }] }
+  }, intentResponder('{"kind":"ask","questions":["要整理哪个文件？"],"reason":"对象不明确"}'))
+  try {
+    const handler = app.handlers['agent/pre-step']
+    await handler({ agent: rootAgent, messages: [userMessage('把那个东西整理一下，弄得好看点，别太乱')] }, async () => ({ kind: 'continue' }))
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    assert.deepEqual(asked, ['要整理哪个文件？'])
+    assert.equal(app.service.status('session-1').ok, true, '答完应继续建计划')
   } finally {
     app.cleanup()
   }

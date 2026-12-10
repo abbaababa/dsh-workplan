@@ -27,6 +27,9 @@ import { TriageCache } from './triage/cache.js'
 import { classifyTask } from './triage/classify.js'
 import { isQuestionOnly } from './triage/rules.js'
 import { assessAmbiguity, isMetaAboutPlugin } from './plan/ambiguity.js'
+import { classifyIntent } from './triage/intent.js'
+import type { IntentResult } from './triage/intent.js'
+import { ruleTriage } from './triage/rules.js'
 
 export interface WorkplanConfig {
   /** 是否在收到「可能复杂」的用户消息时自动判定并建计划（默认开） */
@@ -142,6 +145,7 @@ export class WorkplanService {
   private readonly active = new Map<string, Plan>()
   private readonly autoSeen = new Map<string, { hash: string; at: number }>()
   private readonly aborts = new Map<string, AbortController>()
+  private readonly intentCache = new Map<string, IntentResult>()
   private readonly running = new Map<string, Promise<Result<RunResult, Failure>>>()
 
   constructor(
@@ -306,8 +310,10 @@ export class WorkplanService {
     const text = cleanTaskText(rawText)
     const normalized = text.replace(/\s+/g, ' ').trim()
     if (normalized.length < 8) return
-    // 讨论插件自身（抱怨/提问/要求重写）不是"要干活的活"：不建计划、不执行
-    if (isMetaAboutPlugin(text)) return
+
+    // 省钱快速路径：问候/单点问答这类明显简单的消息，不调模型直接跳过
+    const quick = ruleTriage(text)
+    if (quick?.kind === 'simple') return
 
     const existing = this.active.get(session.id)
     if (existing && ['draft', 'running', 'paused', 'blocked'].includes(existing.state)) return
@@ -317,17 +323,44 @@ export class WorkplanService {
     if (seen && seen.hash === hash && Date.now() - seen.at < 10 * 60 * 1000) return
     this.autoSeen.set(session.id, { hash, at: Date.now() })
 
-    // 先确认，再做：只有用户明确要求"不清楚先问"时才提问；其余只记录备注
+    // 省钱快速路径：有明确编号步骤 + 有产物/路径 + 没要求先问 → 结构上已经清楚，不调模型
+    const listLines = text.split(/\r?\n/).filter((line) => /^\s*(?:\d+[.、)）]|[-*•])\s+\S/.test(line)).length
+    const structurallyClear = listLines >= 2 && !assessAmbiguity(text).needsConfirm && looksLikeWorkRequest(text)
+
+    // 语义判定交给"用户指定的大模型"：ask（先问）/ meta（讨论插件）/ clear（直接做）
+    const intent: IntentResult = structurallyClear
+      ? { kind: 'clear', questions: [], reason: '结构清晰（编号步骤+产物）', source: 'fallback' }
+      : await classifyIntent(text, {
+      callModel: async (prompt) => {
+        const answer = await this.callModel(agent, prompt, { maxTokens: 600, timeoutMs: 25_000, json: true })
+        return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
+      },
+      fallback: (value: string): IntentResult => {
+        if (isMetaAboutPlugin(value)) return { kind: 'meta', questions: [], reason: '规则兜底：讨论插件自身', source: 'fallback' }
+        const assessment = assessAmbiguity(value)
+        return {
+          kind: assessment.needsConfirm ? 'ask' : 'clear',
+          questions: assessment.questions,
+          reason: assessment.reasons[0] ?? '规则兜底',
+          source: 'fallback',
+        }
+      },
+      cache: this.intentCache,
+      cacheKey: stableId(`${session.id}::${taskFingerprint(text)}`, 24),
+    })
+    if (intent.kind === 'meta') return
+
     let finalText = text
     const ambiguity = assessAmbiguity(text)
-    if (ambiguity.needsConfirm) {
-      const answers = await this.askClarification(agent, ambiguity.questions)
+    if (intent.kind === 'ask') {
+      const questions = intent.questions.length > 0 ? intent.questions : ambiguity.questions
+      const answers = await this.askClarification(agent, questions)
       if (!answers) {
         // 没答上来（超时/不可用）：建一份停在"待确认"的计划，绝不执行
         const pending = await this.planTask({ sessionId: session.id, agent, task: text, mode: 'auto' })
         if (pending.ok && pending.value.plan) {
           const plan = pending.value.plan
-          plan.pendingQuestions = ambiguity.questions
+          plan.pendingQuestions = questions
           addNote(plan, `需要先向用户确认：${ambiguity.reasons.join('；')}`)
           this.store.save(plan)
           this.store.appendEvent(plan.planId, { kind: 'awaiting-confirm', reasons: ambiguity.reasons })
