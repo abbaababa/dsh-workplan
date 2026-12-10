@@ -1,4 +1,4 @@
-// 任务会诊（9.1.0 第四次全量重写）：用**一次**模型调用同时回答三件事：
+// 任务会诊（9.1.0 第五次全量重写）：用**一次**模型调用同时回答三件事：
 //   1) 这活是简单还是复杂？
 //   2) 要不要先问用户？
 //   3) 要问哪几个问题（必须带 2-4 个可点选选项、推荐项、multiSelect）？
@@ -20,9 +20,9 @@
 // 降级纪律：模型不可用时不假装成功。source='fallback' 会写进返回值，
 // 上层据此"建计划但不自动执行"，并在界面上说明原因。
 //
-// 第四次的写法：把"解析、规则结论、缓存结论、模型结论、兜底结论"拆成五个小函数，
-// assessTask 只负责按顺序试；每个小函数返回 null 表示"这一步给不出结论，交给下一步"。
-// 结论、来源标注、缓存写入时机、提示词原文全部与上一版逐字一致。
+// 第五次的组织方式：一条"结论来源"流水线 —— 空/讨论 → 规则 → 缓存 → 模型 → 二次研判 → 兜底，
+// 每一段都是独立的小函数，返回 null 就表示"这一段给不出结论，交给下一段"。
+// 提示词原文、结论对象、缓存写入时机、二次研判的把握区间全部与上一版逐字一致。
 //
 // TaskAssessment.effortHint 是拆解阶段的透传位（类型来自 plan/effort.ts 的 EffortHint）：
 // 会诊本身不产出档位建议，字段缺席即"没有建议"，不改变任何旧路径。
@@ -95,6 +95,8 @@ export interface ParsedAssessment {
   confidence: number
 }
 
+/* ── 一、置信度与枚举的收窄 ────────────────────────────────────────── */
+
 /** 置信度只做展示：没有就给 0.7，越界收回 [0.3, 0.95] */
 const CONFIDENCE_DEFAULT = 0.7
 const CONFIDENCE_FLOOR = 0.3
@@ -105,18 +107,18 @@ function clampConfidence(value: unknown): number {
   return Math.min(CONFIDENCE_CEIL, Math.max(CONFIDENCE_FLOOR, value))
 }
 
-const INTENT_TASK = /task|execute|do|action/
-const INTENT_DISCUSSION = /discussion|chat|question|qa|talk/
-const INTENT_CONFIRMATION = /confirmation|confirm|ack|approval|agree/
-const INTENT_META = /meta|plugin/
+/** intentKind 的同义写法，按顺序匹配（先命中先算）；都认不出就是 null（不猜） */
+const INTENT_KIND_RULES: readonly (readonly ['task' | 'discussion' | 'confirmation' | 'meta', RegExp])[] = [
+  ['confirmation', /confirmation|confirm|ack|approval|agree/],
+  ['meta', /meta|plugin/],
+  ['discussion', /discussion|chat|question|qa|talk/],
+  ['task', /task|execute|do|action/],
+]
 
 function readIntentKind(value: string | null): ParsedAssessment['intentKind'] {
   if (!value) return null
   const raw = value.toLowerCase()
-  if (INTENT_CONFIRMATION.test(raw)) return 'confirmation'
-  if (INTENT_META.test(raw)) return 'meta'
-  if (INTENT_DISCUSSION.test(raw)) return 'discussion'
-  if (INTENT_TASK.test(raw)) return 'task'
+  for (const [kind, pattern] of INTENT_KIND_RULES) if (pattern.test(raw)) return kind
   return null
 }
 
@@ -140,11 +142,8 @@ interface KindFacts {
 }
 
 function readKindFacts(kind: string): KindFacts {
-  return {
-    meta: KIND_META.test(kind),
-    complex: KIND_COMPLEX.test(kind) ? true : KIND_SIMPLE.test(kind) ? false : null,
-    asks: KIND_ASK.test(kind),
-  }
+  const complex = KIND_COMPLEX.test(kind) ? true : KIND_SIMPLE.test(kind) ? false : null
+  return { meta: KIND_META.test(kind), complex, asks: KIND_ASK.test(kind) }
 }
 
 /**
@@ -162,8 +161,9 @@ export function parseAssessmentPayload(text: string, task = ''): ParsedAssessmen
   // meta 消息不问问题；其余交给问题解析器（没有选项的问题在那里就被拒收）
   const questions = kindFacts.meta ? [] : parseQuestionsPayload(text, task)
   const reason = (pickString(record, ['reason', 'why'], 60) ?? '模型判定').slice(0, 60)
-
-  const intentKind = kindFacts.meta ? 'meta' : readIntentKind(pickString(record, ['intentKind', 'intent_kind', 'intent'], 20))
+  const intentKind: ParsedAssessment['intentKind'] = kindFacts.meta
+    ? 'meta'
+    : readIntentKind(pickString(record, ['intentKind', 'intent_kind', 'intent'], 20))
   return {
     complex,
     intentKind,
@@ -176,12 +176,15 @@ export function parseAssessmentPayload(text: string, task = ''): ParsedAssessmen
   }
 }
 
+/* ── 二、结论对象的小工厂 ──────────────────────────────────────────── */
+
 /** 结构已经清楚（编号步骤 + 明确产物），且用户没要求先问：不需要模型也敢直接做 */
 const CLEAR_BULLET = /^\s*(?:\d+[.、)）]|[-*•])\s+\S/
 const CLEAR_DELIVERABLE = /(报告|文档|表格|清单|脚本|代码|方案|readme|ppt|文件|页面|html)/i
 
 function looksStructurallyClear(text: string): boolean {
-  const steps = text.split('\n').filter((line) => CLEAR_BULLET.test(line)).length
+  let steps = 0
+  for (const line of text.split('\n')) if (CLEAR_BULLET.test(line)) steps += 1
   return steps >= 2 && CLEAR_DELIVERABLE.test(text)
 }
 
@@ -215,9 +218,10 @@ function forceCachedAsk(cached: CachedAssessment): CachedAssessment {
           reason: cached.triage.reason || '用户要求先问，按复杂任务处理',
           source: 'cache',
         }
-  const intent = askIntent(questions, cached.intent.reason || '用户要求先问', 'model')
-  return { triage, intent, questions }
+  return { triage, intent: askIntent(questions, cached.intent.reason || '用户要求先问', 'model'), questions }
 }
+
+/* ── 三、结论来源：规则 / 缓存 / 模型 / 兜底 ───────────────────────── */
 
 /** 调一次会诊模型；抛异常/失败/解析不出都返回 null，交由兜底分支处理 */
 async function consultModel(
@@ -241,11 +245,7 @@ async function consultModel(
  * 规则层结论：明显简单 / 明显复杂且结构清楚。
  * 只读文本，不碰缓存与模型；返回 null 表示"规则不敢定案"。
  */
-function ruleVerdict(
-  text: string,
-  rule: TriageResult | null,
-  directive: boolean,
-): TaskAssessment | null {
+function ruleVerdict(text: string, rule: TriageResult | null, directive: boolean): TaskAssessment | null {
   // 明显简单：插件完全不参与（不建计划），因此不存在"问不问"的问题
   if (rule?.kind === 'simple') {
     return {
@@ -270,11 +270,7 @@ function ruleVerdict(
 }
 
 /** 缓存层结论：同样的文本 + 同样的模型 + 同样的规则版本，才允许复用旧结论 */
-function cachedVerdict(
-  deps: AssessDeps,
-  text: string,
-  directive: boolean,
-): TaskAssessment | null {
+function cachedVerdict(deps: AssessDeps, text: string, directive: boolean): TaskAssessment | null {
   if (!deps.cache) return null
   const cached = deps.cache.get(deps.cache.keyFor(text, deps.modelKey ?? 'unknown'))
   if (!cached) return null
@@ -289,6 +285,18 @@ function cachedVerdict(
   }
 }
 
+/** 组装会诊提示词：会诊原文 + （可选）二次研判提示 + （可选）语境 + 本次任务原文 */
+function buildPrompt(deps: AssessDeps, text: string, second: boolean): string {
+  const context =
+    deps.context && deps.context.trim()
+      ? `\n\n最近用户消息（仅作语境参考，不是本次任务内容）：\n${clampText(deps.context, 600, '语境已截断')}`
+      : ''
+  const secondNote = second
+    ? '\n\n这是二次研判：请更谨慎地区分“任务”与“讨论/确认”，把握不足就把 intentConfidence 写低。'
+    : ''
+  return `${ASSESS_INSTRUCTION}${secondNote}${context}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
+}
+
 /** 模型层结论：一次会诊调用；硬闸门在此重新套用，结论同时写回缓存 */
 async function modelVerdict(
   deps: AssessDeps,
@@ -298,9 +306,7 @@ async function modelVerdict(
   cacheKey: string | null,
   second = false,
 ): Promise<TaskAssessment | null> {
-  const context = deps.context && deps.context.trim() ? `\n\n最近用户消息（仅作语境参考，不是本次任务内容）：\n${clampText(deps.context, 600, '语境已截断')}` : ''
-  const prompt = `${ASSESS_INSTRUCTION}${second ? '\n\n这是二次研判：请更谨慎地区分“任务”与“讨论/确认”，把握不足就把 intentConfidence 写低。' : ''}${context}\n\n用户消息：\n${clampText(text, 1_200, '原文较长已截断')}`
-  const parsed = await consultModel(deps, prompt, text)
+  const parsed = await consultModel(deps, buildPrompt(deps, text, second), text)
   if (!parsed) return null
 
   const meta = parsed.meta && !directive
@@ -382,8 +388,8 @@ function fallbackVerdict(text: string, rule: TriageResult | null, directive: boo
     }
   }
 
-  const work = hasWorkSignal(text) || rule?.kind === 'complex'
-  if (work) {
+  // 有干活信号：按复杂处理但置信度低；没有：按简单处理（都不自动执行）
+  if (hasWorkSignal(text) || rule?.kind === 'complex') {
     return {
       triage: { kind: 'complex', confidence: 0.35, reason: `有干活信号；${reasonSuffix}`, source: 'fallback' },
       intent: { kind: 'clear', questions: [], reason: '模型不可用，按最小方案执行', source: 'fallback' },
@@ -395,6 +401,34 @@ function fallbackVerdict(text: string, rule: TriageResult | null, directive: boo
   return quietAssessment('没有干活信号；判定模型不可用，按简单处理', 'fallback')
 }
 
+/* ── 四、会诊主流程 ────────────────────────────────────────────────── */
+
+/** 二次研判：任务判定但把握在 0.55-0.75 之间，用高档再问一次；仍不确定就不自动建计划 */
+async function secondOpinion(
+  deps: AssessDeps,
+  text: string,
+  rule: TriageResult | null,
+  directive: boolean,
+  first: TaskAssessment,
+  highModel: NonNullable<AssessDeps['callModelHigh']>,
+): Promise<TaskAssessment> {
+  const second = await modelVerdict({ ...deps, callModel: highModel }, text, rule, directive, null, true)
+  if (second && second.intentKind && second.intentKind !== 'task') return second
+  if (second && second.intentConfidence !== undefined && second.intentConfidence >= 0.75) return second
+  return {
+    triage: { kind: 'simple', confidence: 0.6, reason: '二次研判仍未确认是任务，保守不建计划', source: 'model' },
+    intent: { kind: 'meta', questions: [], reason: '把握不足：二次研判未确认', source: 'model' },
+    questions: [],
+    source: 'model',
+    intentKind: 'discussion',
+    ...(second?.intentConfidence !== undefined
+      ? { intentConfidence: second.intentConfidence }
+      : first.intentConfidence !== undefined
+        ? { intentConfidence: first.intentConfidence }
+        : {}),
+  }
+}
+
 /**
  * 任务会诊：规则 → 缓存 → 一次模型调用 → 确定性兜底。
  * 永不抛异常（模型调用异常按不可用处理）；降级一律写进 source 与 reason。
@@ -402,6 +436,7 @@ function fallbackVerdict(text: string, rule: TriageResult | null, directive: boo
 export async function assessTask(rawText: string, deps: AssessDeps = {}): Promise<TaskAssessment> {
   const text = normalizeTaskText(rawText)
   if (!text) return quietAssessment('空消息：没有可执行内容', 'rule')
+
   // 真机缺陷修复：讨论/提问/确认不建计划（零成本，先于任何模型调用）
   if (isDiscussionOnly(text)) {
     return {
@@ -422,33 +457,17 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
   const byCache = cachedVerdict(deps, text, directive)
   if (byCache) return byCache
 
-  const modelKey = deps.modelKey ?? 'unknown'
-  const cacheKey = deps.cache ? deps.cache.keyFor(text, modelKey) : null
+  const cacheKey = deps.cache ? deps.cache.keyFor(text, deps.modelKey ?? 'unknown') : null
   const byModel = await modelVerdict(deps, text, rule, directive, cacheKey)
-  if (byModel) {
-    // 二次研判：任务判定但把握在 0.55-0.75 之间，用高档再问一次；仍不确定就不自动建计划
-    const band = byModel.intentConfidence !== undefined && byModel.intentConfidence >= 0.55 && byModel.intentConfidence < 0.75
-    if (band && byModel.intentKind === 'task' && !directive && typeof deps.callModelHigh === 'function') {
-      const second = await modelVerdict({ ...deps, callModel: deps.callModelHigh }, text, rule, directive, null, true)
-      if (second && second.intentKind && second.intentKind !== 'task') return second
-      if (second && second.intentConfidence !== undefined && second.intentConfidence >= 0.75) return second
-      return {
-        triage: { kind: 'simple', confidence: 0.6, reason: '二次研判仍未确认是任务，保守不建计划', source: 'model' },
-        intent: { kind: 'meta', questions: [], reason: '把握不足：二次研判未确认', source: 'model' },
-        questions: [],
-        source: 'model',
-        intentKind: 'discussion',
-        ...(second?.intentConfidence !== undefined
-          ? { intentConfidence: second.intentConfidence }
-          : byModel.intentConfidence !== undefined
-            ? { intentConfidence: byModel.intentConfidence }
-            : {}),
-      }
-    }
-    return byModel
-  }
+  if (!byModel) return fallbackVerdict(text, rule, directive)
 
-  return fallbackVerdict(text, rule, directive)
+  // 只在"模型说是任务、但把握落在中间地带、且没有硬闸门"时才多花一次高档调用
+  const band =
+    byModel.intentConfidence !== undefined && byModel.intentConfidence >= 0.55 && byModel.intentConfidence < 0.75
+  if (band && byModel.intentKind === 'task' && !directive && typeof deps.callModelHigh === 'function') {
+    return secondOpinion(deps, text, rule, directive, byModel, deps.callModelHigh)
+  }
+  return byModel
 }
 
 /**
@@ -457,6 +476,5 @@ export async function assessTask(rawText: string, deps: AssessDeps = {}): Promis
  * 由调用方决定是否自动执行，而不是把"没判出来"说成"任务简单"。
  */
 export async function classifyTask(rawText: string, deps: AssessDeps = {}): Promise<TriageResult> {
-  const assessment = await assessTask(rawText, deps)
-  return assessment.triage
+  return (await assessTask(rawText, deps)).triage
 }

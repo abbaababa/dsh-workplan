@@ -1,4 +1,4 @@
-// 状态机（9.1.0 第四次全量重写）。
+// 状态机（9.1.0 第五次全量重写）。
 // 迁移表是唯一裁判：表里没有的迁移一律拒绝，且拒绝时不许改动任何字段。
 // 三个易混口径在这里钉死：
 //   1) waiting = 上游失败、自己在等，不是自己的错；上游恢复自动放回 pending；
@@ -38,6 +38,15 @@ export const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly Subtask
   skipped: ['pending', 'ready'],
 }
 
+/** 计划终态：到了这里就没有下一步，只能留在原地 */
+const TERMINAL_PLAN_STATES: ReadonlySet<PlanState> = new Set(['done', 'cancelled'])
+/** 复位时视为"可重试"的子任务状态：用户明确要求重试才走这里 */
+const RESETTABLE_SUBTASK_STATES: ReadonlySet<SubtaskState> = new Set(['skipped', 'blocked', 'waiting'])
+/** 允许被标成 waiting 的来源状态：已经在跑/已经失败的不能倒回等待 */
+const WAITING_FROM_STATES: ReadonlySet<SubtaskState> = new Set(['pending', 'ready', 'waiting'])
+/** 计划备注上限：只保留最近这么多条，避免计划文件无限长大 */
+const MAX_PLAN_NOTES = 40
+
 /** 表驱动判定：表里有目标才允许 */
 function allowedBy<S extends string>(table: Readonly<Record<S, readonly S[]>>, from: S, to: S): boolean {
   return table[from].includes(to)
@@ -52,7 +61,7 @@ export function canTransitionSubtask(from: SubtaskState, to: SubtaskState): bool
 }
 
 export function isTerminalPlanState(state: PlanState): boolean {
-  return state === 'done' || state === 'cancelled'
+  return TERMINAL_PLAN_STATES.has(state)
 }
 
 /** 只有 done 算完成；waiting / blocked / skipped 一律不算 */
@@ -113,11 +122,13 @@ export function setSubtaskState(
 ): Result<SubtaskRecord, Failure> {
   const record = plan.records[subtaskId]
   if (!record) return fail(failure('PLAN_NOT_FOUND', `计划 ${plan.planId} 里没有子任务 ${subtaskId}`))
+
   const from = record.state
   if (from !== to) {
     if (!canTransitionSubtask(from, to)) return fail(invalidSubtaskTransition(plan, subtaskId, from, to))
     record.state = to
   }
+
   applyPatch(record, patch)
   plan.updatedAt = Date.now()
   return ok(record)
@@ -128,18 +139,18 @@ export function setSubtaskState(
  * 旧证据重放由调度器在复位之前完成，已通过的直接 done，不会被这里重置。
  */
 export function resetRetryableSubtasks(plan: Plan): number {
-  let reset = 0
+  let resetCount = 0
   for (const subtask of plan.subtasks) {
     const record = plan.records[subtask.id]
     if (!record) continue
-    if (record.state !== 'skipped' && record.state !== 'blocked' && record.state !== 'waiting') continue
+    if (!RESETTABLE_SUBTASK_STATES.has(record.state)) continue
     record.state = 'pending'
     record.finishedAt = null
     record.failure = null
-    reset += 1
+    resetCount += 1
   }
-  if (reset > 0) plan.updatedAt = Date.now()
-  return reset
+  if (resetCount > 0) plan.updatedAt = Date.now()
+  return resetCount
 }
 
 /** 兼容旧名：语义与 resetRetryableSubtasks 完全一致（历史上只复位 skipped） */
@@ -149,7 +160,7 @@ export const resetSkippedSubtasks = resetRetryableSubtasks
 export function markWaiting(plan: Plan, subtaskId: string, reason: string): void {
   const record = plan.records[subtaskId]
   if (!record) return
-  if (record.state !== 'pending' && record.state !== 'ready' && record.state !== 'waiting') return
+  if (!WAITING_FROM_STATES.has(record.state)) return
   record.state = 'waiting'
   record.failure = failure('SUBTASK_BLOCKED', reason)
   plan.updatedAt = Date.now()
@@ -166,7 +177,7 @@ export function pushNote(plan: Plan, note: string): void {
   const text = note.trim()
   if (!text) return
   plan.notes.push(text)
-  if (plan.notes.length > 40) plan.notes.splice(0, plan.notes.length - 40)
+  if (plan.notes.length > MAX_PLAN_NOTES) plan.notes.splice(0, plan.notes.length - MAX_PLAN_NOTES)
 }
 
 /** 应用补丁：用 in 判断"是否提供"，null 与 undefined 都归为清空 */

@@ -1,4 +1,4 @@
-// 任务文本清洗（9.1.0 第四次全量重写）。
+// 任务文本清洗（9.1.0 第五次全量重写）。
 // 原则：只剥"包装层"——goal 外壳标签、dsh-session 会话引用、行首 Objective/目标 标签、
 // 悬空的首尾引号；用户给的真实资料链接必须原样保留，那是干活依据，删了就做不成事。
 
@@ -11,6 +11,10 @@ const LEADING_LABEL = /^\s*(?:Objective|目标)\s*[:：]\s*/i
 /** 首尾引号：中英文引号、弯引号都算；连同前后空白一起剥 */
 const LEADING_QUOTES = /^\s*["“”'‘’]+/
 const TRAILING_QUOTES = /["“”'‘’]+\s*$/
+/** 判定"只是宿主信封"的标签：只认 goal_* 与 system-reminder */
+const ENVELOPE_PROBE = /<(?:goal_[a-z]+|system-reminder)\b/i
+/** 任务指纹末尾要去掉的中英文标点 */
+const TRAILING_PUNCTUATION = /[。；;，,！!？?、]+$/
 
 /** 剥掉首尾引号（两侧各一次，顺序无关） */
 function stripQuoteEdges(text: string): string {
@@ -39,12 +43,12 @@ export function cleanTaskText(raw: string): string {
 export function taskFingerprint(raw: string): string {
   return cleanTaskText(raw)
     .replace(/\s+/g, ' ')
-    .replace(/[。；;，,！!？?、]+$/g, '')
+    .replace(TRAILING_PUNCTUATION, '')
     .trim()
     .toLowerCase()
 }
 
 /** 这段文本是否只是宿主信封（不是真人任务本体） */
 export function isEnvelopeText(raw: string): boolean {
-  return /<(?:goal_[a-z]+|system-reminder)\b/i.test(String(raw ?? ''))
+  return ENVELOPE_PROBE.test(String(raw ?? ''))
 }

@@ -1,19 +1,20 @@
-// 原子性检查（9.1.0 第四次全量重写）。
+// 原子性检查（9.1.0 第五次全量重写）。
 //
-// 只回答一个问题：这个子任务是不是"拆到位"了？
-// 拆到位的定义（四条，缺一条就该退回重拆）：
-//   ① 一个单一目标（goal 非空，且不是"两件要分别动手、各自带产物"的事）；
-//   ② 一个唯一主产物（deliverable 非空，且与 readOnly 不矛盾）；
-//   ③ 一组能逐条核验的验收项（acceptance 非空，条数过多只提示）；
-//   ④ 工作量单个子代理一趟扛得住（workload 不许是 large）。
+// 本文件只回答一件事：这个子任务是不是"拆到位"了？
+// 拆到位 = 下面四条同时成立：
+//   ① 目标单一（goal 非空，且不是"两件各自要动手、各自带产物"的事）；
+//   ② 主产物唯一（deliverable 非空，且与只读设定不冲突）；
+//   ③ 验收能逐条核验（acceptance 至少一条非空；条数/字数过多只提示）；
+//   ④ 工作量单趟扛得住（workload 不能是 large）。
 //
-// 两条硬纪律（9.0.0 的病根，这里从设计上掐死）：
-//   - error 只留给真拆不动的问题；"同时/以及/分别/；"这类日常词单独给 warn，只提示不否决。
-//     否则"统计同时在线人数"这种正常标题会被误杀，整份模型拆解跟着作废。
-//   - 阈值一律用**原始值**判定。先把标题截到 40 字再判"超 40 字"，规则永远不会触发。
+// 两条纪律沿用上一版（9.0.0 的病根）：
+//   - error 只给真拆不动的问题。"同时/以及/分别/；"这类日常并列词只给 warn；
+//     否则"统计同时在线人数"这种正常标题会被误杀，整份拆解跟着作废。
+//   - 阈值一律用原始值判定。先截断再判长度，规则就永远触发不了。
 //
-// 第四次重写只动了组织方式：判定逻辑、消息文案、阈值、issue 顺序全部与上一版一致，
-// 因为调用方（拆解的那次自纠、任务书提醒、核验缺口）依赖的就是这些可读文案与原顺序。
+// 第五次重写只换内部组织方式：每个检查项各自产出一组 issue，再按固定顺序汇总。
+// 判定规则、提示文案、阈值与 issue 顺序与上一版逐字一致——调用方（拆解自纠、
+// 任务书提醒、核验缺口）依赖的正是这些可读文案与原顺序。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -81,14 +82,21 @@ export function isFileDeliverable(deliverable: string): boolean {
   return FILE_DELIVERABLE.test(String(deliverable ?? '').trim())
 }
 
+// ————————————————————— 文本切分与"两件事"判定 —————————————————————
+
 /** 按并列词/分号切小句（切完去掉空段：连续分隔符不产生"空的一件"） */
 function splitClauses(text: string): string[] {
   const clauses: string[] = []
-  for (const part of text.split(SEPARATOR)) {
-    const value = part.trim()
-    if (value) clauses.push(value)
+  for (const segment of text.split(SEPARATOR)) {
+    const clause = segment.trim()
+    if (clause !== '') clauses.push(clause)
   }
   return clauses
+}
+
+/** 句子里是否出现并列词或分号（这是"可能是两件事"的第一道门） */
+function hasConjunction(text: string): boolean {
+  return CONJUNCTION.test(text) || /[；;]/.test(text)
 }
 
 /**
@@ -99,109 +107,103 @@ function splitClauses(text: string): string[] {
  * 于是"统计同时在线人数"（第二句"在线人数"没有动作词）不会被误判成两件事。
  */
 function looksLikeTwoJobs(text: string): boolean {
-  if (!CONJUNCTION.test(text) && !/[；;]/.test(text)) return false
-  const parts = splitClauses(text)
-  if (parts.length < 2) return false
-  if (parts.filter((part) => ACTION_VERB.test(part)).length < 2) return false
-  if (parts.filter((part) => DELIVERABLE_NOUN.test(part)).length >= 2) return true
+  if (!hasConjunction(text)) return false
+  const clauses = splitClauses(text)
+  if (clauses.length < 2) return false
+  if (clauses.filter((clause) => ACTION_VERB.test(clause)).length < 2) return false
+  if (clauses.filter((clause) => DELIVERABLE_NOUN.test(clause)).length >= 2) return true
   // 没有产物名词时，只有"分号两侧都是完整动作句"才算真拆开（分号是人的明确分界）
   const halves = text
     .split(/[；;]/)
     .map((half) => half.trim())
-    .filter((half) => half.length > 0)
+    .filter((half) => half !== '')
   return halves.length >= 2 && halves.every((half) => ACTION_VERB.test(half) && half.length >= 3)
 }
 
+// ————————————————————— 单个检查项 —————————————————————
+
+function newIssue(code: AtomicityCode, severity: AtomicitySeverity, message: string): AtomicityIssue {
+  return { code, severity, message }
+}
+
 /** 缺目标：子代理不知道该干什么 */
-function checkGoal(goal: string, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
-  if (!goal) add('NO_GOAL', 'error', '缺少单一目标（goal 为空）')
+function goalIssues(goal: string): AtomicityIssue[] {
+  if (goal !== '') return []
+  return [newIssue('NO_GOAL', 'error', '缺少单一目标（goal 为空）')]
 }
 
 /** 缺主产物：做完了没有可交付的东西 */
-function checkDeliverable(deliverable: string, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
-  if (!deliverable) add('NO_DELIVERABLE', 'error', '缺少主产物（deliverable 为空）')
+function deliverableIssues(deliverable: string): AtomicityIssue[] {
+  if (deliverable !== '') return []
+  return [newIssue('NO_DELIVERABLE', 'error', '缺少主产物（deliverable 为空）')]
 }
 
 /** 缺验收：没法判断算不算做完；空白字符串等于没写 */
-function checkAcceptance(
-  subtask: Subtask,
-  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
-): void {
+function acceptanceIssues(subtask: Subtask): AtomicityIssue[] {
   const filled = subtask.acceptance.filter((item) => item.text.trim().length > 0)
-  if (subtask.acceptance.length === 0 || filled.length === 0) {
-    add('NO_ACCEPTANCE', 'error', '缺少验收项（acceptance 为空）')
-  }
+  if (subtask.acceptance.length > 0 && filled.length > 0) return []
+  return [newIssue('NO_ACCEPTANCE', 'error', '缺少验收项（acceptance 为空）')]
 }
 
 /** 标题上限：按原始长度判，先截断再判等于没判 */
-function checkTitle(title: string, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
+function titleIssues(title: string): AtomicityIssue[] {
   if (title.length > TITLE_MAX) {
-    add('TITLE_TOO_LONG', 'error', `标题超过 ${TITLE_MAX} 字（实际 ${title.length} 字），必须重写成一句话标题`)
-    return
+    return [newIssue('TITLE_TOO_LONG', 'error', `标题超过 ${TITLE_MAX} 字（实际 ${title.length} 字），必须重写成一句话标题`)]
   }
   if (title.length > TITLE_WARN) {
-    add('TITLE_TOO_LONG', 'warn', `标题偏长（${title.length} 字），建议压到 ${TITLE_WARN} 字内`)
+    return [newIssue('TITLE_TOO_LONG', 'warn', `标题偏长（${title.length} 字），建议压到 ${TITLE_WARN} 字内`)]
   }
+  return []
 }
 
 /** 工作量：large 表示单个子代理一趟干不完，必须继续拆 */
-function checkWorkload(subtask: Subtask, add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void): void {
-  if (subtask.workload === 'large') {
-    add('WORKLOAD_LARGE', 'error', '工作量超出单个子代理一趟能做完的范围（workload=large），必须继续拆小')
-  }
+function workloadIssues(subtask: Subtask): AtomicityIssue[] {
+  if (subtask.workload !== 'large') return []
+  return [newIssue('WORKLOAD_LARGE', 'error', '工作量超出单个子代理一趟能做完的范围（workload=large），必须继续拆小')]
 }
 
 /** 多目标：只拦"两件要分别动手、各自带产物"的真问题；并列词只提示 */
-function checkObjectives(
-  objectiveText: string,
-  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
-): void {
+function objectiveIssues(objectiveText: string): AtomicityIssue[] {
   if (looksLikeTwoJobs(objectiveText)) {
-    add('MULTI_OBJECTIVE', 'error', '一个子任务里塞了两件需要分别动手的事，必须拆成两个子任务')
-    return
+    return [newIssue('MULTI_OBJECTIVE', 'error', '一个子任务里塞了两件需要分别动手的事，必须拆成两个子任务')]
   }
-  if (CONJUNCTION.test(objectiveText) || /[；;]/.test(objectiveText)) {
-    add('CONJUNCTION', 'warn', '出现并列词或分号；如果确实只有一件事，可以保留')
+  if (hasConjunction(objectiveText)) {
+    return [newIssue('CONJUNCTION', 'warn', '出现并列词或分号；如果确实只有一件事，可以保留')]
   }
+  return []
 }
 
 /** 只读却把文件当主产物：交卷时必然要么违规、要么假完成 */
-function checkReadOnlyConflict(
-  deliverable: string,
-  readOnly: boolean,
-  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
-): void {
-  if (isFileDeliverable(deliverable) && readOnly) {
-    add('READONLY_FILE_DELIVERABLE', 'error', '主产物是文件，却把任务设成了只读（readOnly: true），两者只能留一个')
-  }
+function readOnlyConflictIssues(deliverable: string, readOnly: boolean): AtomicityIssue[] {
+  if (!(readOnly && isFileDeliverable(deliverable))) return []
+  return [newIssue('READONLY_FILE_DELIVERABLE', 'error', '主产物是文件，却把任务设成了只读（readOnly: true），两者只能留一个')]
 }
 
 /** 验收条数与文字长度：只提示，不否决 */
-function checkAcceptanceShape(
-  subtask: Subtask,
-  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
-): void {
+function acceptanceShapeIssues(subtask: Subtask): AtomicityIssue[] {
+  const issues: AtomicityIssue[] = []
   if (subtask.acceptance.length > ACCEPTANCE_MAX) {
-    add('TOO_MANY_ACCEPTANCE', 'warn', `验收项偏多（${subtask.acceptance.length} 条），建议并成 ${ACCEPTANCE_MAX} 条以内`)
+    issues.push(newIssue('TOO_MANY_ACCEPTANCE', 'warn', `验收项偏多（${subtask.acceptance.length} 条），建议并成 ${ACCEPTANCE_MAX} 条以内`))
   }
   for (const item of subtask.acceptance) {
     if (item.text.length > ACCEPTANCE_TEXT_MAX) {
-      add('ACCEPTANCE_TOO_LONG', 'warn', `验收 ${item.id} 的文字偏长（${item.text.length} 字），建议压到 ${ACCEPTANCE_TEXT_MAX} 字内`)
+      issues.push(newIssue('ACCEPTANCE_TOO_LONG', 'warn', `验收 ${item.id} 的文字偏长（${item.text.length} 字），建议压到 ${ACCEPTANCE_TEXT_MAX} 字内`))
     }
   }
+  return issues
 }
 
 /** 依赖必须指向真实存在的子任务（传了全集才查） */
-function checkDependencies(
-  dependsOn: readonly string[],
-  ids: readonly string[],
-  add: (code: AtomicityCode, severity: AtomicitySeverity, message: string) => void,
-): void {
+function dependencyIssues(dependsOn: readonly string[], ids: readonly string[]): AtomicityIssue[] {
   const known = new Set(ids)
+  const issues: AtomicityIssue[] = []
   for (const dependency of dependsOn) {
-    if (!known.has(dependency)) add('UNKNOWN_DEPENDENCY', 'error', `依赖了不存在的子任务 ${dependency}`)
+    if (!known.has(dependency)) issues.push(newIssue('UNKNOWN_DEPENDENCY', 'error', `依赖了不存在的子任务 ${dependency}`))
   }
+  return issues
 }
+
+// ————————————————————— 对外入口 —————————————————————
 
 /**
  * 检查一个子任务是否原子。
@@ -209,25 +211,21 @@ function checkDependencies(
  * @param ids 合法依赖 id 集合；不传就不查依赖（构造中的草稿阶段没有全集）
  */
 export function checkAtomic(subtask: Subtask, ids?: readonly string[]): AtomicityIssue[] {
-  const issues: AtomicityIssue[] = []
-  const add = (code: AtomicityCode, severity: AtomicitySeverity, message: string): void => {
-    issues.push({ code, severity, message })
-  }
-
   const title = subtask.title.trim()
   const goal = subtask.goal.trim()
   const deliverable = subtask.deliverable.trim()
 
-  checkGoal(goal, add)
-  checkDeliverable(deliverable, add)
-  checkAcceptance(subtask, add)
-  checkTitle(title, add)
-  checkWorkload(subtask, add)
-  checkObjectives(`${title} ${goal}`, add)
-  checkReadOnlyConflict(deliverable, subtask.readOnly, add)
-  checkAcceptanceShape(subtask, add)
-  if (ids !== undefined) checkDependencies(subtask.dependsOn, ids, add)
-
+  const issues: AtomicityIssue[] = [
+    ...goalIssues(goal),
+    ...deliverableIssues(deliverable),
+    ...acceptanceIssues(subtask),
+    ...titleIssues(title),
+    ...workloadIssues(subtask),
+    ...objectiveIssues(`${title} ${goal}`),
+    ...readOnlyConflictIssues(deliverable, subtask.readOnly),
+    ...acceptanceShapeIssues(subtask),
+  ]
+  if (ids !== undefined) issues.push(...dependencyIssues(subtask.dependsOn, ids))
   return issues
 }
 
@@ -255,6 +253,7 @@ export function checkSubtasks(subtasks: readonly Subtask[]): Result<{ warnings: 
   const ids = subtasks.map((subtask) => subtask.id)
   const errors: string[] = []
   const warnings: string[] = []
+
   for (const subtask of subtasks) {
     for (const issue of checkAtomic(subtask, ids)) {
       const line = `${subtask.id} ${issue.message}`
@@ -262,6 +261,7 @@ export function checkSubtasks(subtasks: readonly Subtask[]): Result<{ warnings: 
       else warnings.push(line)
     }
   }
+
   if (errors.length > 0) {
     return fail(failure('DECOMPOSE_NOT_ATOMIC', errors.join('；'), { detail: { warnings, errors } }))
   }

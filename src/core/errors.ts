@@ -1,8 +1,8 @@
-// 失败分类（9.1.0 第四次全量重写）。
+// 失败分类（9.1.0 第五次全量重写）。
 // 一条失败记录要同时回答四件事：是哪一类、能不能重试、日志里写什么、给用户看什么。
 // 对外话术（publicMessage）与内部诊断（message）严格分开：界面绝不出现英文栈信息。
-// 本版把"失败码 → 默认可重试性 + 用户话术"收进同一张总表，构造与归类都从表里取，
-// 避免"码表"和"话术表"两处口径漂移。
+// 本版仍用"一张总表"同时承载"默认可重试性 + 用户话术"，构造与归类都从表里取，
+// 杜绝"码表"和"话术表"两处口径漂移；归类顺序按固定流水线执行，顺序即规则。
 
 /** 失败码：模型、拆解、状态机、核验、存储、配置六类全覆盖 */
 export type FailureCode =
@@ -101,6 +101,14 @@ const FAILURE_SPECS: Readonly<Record<FailureCode, FailureSpec>> = {
 const NETWORK_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE'])
 /** 文件层错误码：归为存储读写失败；重试通常无意义 */
 const FILE_CODES: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOSPC', 'EMFILE'])
+/** 文本里出现这些词，说明是"上下文太长"这类客户端可判定的拒绝 */
+const CONTEXT_MARKERS = ['context', 'too long', 'maximum'] as const
+/** 文本里出现这些词，说明是"某个请求参数不被支持" */
+const PARAM_MARKERS = ['parameter', 'unsupported', 'not support'] as const
+/** 网络抖动在文本里的常见说法 */
+const NETWORK_MARKERS = ['econnreset', 'socket hang up', 'fetch failed'] as const
+/** 取消原因在文本里的常见说法 */
+const CANCEL_MARKERS = ['aborted by', 'cancelled by', 'canceled by'] as const
 
 /** 构造一条失败：默认重试性来自总表，可被调用方显式覆盖 */
 export function failure(
@@ -109,15 +117,14 @@ export function failure(
   extra: { retryable?: boolean; retryAfterMs?: number; detail?: unknown } = {},
 ): Failure {
   const spec = FAILURE_SPECS[code]
-  const built: Failure = {
+  return {
     code,
     message,
     publicMessage: spec.publicMessage,
     retryable: extra.retryable ?? spec.retryable,
+    ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
+    ...(extra.detail !== undefined ? { detail: extra.detail } : {}),
   }
-  if (extra.retryAfterMs !== undefined) built.retryAfterMs = extra.retryAfterMs
-  if (extra.detail !== undefined) built.detail = extra.detail
-  return built
 }
 
 export function isRetryable(value: Failure): boolean {
@@ -129,8 +136,9 @@ export function isAbortLike(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const record = error as Record<string, unknown>
   if (record.name === 'AbortError' || record.code === 'ABORT_ERR' || record.code === 'CANCELLED') return true
-  const message = typeof record.message === 'string' ? record.message.toLowerCase() : ''
-  return message.includes('aborted by') || message.includes('cancelled by') || message.includes('canceled by')
+  if (typeof record.message !== 'string') return false
+  const message = record.message.toLowerCase()
+  return CANCEL_MARKERS.some((marker) => message.includes(marker))
 }
 
 /** 错误对象上的 HTTP 状态码：只认 100-599 的数值，字段名 status 或 statusCode */
@@ -150,8 +158,8 @@ function retryAfterMsOf(error: unknown): number | undefined {
   const record = error as Record<string, unknown>
   const headers = record.headers
   if (headers && typeof headers === 'object') {
-    const value = (headers as Record<string, unknown>)['retry-after']
-    const seconds = Number(Array.isArray(value) ? value[0] : value)
+    const header = (headers as Record<string, unknown>)['retry-after']
+    const seconds = Number(Array.isArray(header) ? header[0] : header)
     if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000)
   }
   const raw = record.retryAfterMs
@@ -181,19 +189,18 @@ function includesAny(haystack: string, needles: readonly string[]): boolean {
 }
 
 /** HTTP 状态这一层的归类：429/402/401/403/400（内容或参数）/5xx；其它 4xx 交给后续规则 */
-function classifyStatus(status: number, message: string, lower: string, retryAfterMs: number | undefined): Failure | null {
+function classifyStatus(status: number, message: string, lower: string, retryAfter: number | undefined): Failure | null {
   if (status === 429) {
-    return retryAfterMs === undefined
+    return retryAfter === undefined
       ? failure('MODEL_RATE_LIMITED', message, { retryable: true })
-      : failure('MODEL_RATE_LIMITED', message, { retryable: true, retryAfterMs })
+      : failure('MODEL_RATE_LIMITED', message, { retryable: true, retryAfterMs: retryAfter })
   }
   if (status === 402) return failure('MODEL_QUOTA_EXCEEDED', message, { retryable: false })
   if (status === 401 || status === 403) return failure('MODEL_UNAVAILABLE', message, { retryable: false })
-  if (status === 400 && includesAny(lower, ['context', 'too long', 'maximum'])) {
-    return failure('MODEL_CONTEXT_OVERFLOW', message, { retryable: false })
-  }
-  if (status === 400 && includesAny(lower, ['parameter', 'unsupported', 'not support'])) {
-    return failure('MODEL_UNSUPPORTED_PARAM', message, { retryable: true })
+  if (status === 400) {
+    if (includesAny(lower, CONTEXT_MARKERS)) return failure('MODEL_CONTEXT_OVERFLOW', message, { retryable: false })
+    if (includesAny(lower, PARAM_MARKERS)) return failure('MODEL_UNSUPPORTED_PARAM', message, { retryable: true })
+    return null
   }
   if (status >= 500) return failure('MODEL_UNAVAILABLE', message, { retryable: true })
   return null
@@ -206,30 +213,37 @@ function classifyStatus(status: number, message: string, lower: string, retryAft
 export function classifyError(error: unknown): Failure {
   const message = messageOf(error)
   const lower = message.toLowerCase()
-  const status = httpStatusOf(error)
-  const retryAfterMs = retryAfterMsOf(error)
 
+  // 1) 取消优先：用户主动停的，绝不能误判成超时去重试
   if (isAbortLike(error)) return failure('CANCELLED', message, { retryable: false })
 
+  // 2) HTTP 状态：带 Retry-After 的限流要把"等多久"一起带出来
+  const status = httpStatusOf(error)
   if (status !== null) {
-    const byStatus = classifyStatus(status, message, lower, retryAfterMs)
+    const byStatus = classifyStatus(status, message, lower, retryAfterMsOf(error))
     if (byStatus !== null) return byStatus
   }
 
+  // 3) 系统错误码：网络类可重试，文件类归存储失败（重试无意义）
   const code = systemCodeOf(error)
   if (code !== null) {
     if (NETWORK_CODES.has(code)) return failure('NETWORK_ERROR', message, { retryable: true })
     if (FILE_CODES.has(code)) return failure('STORE_IO', message, { retryable: false })
   }
 
-  if (lower.includes('timeout') || lower.includes('timed out')) return failure('MODEL_TIMEOUT', message, { retryable: true })
-  if (includesAny(lower, ['econnreset', 'socket hang up', 'fetch failed'])) {
-    return failure('NETWORK_ERROR', message, { retryable: true })
+  // 4) 文本关键词：不同供应商把同一件事写在 message 里的说法不一
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return failure('MODEL_TIMEOUT', message, { retryable: true })
   }
+  if (includesAny(lower, NETWORK_MARKERS)) return failure('NETWORK_ERROR', message, { retryable: true })
   if (lower.includes('context') && (lower.includes('overflow') || lower.includes('length'))) {
     return failure('MODEL_CONTEXT_OVERFLOW', message, { retryable: false })
   }
+
+  // 5) 语法错误：多半是模型吐了不合法 JSON，交给自动修复流程
   if (error instanceof SyntaxError) return failure('MODEL_BAD_OUTPUT', message, { retryable: true })
+
+  // 6) 兜底
   return failure('UNEXPECTED', message)
 }
 

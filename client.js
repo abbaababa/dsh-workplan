@@ -1,10 +1,10 @@
 "use strict";
-// dsh-workplan 9.1.0 · 看板（浏览器端，单文件经典脚本；第四次全量重写）
+// dsh-workplan 9.1.0 · 看板（浏览器端，单文件经典脚本；第五次全量重写）
 //
-// 这一版是整份重写，但对外一切照旧：同样的标题栏 / 状态卡 / 三个数字 / 计划列表 /
+// 这一版整份重写，但对外一切照旧：同样的标题栏 / 状态卡 / 三个数字 / 计划列表 /
 // 子任务卡 / 证据折叠，同样的配色、间距、字体与文案，同样的 `window.__ModuleLoader__.load`
-// 单文件结构与 `{ id, factory }` 接口。第四次重写只往界面上加两条"成本信息"，且只在
-// 数据真的带了新字段时才出现（旧数据一个像素都不变）：
+// 单文件结构与 `{ id, factory }` 接口。界面上的"成本信息"仍然只有两条，且只在数据真的
+// 带了新字段时才出现（旧数据一个像素都不变）：
 //   1. 子任务档位标签后面追加"把握 90% · 约 4100 tokens"（有 effortConfidence / effortCost 时）；
 //      定档理由 effortReason 仍然只做悬停提示，不占版面。
 //   2. 计划头部追加"质量模式：质量优先 / 平衡 / 省钱"（有 qualityMode 时）。
@@ -22,7 +22,10 @@
 // 数据：GET /dsh-workplan/v9/plans（列表）、/dsh-workplan/v9/plans?planId=（详情）；
 // 控制：POST /dsh-workplan/v9/control?planId=&action=hold|cancel|budget。
 // 不引入任何新依赖：React 由宿主通过 require('react') 提供。
-// ───────────────────────────── 常量 ─────────────────────────────
+//
+// 本版内部按"常量 → 文案 → 样式 → 字典 → 展示辅助 → 数据收窄 → 选择判断 → 接口 → 界面"
+// 九段重排；所有对外的 HTML 结构、类名、属性顺序与文案保持逐字节一致。
+// ───────────────────────────── 一、常量 ─────────────────────────────
 const MODULE_ID = 'dsh-workplan';
 const NAMESPACE = 'dsh-workplan';
 const STYLE_ID = 'dsh-workplan-v9-styles';
@@ -95,7 +98,7 @@ const MESSAGES = [
     ['effort_heavy', '重', 'Heavy'],
     ['effort_critical', '关键', 'Critical'],
     ['effort_dist', '难度分布', 'Difficulty'],
-    // 第四次重写新增：档位标签后的成功率 / 预计花费，以及计划质量模式
+    // 期望值选档：档位标签后的成功率 / 预计花费，以及计划质量模式
     ['effort_confidence', '把握', 'confidence'],
     ['effort_about', '约', '~'],
     ['quality_mode', '质量模式', 'Quality mode'],
@@ -113,7 +116,7 @@ function buildLocales() {
     return { zh, en };
 }
 const LOCALE = buildLocales();
-// ───────────────────────────── 样式（与上一版视觉一致） ─────────────────────────────
+// ───────────────────────────── 五、样式（与上一版视觉一致） ─────────────────────────────
 const THEME_VARIABLES = [
     '--wp9-text: var(--dsw-alias-label-primary, var(--dsh-text-primary, #101828))',
     '--wp9-muted: var(--dsw-alias-label-secondary, var(--dsh-text-secondary, #667085))',
@@ -308,7 +311,7 @@ ${PANEL_CSS}`;
         style.remove();
     };
 }
-// ───────────────────────────── 状态字典 ─────────────────────────────
+// ───────────────────────────── 六、状态字典 ─────────────────────────────
 const PLAN_STATES = new Set([
     'draft',
     'awaiting-confirm',
@@ -402,7 +405,7 @@ function planLabelKey(state) {
 function subtaskLabelKey(state) {
     return SUBTASK_LABEL[state] ?? 'st_unknown';
 }
-// ───────────────────────────── 难度档与质量模式（纯附加信息） ─────────────────────────────
+// ───────────────────────────── 七、难度档与质量模式（纯附加信息） ─────────────────────────────
 /** 只认三档；旧数据 / 脏值一律当"没有"，绝不显示成奇怪标签 */
 const EFFORT_TIERS = new Set(['light', 'heavy', 'critical']);
 /** 档位 → 文案 key（轻 / 重 / 关键） */
@@ -493,7 +496,7 @@ function effortSummaryOf(subtasks) {
     }
     return counts.total > 0 ? counts : null;
 }
-// ───────────────────────────── 展示辅助 ─────────────────────────────
+// ───────────────────────────── 八、展示辅助 ─────────────────────────────
 /** 长路径压成文件名：界面上给人看，不展示一长串目录 */
 function shortenPath(text) {
     return text.replace(/(?:\/[\w.@+-]+){2,}\/([\w.@+-]+)/g, '$1');
@@ -520,7 +523,7 @@ function formatNumber(value) {
         return `${(value / 1000).toFixed(1)}k`;
     return String(Math.round(value));
 }
-// ───────────────────────────── 数据收窄（接口返回一律未知） ─────────────────────────────
+// ───────────────────────────── 九、数据收窄（接口返回一律未知） ─────────────────────────────
 function asRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : null;
 }
@@ -529,6 +532,11 @@ function asArray(value) {
 }
 function asText(value) {
     return typeof value === 'string' ? value : '';
+}
+/** 去空白后的非空文本：空串 / 空白 / 非字符串一律当作"没给" */
+function nonEmptyText(value) {
+    const text = asText(value).trim();
+    return text ? text : null;
 }
 function asNumber(value) {
     const parsed = typeof value === 'number' ? value : Number(value);
@@ -583,7 +591,7 @@ function normalizeChecks(input) {
         const record = asRecord(item);
         if (!record)
             continue;
-        const id = asText(record['id']).trim();
+        const id = nonEmptyText(record['id']);
         if (!id)
             continue;
         out.push({
@@ -601,7 +609,7 @@ function normalizeArtifacts(input) {
         const record = asRecord(item);
         if (!record)
             continue;
-        const ref = asText(record['ref']).trim();
+        const ref = nonEmptyText(record['ref']);
         if (!ref)
             continue;
         out.push({ kind: asText(record['kind']) || 'file', ref });
@@ -663,7 +671,7 @@ function normalizeSubtasks(input) {
         const record = asRecord(item);
         if (!record)
             continue;
-        const id = asText(record['id']).trim();
+        const id = nonEmptyText(record['id']);
         if (!id)
             continue;
         const acceptance = [];
@@ -671,7 +679,7 @@ function normalizeSubtasks(input) {
             const check = asRecord(rawCheck);
             if (!check)
                 continue;
-            const checkId = asText(check['id']).trim();
+            const checkId = nonEmptyText(check['id']);
             if (!checkId)
                 continue;
             acceptance.push({ id: checkId, text: asText(check['text']) });
@@ -709,7 +717,7 @@ function normalizePlanRow(input) {
     const record = asRecord(input);
     if (!record)
         return null;
-    const planId = asText(record['planId']).trim();
+    const planId = nonEmptyText(record['planId']);
     if (!planId)
         return null;
     return {
@@ -756,7 +764,7 @@ function normalizePlanDetail(input) {
     const record = asRecord(input);
     if (!record)
         return null;
-    const planId = asText(record['planId']).trim();
+    const planId = nonEmptyText(record['planId']);
     if (!planId)
         return null;
     if (!Array.isArray(record['subtasks']))
@@ -782,16 +790,16 @@ function normalizePlanDetail(input) {
         records,
         pendingQuestions: textList(record['pendingQuestions']),
         budget: {
-            maxTokens: asCount(budget ? budget['maxTokens'] : undefined),
-            reserveTokens: asCount(budget ? budget['reserveTokens'] : undefined),
+            maxTokens: asCount(budget?.['maxTokens']),
+            reserveTokens: asCount(budget?.['reserveTokens']),
         },
         usage: {
-            requests: asCount(usage ? usage['requests'] : undefined),
-            inputTokens: asCount(usage ? usage['inputTokens'] : undefined),
-            outputTokens: asCount(usage ? usage['outputTokens'] : undefined),
-            cacheReadTokens: asCount(usage ? usage['cacheReadTokens'] : undefined),
-            cacheWriteTokens: asCount(usage ? usage['cacheWriteTokens'] : undefined),
-            estimatedTokens: asCount(usage ? usage['estimatedTokens'] : undefined),
+            requests: asCount(usage?.['requests']),
+            inputTokens: asCount(usage?.['inputTokens']),
+            outputTokens: asCount(usage?.['outputTokens']),
+            cacheReadTokens: asCount(usage?.['cacheReadTokens']),
+            cacheWriteTokens: asCount(usage?.['cacheWriteTokens']),
+            estimatedTokens: asCount(usage?.['estimatedTokens']),
         },
         degradation: asText(record['degradation']),
         legacy: asFlag(record['legacy']),
@@ -817,7 +825,7 @@ function detailFromEnvelope(input) {
     const nested = asRecord(outer['plan']);
     return normalizePlanDetail(nested ?? input);
 }
-// ───────────────────────────── 选择与判断 ─────────────────────────────
+// ───────────────────────────── 十、选择与判断 ─────────────────────────────
 /** 只有 done 算完成；skipped / waiting / blocked 一律不算（曾经的假完成病根） */
 function countsOf(plan) {
     let done = 0;
@@ -852,7 +860,7 @@ function issuesOf(state, record) {
             return;
         if (NO_ISSUE_TEXTS.has(text.toLowerCase()))
             return;
-        if (out.indexOf(text) >= 0)
+        if (out.includes(text))
             return;
         out.push(text);
     };
@@ -876,12 +884,16 @@ function planIssues(plan) {
         if (!record || record.state !== 'blocked')
             continue;
         for (const issue of issuesOf(record.state, record)) {
-            if (out.indexOf(issue) >= 0)
-                continue;
-            out.push(issue);
+            if (!out.includes(issue))
+                out.push(issue);
         }
     }
     return out;
+}
+/** 在列表里找第一条满足条件的行（找不到就是 null） */
+function firstMatching(plans, predicate) {
+    const found = plans.find(predicate);
+    return found ?? null;
 }
 /**
  * 当前看哪张计划：先看用户手动选的（还存在于列表里），再按"活着的优先"排序，
@@ -890,26 +902,26 @@ function planIssues(plan) {
 function pickActiveId(plans, activeRows, selected) {
     if (selected && plans.some((row) => row.planId === selected))
         return selected;
-    const priority = ['running', 'awaiting-confirm', 'ready', 'paused', 'blocked', 'draft'];
-    for (const state of priority) {
-        const found = plans.find((row) => row.state === state);
+    // 优先展示"正在发生"的计划，顺序即产品口径
+    for (const state of ['running', 'awaiting-confirm', 'ready', 'paused', 'blocked', 'draft']) {
+        const found = firstMatching(plans, (row) => row.state === state);
         if (found)
             return found.planId;
     }
     const activeIds = new Set(activeRows.map((row) => row.planId));
-    const byActive = plans.find((row) => activeIds.has(row.planId));
+    const byActive = firstMatching(plans, (row) => activeIds.has(row.planId));
     if (byActive)
         return byActive.planId;
-    const liveRow = plans.find((row) => row.state !== 'done' && row.state !== 'cancelled');
+    const liveRow = firstMatching(plans, (row) => row.state !== 'done' && row.state !== 'cancelled');
     if (liveRow)
         return liveRow.planId;
-    const nonCancelled = plans.find((row) => row.state !== 'cancelled');
+    const nonCancelled = firstMatching(plans, (row) => row.state !== 'cancelled');
     if (nonCancelled)
         return nonCancelled.planId;
     const first = plans[0];
     return first ? first.planId : null;
 }
-// ───────────────────────────── 接口 ─────────────────────────────
+// ───────────────────────────── 十一、接口 ─────────────────────────────
 function requestJson(url) {
     return fetch(url, { headers: { accept: 'application/json' } }).then((response) => {
         if (!response.ok)
@@ -937,7 +949,7 @@ function submitControl(planId, action, value) {
         return undefined;
     });
 }
-// ───────────────────────────── 模块注册与界面 ─────────────────────────────
+// ───────────────────────────── 十二、模块注册与界面 ─────────────────────────────
 window.__ModuleLoader__?.load({
     id: MODULE_ID,
     factory(require) {
@@ -974,6 +986,7 @@ window.__ModuleLoader__?.load({
             }, h('path', { d: 'M4 7h9M4 12h16M4 17h6' }), h('circle', { cx: 17.5, cy: 7, r: 2 }), h('circle', { cx: 13.5, cy: 17, r: 2 }));
         }
         // —— 数据 hooks：列表 5s 轮询；详情随选中计划轮询 ——
+        /** 列表：5 秒一轮；失败保留上一份数据，只置失败标记（界面提示"读取失败，可重试"） */
         function usePlanList() {
             const [data, setData] = useState(null);
             const [failed, setFailed] = useState(false);
@@ -1016,6 +1029,7 @@ window.__ModuleLoader__?.load({
             }, [load]);
             return { data, failed, reload: load };
         }
+        /** 详情：选中计划一变就重拉；读不到就置失败并清空详情，避免展示上一张计划的内容 */
         function usePlanDetail(planId) {
             const [detail, setDetail] = useState(null);
             const [failed, setFailed] = useState(false);
@@ -1130,6 +1144,7 @@ window.__ModuleLoader__?.load({
             const plan = props.plan;
             const t = props.t;
             const state = plan.state;
+            const tone = toneOf(plan.state);
             const canHold = HOLDABLE.has(state);
             const canCancel = CANCELLABLE.has(state);
             const showResumeHint = state === 'paused' || state === 'blocked';
@@ -1143,7 +1158,7 @@ window.__ModuleLoader__?.load({
             const issues = state === 'blocked' ? planIssues(plan) : [];
             // 标题用完整任务原文，不截断成 intent
             const title = (plan.task || plan.taskSummary || plan.intent || plan.planId).trim();
-            return h('section', { className: 'wp9-hero', 'data-tone': toneOf(plan.state) }, h('div', { className: 'wp9-hero-top' }, h(Pill, { text: t(planLabelKey(plan.state)), tone: toneOf(plan.state) }), h('span', { className: 'wp9-hero-id' }, plan.planId)), h('h2', { className: 'wp9-hero-title', title }, title || plan.planId), h('div', { className: 'wp9-progress' }, h('i', { style: { width: `${percent}%` } })), h('div', { className: 'wp9-hero-bottom' }, h('b', { className: 'wp9-big' }, `${props.counts.done}/${props.counts.total}`), h('span', null, `${t('progress')} · ${percent}%${props.counts.skipped > 0 ? ` · ${t('st_skipped')} ${props.counts.skipped}` : ''}`)), effort
+            return h('section', { className: 'wp9-hero', 'data-tone': tone }, h('div', { className: 'wp9-hero-top' }, h(Pill, { text: t(planLabelKey(plan.state)), tone }), h('span', { className: 'wp9-hero-id' }, plan.planId)), h('h2', { className: 'wp9-hero-title', title }, title || plan.planId), h('div', { className: 'wp9-progress' }, h('i', { style: { width: `${percent}%` } })), h('div', { className: 'wp9-hero-bottom' }, h('b', { className: 'wp9-big' }, `${props.counts.done}/${props.counts.total}`), h('span', null, `${t('progress')} · ${percent}%${props.counts.skipped > 0 ? ` · ${t('st_skipped')} ${props.counts.skipped}` : ''}`)), effort
                 ? h('div', { className: 'wp9-note' }, `${t('effort_dist')}：${t('effort_light')} ${effort.light} / ${t('effort_heavy')} ${effort.heavy} / ${t('effort_critical')} ${effort.critical}`)
                 : null, qualityMode
                 ? h('div', { className: 'wp9-note' }, `${t('quality_mode')}：${t(qualityLabelKey(qualityMode))}`)
@@ -1228,6 +1243,12 @@ window.__ModuleLoader__?.load({
             const usedTokens = usage !== null ? usage.inputTokens + usage.outputTokens : 0;
             const limitTokens = plan !== null ? plan.budget.maxTokens : 0;
             const time = formatTime(payload !== null ? payload.updatedAt : 0);
+            // 第三个数字的提示语：全部完成 > 有跳过 > 普通进度
+            const subtaskHint = counts.total > 0 && counts.done === counts.total
+                ? t('allPassed')
+                : counts.skipped > 0
+                    ? `${t('st_skipped')} ${counts.skipped}`
+                    : t('progress');
             return h('div', { className: 'wp9-root wp9-scope' }, h('div', { className: 'wp9-header' }, h('div', { className: 'wp9-brand' }, h('div', { className: 'wp9-logo' }, h(IconLogo)), h('div', null, h('h1', { className: 'wp9-title' }, t('title')), h('p', { className: 'wp9-subtitle' }, time ? `${t('subtitle')} · ${time}` : t('subtitle')))), h('button', { type: 'button', className: 'wp9-icon-btn', title: t('refresh'), 'aria-label': t('refresh'), onClick: props.onRefresh }, h(IconRefresh))), dataError
                 ? h('div', { className: 'wp9-note', 'data-tone': 'bad' }, `${t('failed')} `, h('button', { type: 'button', className: 'wp9-link', onClick: props.onRefresh }, t('refresh')))
                 : null, plan !== null
@@ -1242,15 +1263,7 @@ window.__ModuleLoader__?.load({
                 })
                 : detailFailed
                     ? h('div', { className: 'wp9-empty' }, h('b', null, t('failed')), h('span', null, t('failedHint')), props.onRetryDetail ? h('button', { type: 'button', className: 'wp9-link', onClick: props.onRetryDetail }, t('refresh')) : null)
-                    : null, h('section', { className: 'wp9-kpis' }, h(Kpi, { label: t('usage'), value: formatNumber(usedTokens), hint: `${t('limit')} ${formatNumber(limitTokens)}` }), h(Kpi, { label: t('requests'), value: String(usage ? usage.requests : 0), hint: t('cumulative') }), h(Kpi, {
-                label: t('subtasks'),
-                value: `${counts.done}/${counts.total}`,
-                hint: counts.total > 0 && counts.done === counts.total
-                    ? t('allPassed')
-                    : counts.skipped > 0
-                        ? `${t('st_skipped')} ${counts.skipped}`
-                        : t('progress'),
-            })), h(PlanListSection, {
+                    : null, h('section', { className: 'wp9-kpis' }, h(Kpi, { label: t('usage'), value: formatNumber(usedTokens), hint: `${t('limit')} ${formatNumber(limitTokens)}` }), h(Kpi, { label: t('requests'), value: String(usage ? usage.requests : 0), hint: t('cumulative') }), h(Kpi, { label: t('subtasks'), value: `${counts.done}/${counts.total}`, hint: subtaskHint })), h(PlanListSection, {
                 plans,
                 visiblePlans,
                 cancelledCount,
@@ -1330,11 +1343,13 @@ window.__ModuleLoader__?.load({
                 return this.props['children'] ?? null;
             }
         }
+        /** 把任意组件包进错误边界：出错时整块降级，不牵连页面其它部分 */
         function guardComponent(component, label) {
             return function Guarded(props) {
                 return h(PanelErrorBoundary, { label }, h(component, props));
             };
         }
+        /** 文案翻译：宿主字典优先，异常或空值退回内置中文，界面文案绝不消失 */
         function makeTranslator(lookup, fallback) {
             return (key) => {
                 try {

@@ -1,6 +1,6 @@
-// 任务书（9.1.0 第四次全量重写）：给子代理的"一次说清"的施工单。
+// 任务书（9.1.0 第五次全量重写）：给子代理的"一次说清"的施工单。
 //
-// 目标：不重复、不遗漏、不注水。任务书里每句话都必须是子代理做决定时真正需要的。
+// 目标不变：不重复、不遗漏、不注水。任务书里每句话都必须是子代理做决定时真正需要的。
 //
 // 三个必须持久的约束（9.0.0 的病根，从设计上掐死）：
 //   1) 绝不在每份任务书里复制整段用户原文（几百到上千字 × 每个子任务）
@@ -11,7 +11,7 @@
 //      → 纪律、验收、暗号、证据格式是**不可压缩块**，只压缩背景/输入/上游细节，
 //        且先"缩短"再"删块"，尽量把原文锚点保留下来。
 //
-// 第四次重写保持渲染结果与上一版一致（同一份子任务 → 同一份任务书文本）：
+// 第五次重写保持渲染结果与上一版完全一致（同一份子任务 → 同一份任务书文本）：
 // 架构契约要求任务书的 token 预算与证据协议稳定，调用方与测试都按这些文本核对。
 // 任务书里写一行"本任务预期深度"（effortBriefLine），让子代理知道该写多深；
 // 档位由 service 统一分配，这里只读不判。
@@ -106,9 +106,7 @@ function acceptanceBlock(subtask: Subtask, texts: readonly string[]): string {
 
 function qualityBlock(subtask: Subtask, clampChars: number): string {
   if (subtask.quality.length === 0) return '- 结论必须可复核，不编造'
-  return subtask.quality
-    .map((item) => `- ${clampChars > 0 ? clampText(item, clampChars, '已压缩') : item}`)
-    .join('\n')
+  return subtask.quality.map((item) => `- ${clampChars > 0 ? clampText(item, clampChars, '已压缩') : item}`).join('\n')
 }
 
 /** 单个压缩档：0 表示"这一块整块删掉"或"不压缩文字"，其余是每行最大字符数 */
@@ -151,7 +149,7 @@ interface RenderInput {
  * 「不可压缩块」：子任务身份、目标、主产物、验收、质量、预期深度、纪律。
  * 这些块一条都不许删——删掉任何一块，子代理就会用"看起来做完"换走真交付。
  */
-function renderRequired(input: RenderInput): string {
+function renderFixedBlocks(input: RenderInput): string[] {
   const { subtask, readOnly, step } = input
   const acceptanceTexts =
     step.acceptance > 0
@@ -161,6 +159,7 @@ function renderRequired(input: RenderInput): string {
     subtask.acceptance.length > 0
       ? acceptanceBlock(subtask, acceptanceTexts)
       : '（无验收项：按最终答复里的证据逐条自证）'
+
   return [
     `【你的子任务】${subtask.id} ${subtask.title}`,
     section('目标', subtask.goal),
@@ -169,16 +168,14 @@ function renderRequired(input: RenderInput): string {
     section('质量要求', qualityBlock(subtask, step.quality)),
     section('预期深度', effortBriefLine(subtask)),
     section('纪律', disciplineText(readOnly)),
-  ]
-    .filter(Boolean)
-    .join('\n')
+  ].filter((block) => block.length > 0)
 }
 
 /**
  * 「可压缩块」：共享摘要、原文锚点、输入、上游结果、提醒。
  * 阶梯越高，块越短甚至整块消失；但也只在后面几档才动它们。
  */
-function renderOptional(input: RenderInput): string {
+function renderVariableBlocks(input: RenderInput): string[] {
   const { subtask, step } = input
   const blocks: string[] = []
   if (step.summary > 0) blocks.push(section('计划目标（共享摘要）', clampText(input.taskSummary, step.summary, '摘要已截断')))
@@ -186,11 +183,13 @@ function renderOptional(input: RenderInput): string {
   if (step.inputs > 0 && subtask.inputs.length > 0) blocks.push(section('输入', bulletList(subtask.inputs, step.inputs)))
   if (step.upstream > 0 && input.upstream.length > 0) blocks.push(section('上游结果（摘要）', bulletList(input.upstream, step.upstream)))
   if (step.warnings > 0 && input.warnings.length > 0) blocks.push(section('提醒（只提示，不阻断）', bulletList(input.warnings, step.warnings)))
-  return blocks.filter(Boolean).join('\n\n')
+  return blocks.filter((block) => block.length > 0)
 }
 
 function renderBrief(input: RenderInput): string {
-  return [renderRequired(input), renderOptional(input), buildEvidenceInstruction(input.subtask.nonce)].filter(Boolean).join('\n\n')
+  const fixed = renderFixedBlocks(input).join('\n')
+  const variable = renderVariableBlocks(input).join('\n\n')
+  return [fixed, variable, buildEvidenceInstruction(input.subtask.nonce)].filter((part) => part.length > 0).join('\n\n')
 }
 
 /**
@@ -214,9 +213,8 @@ export function buildSubtaskBrief(subtask: Subtask, options: BriefOptions): stri
 
   let last = ''
   for (const step of COMPRESSION_STEPS) {
-    const text = renderBrief({ ...base, step })
-    last = text
-    if (estimateTokens(text) <= maxTokens) return text
+    last = renderBrief({ ...base, step })
+    if (estimateTokens(last) <= maxTokens) return last
   }
   // 所有档位都试过仍超预算：说明任务本身的信息量就是大。这里明确接受"轻微超出"，
   // 而不是靠删纪律/暗号换一个"看起来达标"的任务书。

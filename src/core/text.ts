@@ -1,4 +1,4 @@
-// 纯文本工具（9.1.0 第四次全量重写）。
+// 纯文本工具（9.1.0 第五次全量重写）。
 // 模型输出不可信，所以三条底线：
 //   1) 长度必须能估（预算与截断都靠它）；
 //   2) 超长必须显式截断并标注，绝不静默丢内容；
@@ -10,14 +10,17 @@ const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\u
 /** 粗估 token 数（向上取整）：CJK 1 字 = 1 token，其余 4 字符 = 1 token */
 export function estimateTokens(text: string): number {
   if (!text) return 0
-  let cjk = 0
-  let other = 0
+  let cjkCount = 0
+  let otherCount = 0
   for (const char of text) {
-    if (CJK_CHAR.test(char)) cjk += 1
-    else other += 1
+    if (CJK_CHAR.test(char)) cjkCount += 1
+    else otherCount += 1
   }
-  return Math.ceil(cjk + other / 4)
+  return Math.ceil(cjkCount + otherCount / 4)
 }
+
+/** 截断提示占用的字符额度：给"…（已截断 N 字符）"这段文字预留 */
+const TRUNCATION_NOTE_BUDGET = 24
 
 /**
  * 截断并显式标注：保留开头、尾部写明"截断 + 被删字符数"。
@@ -26,8 +29,7 @@ export function estimateTokens(text: string): number {
 export function clampText(text: string, maxChars: number, note = '已截断'): string {
   if (maxChars <= 0) return ''
   if (text.length <= maxChars) return text
-  // 预留 24 个字符给"…（已截断 N 字符）"这段提示
-  const keep = Math.max(0, maxChars - 24)
+  const keep = Math.max(0, maxChars - TRUNCATION_NOTE_BUDGET)
   return `${text.slice(0, keep)}…（${note} ${text.length - keep} 字符）`
 }
 
@@ -49,6 +51,7 @@ function matchClosingBracket(source: string, start: number): number | null {
   let depth = 0
   let inString = false
   let escaped = false
+
   for (let cursor = start; cursor < source.length; cursor += 1) {
     const char = source.charAt(cursor)
     if (inString) {
@@ -59,10 +62,9 @@ function matchClosingBracket(source: string, start: number): number | null {
     }
     if (char === '"') {
       inString = true
-      continue
-    }
-    if (char === opener) depth += 1
-    else if (char === closer) {
+    } else if (char === opener) {
+      depth += 1
+    } else if (char === closer) {
       depth -= 1
       if (depth === 0) return cursor
     }
@@ -94,17 +96,22 @@ interface JsonSpan {
 export function extractJson(text: string): string | null {
   const source = stripCodeFence(text)
   let best: JsonSpan | null = null
+
   for (let cursor = 0; cursor < source.length; cursor += 1) {
     const char = source.charAt(cursor)
     if (char !== '{' && char !== '[') continue
+
     const end = matchClosingBracket(source, cursor)
     if (end === null) continue
+    // 落在"当前最佳候选"内部的片段不参与比较：它只是同一段答案的碎片
     if (best !== null && cursor > best.start && end <= best.end) continue
+
     const candidate = source.slice(cursor, end + 1)
     if (!isJsonText(candidate)) continue
     best = { text: candidate, start: cursor, end }
   }
-  return best === null ? null : best.text
+
+  return best?.text ?? null
 }
 
 export function safeJsonParse<T = unknown>(text: string): T | null {
@@ -129,20 +136,21 @@ export function normalizeWhitespace(text: string): string {
 /** 压成一行并限长：超过 maxChars 时截到 maxChars-1 再补省略号 */
 export function oneLine(text: string, maxChars = 200): string {
   const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length <= maxChars ? flat : `${flat.slice(0, Math.max(0, maxChars - 1))}…`
+  if (flat.length <= maxChars) return flat
+  return `${flat.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
 /** 多行去重压行：用于要点列表；空行、空白行、重复行直接丢掉 */
 export function sentences(lines: readonly string[]): string[] {
   const seen = new Set<string>()
-  const result: string[] = []
+  const picked: string[] = []
   for (const line of lines) {
     const value = oneLine(line, 400)
-    if (!value || seen.has(value)) continue
+    if (value.length === 0 || seen.has(value)) continue
     seen.add(value)
-    result.push(value)
+    picked.push(value)
   }
-  return result
+  return picked
 }
 
 export function readString(value: unknown): string | null {

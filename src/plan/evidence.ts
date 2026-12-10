@@ -1,4 +1,4 @@
-// 证据协议（9.1.0 第四次全量重写）：容错解析 + 严格核验。
+// 证据协议（9.1.0 第五次全量重写）：容错解析 + 严格核验。
 //
 // 这个模块只做两件事：**把交卷文本解析成结构化报告**、**判断这份交卷合不合规**。
 // 真执行命令、真核文件是 exec/verify.ts 的事；这里绝不采信"我跑过了"这种自述。
@@ -17,7 +17,7 @@
 //   - 命令支持单行 `cmd | exit | output` 与多行 `cmd` / `exit` / `output`；
 //   - 产物支持目录、中文路径、空字节、可空指纹；散文行绝不当产物。
 //
-// 第四次重写保持对外行为与上一版完全一致：解析结果、错误文案、判定顺序都不动，
+// 第五次重写保持对外行为与上一版完全一致：解析结果、错误文案、判定顺序都不动，
 // 因为 exec 层、界面与测试都按这些可读原因展示"为什么不算交卷"。
 
 import type { Artifact, Check, CommandProof, Subtask, SubtaskReport } from '../core/types.js'
@@ -85,26 +85,32 @@ interface LocatedBlock {
   raw: string
 }
 
-// ————————————————————— 定位证据块 —————————————————————
+/** 用同一份源码新建扫描器：/g 正则的 lastIndex 绝不跨调用串味 */
+function scanner(pattern: RegExp): RegExp {
+  return new RegExp(pattern.source, pattern.flags)
+}
+
+// ————————————————————— 一、定位证据块 —————————————————————
 
 /** 最后一个完整块；没有完整块才退到最后一个残块（残块内容仍要过全部严格校验） */
 function locateBlock(text: string): LocatedBlock | null {
   const source = String(text ?? '')
+
   let complete: LocatedBlock | null = null
-  for (const match of source.matchAll(new RegExp(COMPLETE_BLOCK.source, COMPLETE_BLOCK.flags))) {
+  for (const match of source.matchAll(scanner(COMPLETE_BLOCK))) {
     complete = { nonce: match[1] ?? null, body: match[2] ?? '', raw: match[0] }
   }
   if (complete) return complete
 
   let open: LocatedBlock | null = null
-  for (const match of source.matchAll(new RegExp(OPEN_BLOCK.source, OPEN_BLOCK.flags))) {
+  for (const match of source.matchAll(scanner(OPEN_BLOCK))) {
     const start = match.index ?? 0
     open = { nonce: match[1] ?? null, body: source.slice(start + match[0].length), raw: source.slice(start) }
   }
   return open
 }
 
-// ————————————————————— 文本与路径清洗 —————————————————————
+// ————————————————————— 二、文本与路径清洗 —————————————————————
 
 function oneLine(text: string, maxChars: number): string {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -152,7 +158,7 @@ export function cleanPathRef(raw: string): string {
     .trim()
 }
 
-// ————————————————————— 分节 —————————————————————
+// ————————————————————— 三、按段头分节 —————————————————————
 
 interface Sections {
   status: string[]
@@ -200,7 +206,7 @@ function splitSections(body: string): Sections {
   return sections
 }
 
-// ————————————————————— 逐段解析 —————————————————————
+// ————————————————————— 四、逐段解析 —————————————————————
 
 function parseStatus(value: string): SubtaskReport['status'] | null {
   const text = value.toLowerCase()
@@ -221,7 +227,7 @@ interface AcceptanceHit {
  * 只认 A1/A2… 这种显式编号——没有编号的行不算回应了验收项。
  */
 function parseAcceptanceLines(lines: readonly string[]): Map<string, AcceptanceHit> {
-  const map = new Map<string, AcceptanceHit>()
+  const hits = new Map<string, AcceptanceHit>()
   const pattern = /^[-*•]?\s*(A\d+)\s*[:：]?\s*(pass|fail|unverified|通过|不通过|未验证|未回应)\s*(?:\|?\s*([\s\S]*))?$/i
   for (const rawLine of lines) {
     const match = pattern.exec(rawLine.trim())
@@ -229,9 +235,9 @@ function parseAcceptanceLines(lines: readonly string[]): Map<string, AcceptanceH
     const raw = (match[2] ?? '').toLowerCase()
     const result: Check['result'] =
       raw === 'pass' || raw === '通过' ? 'pass' : raw === 'unverified' || raw === '未验证' || raw === '未回应' ? 'unverified' : 'fail'
-    map.set(match[1].toUpperCase(), { result, evidence: (match[3] ?? '').trim() })
+    hits.set(match[1].toUpperCase(), { result, evidence: (match[3] ?? '').trim() })
   }
-  return map
+  return hits
 }
 
 /**
@@ -241,6 +247,7 @@ function parseAcceptanceLines(lines: readonly string[]): Map<string, AcceptanceH
  */
 function parseArtifacts(lines: readonly string[]): Artifact[] {
   const artifacts: Artifact[] = []
+
   for (const rawLine of lines) {
     const line = rawLine.trim()
     if (!line) continue
@@ -273,6 +280,7 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
         sha256 = /^[a-f0-9]{64}$/.test(digest) ? digest : null
       }
     }
+
     artifacts.push({ kind: /^https?:\/\//i.test(ref) ? 'url' : 'file', ref, bytes, sha256 })
   }
   return artifacts
@@ -296,6 +304,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
   const chunks: CommandChunk[] = []
   let current: CommandChunk | null = null
 
+  // 第一步：按行归拢成 chunk（cmd 开新块，exit/output 及其续行并进当前块）
   for (const rawLine of lines) {
     const line = rawLine.trim()
     if (!line) continue
@@ -324,6 +333,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
     else current.head = `${current.head} ${line}`.trim()
   }
 
+  // 第二步：把 chunk 展开成标准命令证据（单行 `| exit | output` 也在这里拆开）
   const commands: CommandProof[] = []
   for (const chunk of chunks) {
     const parts = chunk.head.split('|').map((part) => part.trim())
@@ -352,7 +362,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
   return commands
 }
 
-// ————————————————————— 合规判定 —————————————————————
+// ————————————————————— 五、合规判定 —————————————————————
 
 function looksPlaceholder(value: string): boolean {
   return PLACEHOLDER_VALUE.test(value.replace(/\s+/g, '')) || PLACEHOLDER_VALUE.test(value.trim())
@@ -394,7 +404,7 @@ function firstBadCheck(checks: readonly Check[]): string | null {
   return null
 }
 
-// ————————————————————— 对外入口 —————
+// ————————————————————— 六、对外入口 —————————————————————
 
 /**
  * 解析证据块。
@@ -417,7 +427,9 @@ export function parseEvidence(text: string, options: { nonce?: string | null; su
   }
 
   const sections = splitSections(block.body)
+  const bodyLines = block.body.split('\n')
 
+  // status / summary：各取第一行；空话或模板原文都算没写
   const statusRaw = (sections.status[0] ?? '').trim()
   if (!statusRaw) return invalid('证据块缺少 status（done / partial / blocked）', actual)
   const status = parseStatus(statusRaw)
@@ -428,8 +440,6 @@ export function parseEvidence(text: string, options: { nonce?: string | null; su
   if (looksPlaceholder(summary) || looksTemplateValue(summary)) {
     return invalid('summary 是空话或任务书示例原文，等于没写结论', actual)
   }
-
-  const bodyLines = block.body.split('\n')
 
   // 验收段：段头写了但一行都认不出 → 明说格式不对；段头漏写 → 兜底扫全文
   const hits = sections.acceptance.length > 0 ? parseAcceptanceLines(sections.acceptance) : parseAcceptanceLines(bodyLines)

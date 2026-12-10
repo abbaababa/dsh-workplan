@@ -1,4 +1,4 @@
-// 任务拆解（9.1.0 第四次全量重写：拆解顺手投"模型票"）。
+// 任务拆解（9.1.0 第五次全量重写：拆解顺手投"模型票"）。
 //
 // 四条路径，按"先省钱、后智能"排：
 //   ① explicit —— 用户自己给了编号清单：零模型调用，直接拆；
@@ -7,7 +7,7 @@
 //   ④ template —— 只有模型不可用/拆不动时才用领域模板兜底，并把原因写进 degradation。
 //
 // 本模块只回答"拆成几个、每个干什么"。定档（light/heavy/critical）仍由 service 统一做，
-// 但第四次重写多了一件事：**模型在拆解的同一次输出里顺手给出 effortHint（难度建议）**，
+// 但拆解顺手多了一件事：**模型在拆解的同一次输出里给出 effortHint（难度建议）**，
 // 这里负责把这张"模型票"读出来、校验干净、写进 Subtask.effortHint。
 // 为什么放在拆解里：模型已经读完整个任务，它顺口说一句"这步是重活"几乎不额外花钱；
 // 单独再调一次模型专门定档，既慢又贵，还会多一次失败点。
@@ -18,13 +18,16 @@
 //   - 合法 → 原样写进 Subtask.effortHint，由 service 的共识档（规则票 + 模型票 + 风险下限）去用。
 // 换句话说：这里**不决定**最终档位，只是把模型的意见如实登记。
 //
-// 9.0.0 的四个病根，这里从设计上根除（第四次重写继续保持）：
+// 9.0.0 的四个病根，这里从设计上根除（第五次重写继续保持）：
 //   1) 模型拆解被原子性检查误杀后"静默"退回模板 → 失败把原因交给调用方，
 //      调用方据此让模型自纠一次；模板兜底必须带 degradation，界面看得见。
 //   2) 依赖序号按"过滤前"的原始列表计，过滤后错位 → 先定最终顺序，建好
 //      "旧序号 → 新 id"映射再解析依赖；越界依赖直接报错，绝不猜。
 //   3) analysis 一律强制只读、交付物是文件也不许写 → 由"主产物是不是文件"决定读写。
 //   4) 超长清单/大纲静默截断丢内容 → 截断写进 notes，并由覆盖对账（coverageGaps）拦住漏项。
+//
+// 第五次重写只换内部组织与辅助函数名；拆解结果、提示词、失败文案、模板文字
+// 与上一版逐字一致（调用方、界面和测试都按这些文字核对）。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -91,10 +94,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** 取字符串字段：非字符串一律当"没有"，不猜不编 */
 function textOf(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+/** 取字符串数组：丢掉空串与超量项 */
 function textListOf(value: unknown, limit: number): string[] {
   if (!Array.isArray(value)) return []
   const result: string[] = []
@@ -102,7 +107,7 @@ function textListOf(value: unknown, limit: number): string[] {
     const text = textOf(item)
     if (!text) continue
     result.push(text)
-    if (result.length >= limit) break
+    if (result.length === limit) break
   }
   return result
 }
@@ -126,8 +131,8 @@ const KIND_SIGNALS: ReadonlyArray<{ kind: TaskKind; pattern: RegExp }> = [
 
 /** 数命中次数：每次都新建正则，避免 /g 的 lastIndex 在多次调用间串味 */
 function countMatches(text: string, pattern: RegExp): number {
-  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
   let count = 0
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
   for (const match of text.matchAll(new RegExp(pattern.source, flags))) {
     void match
     count += 1
@@ -140,6 +145,7 @@ export function detectTaskKind(text: string): TaskKind {
   let best: TaskKind = 'mixed'
   let bestScore = 0
   let tied = false
+
   for (const rule of KIND_SIGNALS) {
     const score = countMatches(value, rule.pattern)
     if (score === 0) continue
@@ -179,6 +185,7 @@ export function splitExplicitList(text: string): string[] {
     if (value) items.push(value)
   }
   if (items.length < 2) return []
+
   const hasAction = items.some((item) => LIST_ACTION.test(item))
   const hasPath = items.some((item) => LIST_PATH.test(item))
   // 整份"清单"既没有动作、也没有路径：它是约束条款，不是执行步骤
@@ -203,6 +210,7 @@ const OUTLINE_HEADINGS: readonly RegExp[] = [
 export function splitOutline(text: string): OutlineSection[] {
   const sections: OutlineSection[] = []
   let current: OutlineSection | null = null
+
   for (const line of normalizeTaskText(String(text ?? '')).split('\n')) {
     let headingText: string | undefined
     for (const pattern of OUTLINE_HEADINGS) {
@@ -219,6 +227,7 @@ export function splitOutline(text: string): OutlineSection[] {
     }
     if (current) current.body += `${line}\n`
   }
+
   if (current) sections.push(current)
   return sections.filter((section) => section.title.length > 0)
 }
@@ -227,7 +236,7 @@ export function splitOutline(text: string): OutlineSection[] {
 
 const FILE_EXT = 'ts|tsx|js|mjs|cjs|json|md|csv|xlsx|docx|pdf|html|py|txt|yml|yaml'
 const ABS_PATH = new RegExp(`(?:^|[\\s「『（(“"'])((?:\\/[\\w.\\-]+){2,}\\/[\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;：:）)」』”"'])`, 'i')
-const REL_PATH = new RegExp(`(?:^|[\\s「『（(“"'])((?:[\\w.\\-]+\\/){1,}[\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;：:）)」』”"'])`, 'i')
+const REL_PATH = new RegExp(`(?:^|[\\s「『（(“"'])((?:[\\w.\\-]+\\/){1,}[\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;:：）)」』”"'])`, 'i')
 const BARE_FILE = new RegExp(`(?:^|[\\s「『（(“"'])([\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;：:）)」』”"'])`, 'i')
 
 /** 只要句子里有"产出"动作，路径才算产物；否则路径多半是"要读的输入" */
@@ -352,7 +361,7 @@ function cloneDrafts(drafts: readonly SubtaskDraft[]): SubtaskDraft[] {
 /**
  * 领域模板：**只在模型不可用时**兜底。
  * 每条都必须自己通过原子性检查（有目标、有产物、有验收、不 large），否则兜底本身就是坏计划。
- * 第四次重写保持模板文字不变：兜底计划的质量不能因为"重写"而缩水。
+ * 第五次重写保持模板文字不变：兜底计划的质量不能因为"重写"而缩水。
  */
 export function templateDrafts(task: string, kind: TaskKind): SubtaskDraft[] {
   const hint = oneLineText(shortenPaths(task), 120)
@@ -705,24 +714,30 @@ function effortHintOf(value: unknown): ModelSubtask['effortHint'] | undefined {
   return { tier, confidence }
 }
 
+/** 依赖序号去重（重复指向同一上游只留一条） */
+function dependencyIndexesOf(value: unknown): number[] {
+  const indexes: number[] = []
+  if (!Array.isArray(value)) return indexes
+  for (const entry of value) {
+    const index = dependencyIndexOf(entry)
+    if (index === null) continue
+    if (!indexes.includes(index)) indexes.push(index)
+  }
+  return indexes
+}
+
 function readModelSubtasks(payload: unknown): ModelSubtask[] {
   const record = isRecord(payload) ? payload : {}
   const raw = Array.isArray(record.subtasks) ? record.subtasks : []
   const subtasks: ModelSubtask[] = []
+
   for (const item of raw.slice(0, MODEL_READ_LIMIT)) {
     if (!isRecord(item)) continue
     const title = textOf(item.title)
     const goal = textOf(item.goal)
     // 字段缺失/类型不对一律按"没有"处理（不猜、不编）
     if (!title || !goal) continue
-    const dependsOnIndexes: number[] = []
-    if (Array.isArray(item.dependsOn)) {
-      for (const entry of item.dependsOn) {
-        const index = dependencyIndexOf(entry)
-        if (index === null) continue
-        if (!dependsOnIndexes.includes(index)) dependsOnIndexes.push(index)
-      }
-    }
+
     const effortHint = effortHintOf(item.effortHint)
     const model: ModelSubtask = {
       title,
@@ -731,7 +746,7 @@ function readModelSubtasks(payload: unknown): ModelSubtask[] {
       deliverable: textOf(item.deliverable),
       acceptance: textListOf(item.acceptance, 10),
       quality: textListOf(item.quality, 6),
-      dependsOnIndexes,
+      dependsOnIndexes: dependencyIndexesOf(item.dependsOn),
       kind: kindOf(item.kind) ?? detectTaskKind(`${title} ${goal}`),
       readOnly: item.readOnly === true,
       workload: workloadOf(item.workload) ?? 'medium',
@@ -749,6 +764,8 @@ function isCatchAllDraft(model: ModelSubtask): boolean {
   return CATCH_ALL.test(`${model.title} ${model.goal}`)
 }
 
+// ————————————————————— 模型输出规范化 —————————————————————
+
 export interface NormalizedPlan {
   intent: string
   subtasks: Subtask[]
@@ -760,8 +777,8 @@ export interface NormalizedPlan {
  * 模型输出规范化：先按最终顺序建"旧序号 → 新 id"映射，再发 id，再校验依赖、原子性与覆盖。
  * 任何一步不通过都返回失败与**可读原因**：调用方拿这个原因让模型自纠一次。
  *
- * 第四次重写新增：把每个子任务的 effortHint（模型票）校验后原样带进 Subtask。
- * 这张票不参与本模块的任何判断（原子性/依赖/覆盖都只看任务内容），只是登记给 service。
+ * 模型票（effortHint）校验后原样带进 Subtask。这张票不参与本模块的任何判断
+ * （原子性/依赖/覆盖都只看任务内容），只是登记给 service。
  */
 export function normalizeModelPayload(payload: unknown, task: string): Result<NormalizedPlan, Failure> {
   const record = isRecord(payload) ? payload : {}
@@ -796,11 +813,13 @@ export function normalizeModelPayload(payload: unknown, task: string): Result<No
         return fail(failure('DECOMPOSE_INVALID', `依赖序号越界：T${index + 1} → ${dependency}（本轮共 ${models.length} 个子任务）`))
       }
     }
+
     const dependsOn: string[] = []
     for (const dependency of model.dependsOnIndexes) {
       const target = ids[dependency - 1]
       if (target !== undefined && target !== id && !dependsOn.includes(target)) dependsOn.push(target)
     }
+
     const deliverable = flatten(model.deliverable)
     // 主产物是文件 → 只读必然自相矛盾：按可写处理，并由原子性提示暴露出来
     const readOnly = isFileDeliverable(deliverable) ? false : model.readOnly
@@ -988,6 +1007,7 @@ function requirementCovered(requirement: string, compact: string): boolean {
 export function coverageGaps(task: string, subtasks: readonly Subtask[]): string[] {
   const requirements = requirementAtoms(task)
   if (requirements.length === 0 || subtasks.length === 0) return []
+
   const haystack = subtasks
     .map((subtask) =>
       [subtask.title, subtask.goal, subtask.deliverable, ...subtask.acceptance.map((item) => item.text), ...subtask.inputs, ...subtask.quality].join(
@@ -996,6 +1016,7 @@ export function coverageGaps(task: string, subtasks: readonly Subtask[]): string
     )
     .join(' ')
   const compact = haystack.replace(/[\s，。；：、,.;:!?！？（）()]/g, '')
+
   const gaps: string[] = []
   for (const requirement of requirements) {
     if (requirementCovered(requirement, compact)) continue

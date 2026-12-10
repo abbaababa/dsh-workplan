@@ -1,4 +1,4 @@
-// 向用户提问（选择题协议，9.1.0 第四次全量重写）。
+// 向用户提问（选择题协议，9.1.0 第五次全量重写）。
 //
 // 三条铁律（契约 1.2）：
 //   1. 问题与选项都由会话模型读完任务后生成；代码只在中性兜底里出现"通用问题"，
@@ -11,7 +11,7 @@
 // 解析纪律：JSON 只经 adapt/json.ts；字段类型不对按"没有"处理；解析不出就返回空数组，
 // 由上层决定重出一次或改用兜底问题，绝不生成"半个问题"。
 //
-// 第四次的写法：按"常量 → 收窄 → 解析 → 生成 → 提问卡 → 拼回"六段重排，
+// 第五次的组织方式：按"常量 → 收窄 → 解析 → 生成 → 提问卡 → 拼回"六段重排，
 // 每段只依赖上一段的纯数据，便于单段测试。导出名、卡片语义、选项文字、
 // 推荐项与多选行为全部与上一版一致。
 
@@ -32,7 +32,7 @@ export interface AskQuestion {
   multiSelect?: boolean
 }
 
-/* ── 1. 协议常量与提示词 ───────────────────────────────────────────── */
+/* ── 一、协议常量与提示词 ──────────────────────────────────────────── */
 
 export const MAX_QUESTIONS = 3
 export const MIN_OPTIONS = 2
@@ -69,7 +69,7 @@ export const QUESTIONS_INSTRUCTION = [
   '7) 没有选项的问题会被直接丢弃：不要输出只有 question 没有 options 的问题。',
 ].join('\n')
 
-/* ── 2. 问题文本与选项的收窄 ───────────────────────────────────────── */
+/* ── 二、问题文本与选项的收窄 ──────────────────────────────────────── */
 
 /** 空话问题：把"该问什么"又推回给用户 */
 const META_QUESTION =
@@ -159,12 +159,21 @@ export function isValidAskQuestion(value: unknown): value is AskQuestion {
   return normalizeAskQuestion(value) !== null
 }
 
-/* ── 3. 解析模型输出 ───────────────────────────────────────────────── */
+/* ── 三、解析模型输出 ──────────────────────────────────────────────── */
 
 /** 外壳候选键：{questions:[...]} / {qs:[...]} / {items:[...]} 都认 */
 const PAYLOAD_KEYS = ['questions', 'qs', 'items'] as const
 /** 先按两倍条数读进来，过滤后再截到 MAX_QUESTIONS，保证"坏一条不挤掉好一条" */
 const RAW_CANDIDATE_LIMIT = MAX_QUESTIONS * 2
+
+/** 从模型输出里挑出第一个"非空数组"当作候选（空 questions 不挡住非空 items） */
+function pickRawCandidates(record: Record<string, unknown>): unknown[] {
+  for (const key of PAYLOAD_KEYS) {
+    const candidate = record[key]
+    if (Array.isArray(candidate) && candidate.length > 0) return candidate
+  }
+  return []
+}
 
 /**
  * 解析模型输出：只接受"带选项"的问题对象；没有选项的问题直接丢弃（绝不代填假选项）。
@@ -174,17 +183,8 @@ export function parseQuestionsPayload(text: string, task = ''): AskQuestion[] {
   const record = parseJsonObject(text)
   if (!record) return []
 
-  // 三个候选键里取第一个"非空数组"，避免空 questions 挡住非空 items。
   // 旧版纯字符串数组会被 readObjectArray 过滤掉，于是"没有选项"的模型输出在这里自然被拒收。
-  let raw: unknown[] = []
-  for (const key of PAYLOAD_KEYS) {
-    const candidate = record[key]
-    if (Array.isArray(candidate) && candidate.length > 0) {
-      raw = candidate
-      break
-    }
-  }
-
+  const raw = pickRawCandidates(record)
   const taskText = String(task ?? '').trim()
   const accepted: AskQuestion[] = []
   const seen = new Set<string>()
@@ -201,7 +201,7 @@ export function parseQuestionsPayload(text: string, task = ''): AskQuestion[] {
   return accepted
 }
 
-/* ── 4. 生成问题（最多重出一次） ───────────────────────────────────── */
+/* ── 四、生成问题（最多重出一次） ──────────────────────────────────── */
 
 export interface GenerateQuestionsDeps {
   task: string
@@ -257,7 +257,7 @@ export async function generateQuestions(deps: GenerateQuestionsDeps): Promise<Ge
   return { questions: [], source: 'fallback' }
 }
 
-/* ── 5. 问卡片 ─────────────────────────────────────────────────────── */
+/* ── 五、问卡片 ────────────────────────────────────────────────────── */
 
 export interface AskDeps {
   ctx: DshContext
@@ -397,7 +397,7 @@ export async function askClarification(deps: AskDeps): Promise<AskOutcome> {
   }
 }
 
-/* ── 6. 答案拼回任务 ───────────────────────────────────────────────── */
+/* ── 六、答案拼回任务 ──────────────────────────────────────────────── */
 
 /** 补充确认块的分隔标题：固定文字，方便上层与用户一眼认出 */
 const SPLICE_HEADER = '【用户补充确认】'

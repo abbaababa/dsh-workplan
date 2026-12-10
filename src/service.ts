@@ -1,16 +1,24 @@
-// 总服务（9.1.0 第四次全量重写）：把判定/拆解/存储/执行/评审/账本接成一条线。
-// 唯一持有运行期状态的地方；工具层只做参数校验与格式化。
+// 总服务（9.1.0 第五次全量重写）：判定 / 拆解 / 定档 / 存储 / 执行 / 评审 / 记账，一条线接起来。
 //
-// 本版（rewrite4）的定档链路（docs/rewrite4-contract.md §1）：
-//   1. 拆解定稿后，逐个子任务取"共识档"（规则票 + 模型票 effortHint + 风险下限，向上取整）；
-//   2. 缺失建议的边界任务，批量问一次 low 档模型补 effortHint（失败只记备注，绝不阻断）；
-//   3. 用期望值选档（chooseTierByExpectedValue）：成功率 ≥ 质量目标 qualityMode 且花费最低，
-//      预算只决定"跑不跑"，绝不因此降档；唯一降档是用户显式省钱模式（关键档不降）；
-//   4. 写回 effortTier/effortConsensus/effortConfidence/effortCost/effortSource/effortReason；
-//   5. estimatedCost = 各子任务 effortCost 之和，超过预算 90% 只在备注里预警；
-//   6. 跑完按 (任务类型, 差距) 记账，校准只影响未来计划（由本次执行证明的真实成败决定）。
-// 其余不变：只认真人消息 + message.id 去重、先问再做硬闸门、答案融合、终态让位、取消贯穿、
-// 预算不足暂停询问、通知与看板。
+// 本轮只做等价重构：口径与第四次全量重写逐条一致（定档链路见 docs/rewrite4-contract.md §1），
+// 导出名、签名、提示词、备注文案、状态迁移一律不动；改的只是"这段实现怎么组织"。
+//
+// 定档链路（一个字都没改）：
+//   1. 拆解定稿后逐个子任务取共识档 = 规则票 + 模型票（effortHint）+ 风险下限，向上取整；
+//   2. 缺票且落在档位边界带的任务，批量问一次 low 档模型补票；失败只记备注，绝不阻断建计划；
+//   3. 期望值选档：成功率 ≥ 质量目标 qualityMode 且花费最低。预算只决定"跑不跑"，绝不降档；
+//      唯一允许的降档是用户显式省钱模式，且关键档不降；
+//   4. 六件套写回：effortTier / effortConsensus / effortConfidence / effortCost / effortSource / effortReason；
+//   5. estimatedCost = 各子任务 effortCost 之和；超过预算 90% 只在备注里预警；
+//   6. 跑完按 (任务类型, 实际档 − 共识档) 记账，只校准未来计划。
+//
+// 四条硬闸门：
+//   ① 只认真人消息（source.kind = 'user'）：message.id 去重 + 同一文案 30 分钟内去重；
+//   ② 规则闸门 + 语义闸门（模型判 discussion / confirmation / meta）+ 把握不足，三者任一命中都不建计划；
+//   ③ 用户要求"先问再做"时先问；答案按原问题顺序拼回任务原文，明确答复后不再二次提问；
+//   ④ 终态让位：done / cancelled 的计划不许再当"当前计划"，否则新任务会被当成补充吞掉。
+//
+// 本文件是唯一持有运行期状态的地方；工具层只做参数校验与格式化。
 
 import type { Agent, DshContext, ModelSelection, UserMessage } from './core/dsh-types.js'
 import { extractTextContent } from './core/dsh-types.js'
@@ -20,7 +28,7 @@ import { fail, ok } from './core/result.js'
 import type { Result } from './core/result.js'
 import { cleanTaskText, taskFingerprint } from './core/task-text.js'
 import { oneLine, safeJsonParse } from './core/text.js'
-import type { EffortMode, EffortTier, Plan, PlanState, QualityMode, Subtask, TriageResult } from './core/types.js'
+import type { EffortMode, EffortTier, Plan, PlanState, QualityMode, SessionEntry, Subtask, TriageResult } from './core/types.js'
 import { SCHEMA_VERSION } from './core/types.js'
 import { callModel, modelSelectionOf } from './adapt/llm.js'
 import type { ModelCallResult } from './adapt/llm.js'
@@ -32,6 +40,7 @@ import { createSubagentExecutor } from './exec/subagent.js'
 import { buildRepairBrief } from './exec/repair.js'
 import { buildSessionNotice, buildSubtaskBrief } from './plan/brief.js'
 import { decomposeLocal, needsModelPlanning, normalizeModelPayload, plannerPrompt, shortenPaths } from './plan/decompose.js'
+import type { DecomposeResult, DecomposeStrategy } from './plan/decompose.js'
 import {
   chooseTierByExpectedValue,
   complexityScore,
@@ -56,6 +65,8 @@ import { TriageCache } from './triage/cache.js'
 import { assessTask } from './triage/classify.js'
 import { isConfirmationText, isDiscussionOnly } from './triage/rules.js'
 import type { TaskAssessment } from './triage/classify.js'
+
+/* ── 一、对外类型（导出面与第四次重写逐字一致） ─────────────────────── */
 
 export interface WorkplanConfig {
   autoTrigger?: boolean
@@ -126,7 +137,9 @@ export interface UiPlanRow {
   legacy?: boolean
 }
 
-/** 质量目标只认三个值；写错配置一律回落默认（balanced） */
+/* ── 二、模块级常量与小工具 ──────────────────────────────────────────── */
+
+/** 质量目标只认三个值；写错配置一律回落默认（balanced）由调用方兜底 */
 export function readQualityMode(value: unknown): QualityMode | null {
   return value === 'quality' || value === 'balanced' || value === 'economy' ? value : null
 }
@@ -141,21 +154,77 @@ interface SchedulerEffortDeps {
   adaptiveEffort: boolean
 }
 
-/**
- * record.effortUsed（推理等级）→ 难度档：记账要的是"这次实际按哪一档花的钱"。
- * 映射口径由契约 §1.5 固定：low→light、high→heavy、max→critical。
- */
+/** 记账口径（契约 §1.5 固定）：record.effortUsed（推理等级）→ 这次实际按哪一档花的钱 */
+const USED_EFFORT_TO_TIER: Readonly<Record<string, EffortTier>> = {
+  low: 'light',
+  high: 'heavy',
+  max: 'critical',
+}
+
 export function tierFromEffortUsed(used: string | null | undefined): EffortTier | null {
-  if (used === 'low') return 'light'
-  if (used === 'high') return 'heavy'
-  if (used === 'max') return 'critical'
-  return null
+  if (!used) return null
+  return USED_EFFORT_TO_TIER[used] ?? null
 }
 
 /** 契约 §1.7：评审也分档——轻任务 low 够用，重/关键任务 high 足够（深度靠证据门禁，不靠长空话） */
 function judgeEffortFor(subtask: Subtask): ReasoningEffort {
   return tierOf(subtask) === 'light' ? 'low' : 'high'
 }
+
+/** 计划状态分档：还"活着"的状态（重启后要接回来） vs 终态（必须让位） */
+const TERMINAL_PLAN_STATES: ReadonlySet<PlanState> = new Set<PlanState>(['done', 'cancelled'])
+const RESUMABLE_PLAN_STATES: ReadonlySet<PlanState> = new Set<PlanState>(['draft', 'awaiting-confirm', 'ready', 'running', 'paused', 'blocked'])
+/** 子任务在途状态：宿主重启或用户暂停时，这些必须如实标成 skipped，不能永远挂在"在跑" */
+const IN_FLIGHT_SUBTASK_STATES: ReadonlySet<string> = new Set<string>(['running', 'judging', 'repairing'])
+
+function isInFlight(state: string): boolean {
+  return IN_FLIGHT_SUBTASK_STATES.has(state)
+}
+
+/** 状态推进：迁移表拒绝时按"直接置位"兜底（老计划 / 异常状态不许挡路） */
+function forcePlanState(plan: Plan, state: PlanState, note: string): void {
+  if (!setPlanState(plan, state, note).ok) plan.state = state
+}
+
+/** 模型回答的统一适配形态：会诊、提问、拆解、补票、评审都按这一种口子收 */
+type ModelAnswer = { ok: true; text: string } | { ok: false; error: Failure }
+
+interface ModelRequestOptions {
+  purpose: string
+  maxTokens?: number
+  timeoutMs?: number
+  expectJson?: boolean
+  signal?: AbortSignal | undefined
+  reasoningEffort?: ReasoningEffort
+}
+
+/** 触发载荷（与宿主 agent/pre-step 的字段一一对应，公开签名不变） */
+interface PreStepTriggerPayload {
+  agent?: Agent
+  messages?: readonly UserMessage[]
+  modelSelection?: Readonly<ModelSelection>
+  signal?: AbortSignal
+}
+
+/** 过闸之后的这一回合：谁、在哪个会话、说了什么（清洗后） */
+interface AdmittedTurn {
+  agent: Agent
+  sessionId: string
+  messageId: string | null
+  text: string
+}
+
+/** 一次模型拆解的全部产出（拆解定稿后不再回头改） */
+interface Decomposition {
+  subtasks: Subtask[]
+  strategy: DecomposeStrategy
+  intent: string
+  warnings: string[]
+  degradation: string | null
+  planningUsage: ModelCallResult | null
+}
+
+/* ── 三、真人消息的挑选与摘要校验 ────────────────────────────────────── */
 
 /** 取最后一条"真人"消息：来源标签必须是 user；缺标签时只接受不像信封的文本 */
 export function latestUserMessage(messages: readonly UserMessage[] | undefined): { id: string | null; text: string } | null {
@@ -182,19 +251,14 @@ function safeIntent(value: string, task: string): string {
   if (!clean) return oneLine(task, 60)
   const tokens = clean.match(/\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|\d+(?:\.\d+)?/g) ?? []
   const flatTask = task.replace(/\s+/g, '')
-  const bad = tokens.some((token) => !flatTask.includes(token.replace(/\s+/g, '')))
-  return bad ? oneLine(task, 60) : clean.slice(0, 80)
+  const invented = tokens.some((token) => !flatTask.includes(token.replace(/\s+/g, '')))
+  return invented ? oneLine(task, 60) : clean.slice(0, 80)
 }
 
-/** 一次定档所需的全部输入（拆解定稿后只算一次，执行期不再重算） */
-interface TieringInput {
-  subtasks: readonly Subtask[]
-  mode: EffortMode
-  qualityMode: QualityMode
-  policy: EffortPolicy
-  economy: boolean
-  stats: EffortStats
-}
+/** 短消息里这些只是寒暄，不能当成对计划的补充 */
+const PURE_SMALL_TALK = /^(你好|您好|谢谢|多谢|好的|ok|收到)[\s!！。.]*$/i
+
+/* ── 四、总服务 ──────────────────────────────────────────────────────── */
 
 export class WorkplanService {
   private readonly store: PlanStore
@@ -217,6 +281,7 @@ export class WorkplanService {
 
   // ————————————————————————— 启动恢复 —————————————————————————
 
+  /** 宿主重启 / 插件重载：在途子任务如实标 skipped，running 计划退回 paused，绝不假装还在跑 */
   private recoverInterrupted(): void {
     for (const row of this.store.list()) {
       if (row.legacy) continue
@@ -226,26 +291,23 @@ export class WorkplanService {
       let touched = false
       for (const subtask of plan.subtasks) {
         const record = plan.records[subtask.id]
-        if (record && (record.state === 'running' || record.state === 'judging' || record.state === 'repairing')) {
+        if (record && isInFlight(record.state)) {
           record.state = 'skipped'
           record.finishedAt = Date.now()
           touched = true
         }
       }
-      if (plan.state === 'running') {
-        const moved = setPlanState(plan, 'paused', '宿主重启或插件重载：上次执行被中断，已标记为暂停')
-        if (moved.ok) touched = true
+      if (plan.state === 'running' && setPlanState(plan, 'paused', '宿主重启或插件重载：上次执行被中断，已标记为暂停').ok) {
+        touched = true
       }
       if (touched) this.store.save(plan)
-      if (['draft', 'awaiting-confirm', 'ready', 'running', 'paused', 'blocked'].includes(plan.state)) {
-        this.active.set(plan.planId, plan)
-      }
+      if (RESUMABLE_PLAN_STATES.has(plan.state)) this.active.set(plan.planId, plan)
     }
   }
 
   // ————————————————————————— 会话状态 —————————————————————————
 
-  private sessionStateOf(sessionId: string): { handledMessageIds: string[]; currentPlanId: string | null; fingerprinedAt: Record<string, number>; updatedAt: number } {
+  private sessionEntry(sessionId: string): SessionEntry {
     const state = this.store.sessionState()
     return (
       state.sessions[sessionId] ?? {
@@ -257,7 +319,7 @@ export class WorkplanService {
     )
   }
 
-  private updateSession(sessionId: string, patch: (entry: ReturnType<WorkplanService['sessionStateOf']>) => void): void {
+  private mutateSession(sessionId: string, patch: (entry: SessionEntry) => void): void {
     const state = this.store.sessionState()
     const entry = state.sessions[sessionId] ?? { handledMessageIds: [], currentPlanId: null, fingerprinedAt: {}, updatedAt: 0 }
     patch(entry)
@@ -267,12 +329,13 @@ export class WorkplanService {
   }
 
   private hasHandled(sessionId: string, messageId: string): boolean {
-    return this.sessionStateOf(sessionId).handledMessageIds.includes(messageId)
+    return this.sessionEntry(sessionId).handledMessageIds.includes(messageId)
   }
 
+  /** 已处理消息记账：只留最近 200 条，文件不无限膨胀 */
   private markHandled(sessionId: string, messageId: string): void {
     if (!messageId) return
-    this.updateSession(sessionId, (entry) => {
+    this.mutateSession(sessionId, (entry) => {
       entry.handledMessageIds.push(messageId)
       if (entry.handledMessageIds.length > 200) entry.handledMessageIds.splice(0, entry.handledMessageIds.length - 200)
     })
@@ -280,18 +343,20 @@ export class WorkplanService {
 
   /** 只有"活着"的计划才算当前计划；done/cancelled 必须让位，否则新任务会被当成"补充"吞掉 */
   private currentPlanFor(sessionId: string): Plan | null {
-    const state = this.sessionStateOf(sessionId)
+    const state = this.sessionEntry(sessionId)
     if (state.currentPlanId) {
-      const inMemory = this.active.get(state.currentPlanId)
+      const registered = state.currentPlanId
+      const inMemory = this.active.get(registered)
       let candidate: Plan | null = inMemory ?? null
       if (!candidate) {
-        const loaded = this.store.load(state.currentPlanId)
+        const loaded = this.store.load(registered)
         candidate = loaded.ok ? loaded.value : null
       }
       if (candidate) {
-        if (candidate.state === 'done' || candidate.state === 'cancelled') {
-          this.updateSession(sessionId, (entry) => {
-            if (entry.currentPlanId === candidate?.planId) entry.currentPlanId = null
+        if (TERMINAL_PLAN_STATES.has(candidate.state)) {
+          const stale = candidate
+          this.mutateSession(sessionId, (entry) => {
+            if (entry.currentPlanId === stale.planId) entry.currentPlanId = null
           })
         } else {
           this.active.set(candidate.planId, candidate)
@@ -318,10 +383,10 @@ export class WorkplanService {
    * 一次文本调用。reasoningEffort 只改"这次用多深的脑子"，不改用户选的模型：
    * 模型选择是用户的账，推理等级是本插件按任务难度省的钱。
    */
-  private async callText(
+  private async invokeModel(
     selection: ModelSelection,
     prompt: string,
-    options: { maxTokens?: number; timeoutMs?: number; expectJson?: boolean; signal?: AbortSignal; purpose: string; reasoningEffort?: ReasoningEffort },
+    options: ModelRequestOptions,
   ): Promise<Result<ModelCallResult, Failure>> {
     const target: ModelSelection = options.reasoningEffort
       ? { ...selection, reasoningEffort: options.reasoningEffort }
@@ -338,32 +403,51 @@ export class WorkplanService {
     })
   }
 
+  /** Result → 会诊/提问模块要的 {ok,text} | {ok:false,error} 形态 */
+  private async answerFrom(selection: ModelSelection, prompt: string, options: ModelRequestOptions): Promise<ModelAnswer> {
+    const answer = await this.invokeModel(selection, prompt, options)
+    return answer.ok ? { ok: true, text: answer.value.text } : { ok: false, error: answer.error }
+  }
+
+  /** Result → 只要正文的成功形态（补票模块要的是 Result<string, Failure>） */
+  private async textFrom(selection: ModelSelection, prompt: string, options: ModelRequestOptions): Promise<Result<string, Failure>> {
+    const answer = await this.invokeModel(selection, prompt, options)
+    return answer.ok ? ok(answer.value.text) : fail(answer.error)
+  }
+
   // ————————————————————————— 档位策略 —————————————————————————
 
   /** 计划级策略：uniform 或全局关闭 → 不自适应；省钱模式只降一档且关键档不降 */
-  private policyFor(mode: EffortMode, economy: boolean): EffortPolicy {
+  private effortPolicyFor(mode: EffortMode, economy: boolean): EffortPolicy {
     return effortPolicyFor(this.config.adaptiveEffort !== false && mode !== 'uniform', economy, this.config.effortSmart !== false)
   }
 
   /** 执行期读计划里的模式（旧计划没有字段 → 按 adaptive，契约 §2） */
-  private policyForPlan(plan: Plan): EffortPolicy {
+  private effortPolicyOfPlan(plan: Plan): EffortPolicy {
     const mode: EffortMode = plan.effortMode === 'uniform' ? 'uniform' : 'adaptive'
     const economy = plan.economyMode !== undefined ? plan.economyMode === true : this.config.economyMode === true
-    return this.policyFor(mode, economy)
+    return this.effortPolicyFor(mode, economy)
   }
 
   /** 质量目标：入参 > 计划 > 插件配置 > 默认（balanced） */
-  private qualityModeFor(value?: QualityMode): QualityMode {
+  private qualityModeOf(value?: QualityMode): QualityMode {
     return readQualityMode(value) ?? readQualityMode(this.config.qualityMode) ?? DEFAULT_QUALITY_MODE
   }
 
   /**
-   * 逐个子任务定档（本版核心）：
-   *   hint = 拆解模型顺手给的建议 → 共识档（规则/模型/风险下限向上取整）
+   * 逐个子任务定档（本版核心，口径未动）：
+   *   hint = 拆解模型顺手给的建议 → 共识档（规则 / 模型 / 风险下限向上取整）
    *   → 期望值选档（成功率 ≥ 质量目标且花费最低）
    *   → 写回六件套：档位、共识档、把握、花费、来源、理由。
    */
-  private assignEffortTiers(input: TieringInput): void {
+  private settleTiers(input: {
+    subtasks: readonly Subtask[]
+    mode: EffortMode
+    qualityMode: QualityMode
+    policy: EffortPolicy
+    economy: boolean
+    stats: EffortStats
+  }): void {
     // uniform（A/B 对照）或全局关闭自适应：统一关键档，跳过期望值（契约 §1.3 最后一条）
     const uniform = input.mode === 'uniform' || !input.policy.enabled
     for (const subtask of input.subtasks) {
@@ -389,7 +473,7 @@ export class WorkplanService {
   // ————————————————————————— 难度记账 —————————————————————————
 
   /** 读历史记账（文件不存在 → 空档案）：校准只影响未来计划，不影响这次已经发生的事 */
-  private loadEffortStats(): EffortStats {
+  private readLedger(): EffortStats {
     try {
       return normalizeEffortStats(this.store.loadEffortStats())
     } catch (error) {
@@ -400,7 +484,7 @@ export class WorkplanService {
   }
 
   /** 写回记账档案（一次执行只写一次）；失败只告警：不许因为记账写不进去改变计划结果 */
-  private saveEffortStats(stats: EffortStats): void {
+  private writeLedger(stats: EffortStats): void {
     try {
       const saved = this.store.saveEffortStats(stats)
       if (!saved.ok) this.ctx.logger?.warn?.(`[workplan] 难度记账写入失败：${saved.error.publicMessage}`)
@@ -419,8 +503,8 @@ export class WorkplanService {
    * 键 = (任务类型, 实际档 − 共识档)，差距向上/向下都夹在 −2..+2。
    * 返回记账条数（0 表示这一轮没有可记的结果，就不写盘）。
    */
-  private recordEffortOutcomes(plan: Plan, beforeAttempts: ReadonlyMap<string, number>): number {
-    let stats = this.loadEffortStats()
+  private bookOutcomes(plan: Plan, beforeAttempts: ReadonlyMap<string, number>): number {
+    let stats = this.readLedger()
     let recorded = 0
     for (const subtask of plan.subtasks) {
       const record = plan.records[subtask.id]
@@ -434,16 +518,13 @@ export class WorkplanService {
       stats = recordOutcome(stats, subtask.kind, consensus, usedTier, success)
       recorded += 1
     }
-    if (recorded > 0) this.saveEffortStats(stats)
+    if (recorded > 0) this.writeLedger(stats)
     return recorded
   }
 
   // ————————————————————————— 自动触发 —————————————————————————
 
-  async onPreStep(
-    payload: { agent?: Agent; messages?: readonly UserMessage[]; modelSelection?: Readonly<ModelSelection>; signal?: AbortSignal },
-    next: () => Promise<unknown>,
-  ): Promise<unknown> {
+  async onPreStep(payload: PreStepTriggerPayload, next: () => Promise<unknown>): Promise<unknown> {
     try {
       await this.maybeAutoPlan(payload)
     } catch (error) {
@@ -453,129 +534,87 @@ export class WorkplanService {
     return next()
   }
 
-  private async maybeAutoPlan(payload: {
-    agent?: Agent
-    messages?: readonly UserMessage[]
-    modelSelection?: Readonly<ModelSelection>
-    signal?: AbortSignal
-  }): Promise<void> {
-    if (this.config.autoTrigger === false) return
+  /** 第一道闸：自动触发开关、来源会话、父子关系、真人消息 —— 任何一条不满足就什么都不做 */
+  private admitTurn(payload: PreStepTriggerPayload): AdmittedTurn | null {
+    if (this.config.autoTrigger === false) return null
     const agent = payload.agent
     const sessionId = agent?.session?.id
-    if (!agent || !sessionId) return
-    if (agent.session?.header?.parentSession || agent.session?.header?.origin === 'subagent') return
-
+    if (!agent || !sessionId) return null
+    if (agent.session?.header?.parentSession || agent.session?.header?.origin === 'subagent') return null
     const message = latestUserMessage(payload.messages)
-    if (!message?.text) return
-    const text = cleanTaskText(message.text).trim()
-    if (text.length < 4) {
-      // 极短消息正常跳过；但如果计划正"待确认"，短确认语（同意/好的）必须当作回答吸收
-      const waiting = this.currentPlanFor(sessionId)
-      if (waiting && waiting.state === 'awaiting-confirm' && isConfirmationText(text)) {
-        this.harvestConfirmation(waiting, text, agent)
-        this.markHandled(sessionId, message.id ?? '')
-      }
-      return
-    }
-    // 双保险：纯讨论/提问/确认不建计划（classify 里也有同一道闸）
-    if (isDiscussionOnly(text)) return
+    if (!message?.text) return null
+    return { agent, sessionId, messageId: message.id, text: cleanTaskText(message.text).trim() }
+  }
 
-    const seenKey = `${sessionId}::${message.id ?? text.slice(0, 32)}`
+  /** 极短消息：正常跳过；但计划正"待确认"时，短确认语（同意/好的）必须当作回答吸收 */
+  private absorbShortMessage(turn: AdmittedTurn): void {
+    const waiting = this.currentPlanFor(turn.sessionId)
+    if (waiting && waiting.state === 'awaiting-confirm' && isConfirmationText(turn.text)) {
+      this.harvestConfirmation(waiting, turn.text, turn.agent)
+      this.markHandled(turn.sessionId, turn.messageId ?? '')
+    }
+  }
+
+  /**
+   * 第二道闸：讨论/提问/确认的消息不建计划；同一条消息只处理一次；
+   * 已有活计划时，这条消息按"对计划的确认/补充"处理。
+   * 返回 true 表示可以继续走建计划流程。
+   */
+  private claimTurn(turn: AdmittedTurn): boolean {
+    if (isDiscussionOnly(turn.text)) return false
+    const seenKey = `${turn.sessionId}::${turn.messageId ?? turn.text.slice(0, 32)}`
     const now = Date.now()
-    if (this.seen.has(seenKey) && now - (this.seen.get(seenKey) ?? 0) < 30 * 60 * 1000) return
+    if (this.seen.has(seenKey) && now - (this.seen.get(seenKey) ?? 0) < 30 * 60 * 1000) return false
     this.seen.set(seenKey, now)
-    if (message.id && this.hasHandled(sessionId, message.id)) return
+    if (turn.messageId && this.hasHandled(turn.sessionId, turn.messageId)) return false
+    const livePlan = this.currentPlanFor(turn.sessionId)
+    if (!livePlan) return true
+    this.harvestConfirmation(livePlan, turn.text, turn.agent)
+    this.markHandled(turn.sessionId, turn.messageId ?? '')
+    return false
+  }
 
-    const livePlan = this.currentPlanFor(sessionId)
-    if (livePlan) {
-      this.harvestConfirmation(livePlan, text, agent)
-      this.markHandled(sessionId, message.id ?? '')
+  private async maybeAutoPlan(payload: PreStepTriggerPayload): Promise<void> {
+    const turn = this.admitTurn(payload)
+    if (!turn) return
+    if (turn.text.length < 4) {
+      this.absorbShortMessage(turn)
       return
     }
+    if (!this.claimTurn(turn)) return
 
-    const selection = this.selectionOf(agent, payload.modelSelection)
+    const selection = this.selectionOf(turn.agent, payload.modelSelection)
     if (!selection) return
 
-    const context = (this.recent.get(sessionId) ?? []).slice(-3).join('\n---\n')
-    this.pushRecent(sessionId, text)
-    const assessment = await assessTask(text, {
-      cache: this.cache,
-      modelKey: `${selection.provider}/${selection.model}`,
-      ...(context ? { context } : {}),
-      callModelHigh: async (prompt) => {
-        const answer = await this.callText(selection, prompt, {
-          maxTokens: 4_096,
-          timeoutMs: 40_000,
-          expectJson: true,
-          purpose: 'assess-second',
-          reasoningEffort: 'high',
-          ...(payload.signal ? { signal: payload.signal } : {}),
-        })
-        return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
-      },
-      callModel: async (prompt) => {
-        const answer = await this.callText(selection, prompt, {
-          maxTokens: 4_096,
-          timeoutMs: 40_000,
-          expectJson: true,
-          purpose: 'assess',
-          reasoningEffort: 'low',
-          ...(payload.signal ? { signal: payload.signal } : {}),
-        })
-        return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
-      },
-    })
+    const context = (this.recent.get(turn.sessionId) ?? []).slice(-3).join('\n---\n')
+    this.pushRecent(turn.sessionId, turn.text)
+    const assessment = await this.consult(turn.text, context, selection, payload.signal)
     this.cache.persist()
 
     // 语义意图：讨论/确认/插件讨论一律不建计划（模型判定，规则闸门之上再加一道）
-    if (assessment.intentKind && assessment.intentKind !== 'task') {
-      this.markHandled(sessionId, message.id ?? '')
-      return
-    }
-    if (assessment.intent.kind === 'meta' || assessment.intent.kind === 'ignore') {
-      this.markHandled(sessionId, message.id ?? '')
-      return
-    }
-    if (assessment.triage.kind === 'simple') {
-      this.markHandled(sessionId, message.id ?? '')
+    if (this.blockedByIntent(assessment)) {
+      this.markHandled(turn.sessionId, turn.messageId ?? '')
       return
     }
 
     let pendingQuestions: string[] = []
-    let finalText = text
+    let finalText = turn.text
     if (assessment.intent.kind === 'ask') {
-      let questions: AskQuestion[] = assessment.questions
-      if (questions.length === 0) {
-        const generated = await generateQuestions({
-          task: text,
-          callModel: async (prompt) => {
-            const answer = await this.callText(selection, prompt, {
-              maxTokens: 3_072,
-              timeoutMs: 40_000,
-              expectJson: true,
-              purpose: 'questions',
-              reasoningEffort: 'low',
-              ...(payload.signal ? { signal: payload.signal } : {}),
-            })
-            return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
-          },
-        })
-        questions = generated.questions
-      }
-      if (questions.length === 0) questions = toAskQuestions(assessAmbiguity(text).questions)
+      const questions = await this.collectQuestions(turn.text, assessment, selection, payload.signal)
       pendingQuestions = questions.map((item) => item.question)
 
       const asked = await askClarification({
         ctx: this.ctx,
-        agent,
+        agent: turn.agent,
         questions,
         ...(payload.signal ? { signal: payload.signal } : {}),
       })
       if (!asked.ok) {
+        // 提问卡片这条路走不通：照样建计划，但停在待确认，把问题留给对话回答
         const created = await this.planTask({
-          sessionId,
-          agent,
-          task: text,
+          sessionId: turn.sessionId,
+          agent: turn.agent,
+          task: turn.text,
           mode: 'auto',
           assessment: {
             triage: assessment.triage,
@@ -584,19 +623,19 @@ export class WorkplanService {
             source: assessment.source,
           },
           pendingQuestions,
-          sourceMessageId: message.id,
+          sourceMessageId: turn.messageId,
           selection,
         })
-        if (created.ok && created.value.plan) this.markHandled(sessionId, message.id ?? '')
+        if (created.ok && created.value.plan) this.markHandled(turn.sessionId, turn.messageId ?? '')
         return
       }
-      finalText = spliceAnswers(text, questions, asked.answers)
+      finalText = spliceAnswers(turn.text, questions, asked.answers)
       pendingQuestions = []
     }
 
     const created = await this.planTask({
-      sessionId,
-      agent,
+      sessionId: turn.sessionId,
+      agent: turn.agent,
       task: finalText,
       mode: 'auto',
       assessment: {
@@ -606,10 +645,10 @@ export class WorkplanService {
         source: assessment.source,
       },
       pendingQuestions,
-      sourceMessageId: message.id,
+      sourceMessageId: turn.messageId,
       selection,
     })
-    this.markHandled(sessionId, message.id ?? '')
+    this.markHandled(turn.sessionId, turn.messageId ?? '')
     if (!created.ok || !created.value.plan) return
 
     const plan = created.value.plan
@@ -620,7 +659,70 @@ export class WorkplanService {
     }
     addNote(plan, '已自动开始执行（可用 dsh_workplan_control hold 暂停）')
     this.store.save(plan)
-    void this.runPlanFor({ sessionId, planId: plan.planId, agent, mode: 'async' })
+    void this.runPlanFor({ sessionId: turn.sessionId, planId: plan.planId, agent: turn.agent, mode: 'async' })
+  }
+
+  /** 语义判定是否会拦下这条消息：模型说不是任务、意图是 meta/ignore、或难易判成 simple */
+  private blockedByIntent(assessment: TaskAssessment): boolean {
+    if (assessment.intentKind && assessment.intentKind !== 'task') return true
+    if (assessment.intent.kind === 'meta' || assessment.intent.kind === 'ignore') return true
+    return assessment.triage.kind === 'simple'
+  }
+
+  /** 会诊：一次 low 档调用；把握不足时由 assessTask 自己发起 callModelHigh 二次研判（高档） */
+  private async consult(
+    text: string,
+    context: string,
+    selection: ModelSelection,
+    signal: AbortSignal | undefined,
+  ): Promise<TaskAssessment> {
+    return assessTask(text, {
+      cache: this.cache,
+      modelKey: `${selection.provider}/${selection.model}`,
+      ...(context ? { context } : {}),
+      callModelHigh: (prompt) =>
+        this.answerFrom(selection, prompt, {
+          maxTokens: 4_096,
+          timeoutMs: 40_000,
+          expectJson: true,
+          purpose: 'assess-second',
+          reasoningEffort: 'high',
+          signal,
+        }),
+      callModel: (prompt) =>
+        this.answerFrom(selection, prompt, {
+          maxTokens: 4_096,
+          timeoutMs: 40_000,
+          expectJson: true,
+          purpose: 'assess',
+          reasoningEffort: 'low',
+          signal,
+        }),
+    })
+  }
+
+  /** 问题清单：优先用会诊给的；没有就让模型生成；再没有就用本地歧义分析兜底 */
+  private async collectQuestions(
+    text: string,
+    assessment: TaskAssessment,
+    selection: ModelSelection,
+    signal: AbortSignal | undefined,
+  ): Promise<AskQuestion[]> {
+    if (assessment.questions.length > 0) return assessment.questions
+    const generated = await generateQuestions({
+      task: text,
+      callModel: (prompt) =>
+        this.answerFrom(selection, prompt, {
+          maxTokens: 3_072,
+          timeoutMs: 40_000,
+          expectJson: true,
+          purpose: 'questions',
+          reasoningEffort: 'low',
+          signal,
+        }),
+    })
+    if (generated.questions.length > 0) return generated.questions
+    return toAskQuestions(assessAmbiguity(text).questions)
   }
 
   // ————————————————————————— 吸收用户确认 —————————————————————————
@@ -633,7 +735,7 @@ export class WorkplanService {
   private harvestConfirmation(plan: Plan, text: string, agent: Agent): void {
     const clean = text.trim()
     if (!clean || clean.length > 400) return
-    if (plan.state === 'done' || plan.state === 'cancelled') return
+    if (TERMINAL_PLAN_STATES.has(plan.state)) return
     if (plan.task.includes(clean)) return
 
     if (plan.pendingQuestions.length > 0) {
@@ -641,8 +743,7 @@ export class WorkplanService {
       plan.task = spliceAnswers(plan.task, questions, [clean])
       plan.taskSummary = oneLine(plan.task, 200)
       plan.pendingQuestions = []
-      const moved = setPlanState(plan, 'ready', '用户已确认，问题清单清空')
-      if (!moved.ok) plan.state = 'ready'
+      forcePlanState(plan, 'ready', '用户已确认，问题清单清空')
       refreshReady(plan)
       addNote(plan, `已吸收用户确认：${oneLine(clean, 80)}`)
       this.store.save(plan)
@@ -658,7 +759,7 @@ export class WorkplanService {
       return
     }
 
-    if (clean.length <= 200 && !/^(你好|您好|谢谢|多谢|好的|ok|收到)[\s!！。.]*$/i.test(clean)) {
+    if (clean.length <= 200 && !PURE_SMALL_TALK.test(clean)) {
       plan.task = `${plan.task}\n\n【用户补充确认·追加】\n${clean}`
       plan.taskSummary = oneLine(plan.task, 200)
       addNote(plan, `已吸收用户补充：${oneLine(clean, 80)}`)
@@ -691,71 +792,168 @@ export class WorkplanService {
     const mode = input.mode ?? 'auto'
     const fingerprint = taskFingerprint(text)
 
-    const liveRows = this.store.liveForSession(input.sessionId)
-    for (const row of liveRows) {
-      const loaded = this.store.load(row.planId)
-      if (!loaded.ok) continue
-      if (loaded.value.fingerprint === fingerprint) {
-        this.active.set(loaded.value.planId, loaded.value)
-        return ok({
-          decision: 'plan',
-          triage: loaded.value.triage,
-          plan: loaded.value,
-          strategy: 'existing',
-          note: `同一任务已有活计划 ${loaded.value.planId}，不重复建`,
-        })
-      }
-    }
+    const existing = this.findSameLivePlan(input.sessionId, fingerprint)
+    if (existing) return ok(existing)
 
     // 档位/质量目标/省钱模式在建计划时定死，后面拆解/定档/执行都读这一份（预算永远不改档）
     const effortMode: EffortMode = input.effortMode === 'uniform' ? 'uniform' : 'adaptive'
     const economyMode = input.economyMode !== undefined ? input.economyMode === true : this.config.economyMode === true
-    const qualityMode = this.qualityModeFor(input.qualityMode)
-    const effortPolicy = this.policyFor(effortMode, economyMode)
+    const qualityMode = this.qualityModeOf(input.qualityMode)
+    const effortPolicy = this.effortPolicyFor(effortMode, economyMode)
 
     const selection = input.selection ?? this.selectionOf(input.agent)
-    const assessment =
-      input.assessment ??
-      (mode === 'force'
-        ? ({
-            triage: { kind: 'complex', confidence: 1, reason: '用户要求直接建计划', source: 'explicit' },
-            intent: { kind: 'clear', questions: [], reason: '强制建计划', source: 'fallback' },
-            questions: [],
-            source: 'rule',
-          } satisfies TaskAssessment)
-        : await assessTask(text, {
-            cache: this.cache,
-            modelKey: selection ? `${selection.provider}/${selection.model}` : 'unknown',
-            ...(selection
-              ? {
-                  callModel: async (prompt: string) => {
-                    const answer = await this.callText(selection, prompt, {
-                      maxTokens: 4_096,
-                      timeoutMs: 40_000,
-                      expectJson: true,
-                      purpose: 'assess',
-                      reasoningEffort: 'low',
-                    })
-                    return answer.ok ? { ok: true as const, text: answer.value.text } : { ok: false as const, error: answer.error }
-                  },
-                }
-              : {}),
-          }))
+    const assessment = input.assessment ?? (await this.assessForPlan(text, mode, selection))
 
     if (mode !== 'force' && assessment.triage.kind === 'simple') {
       return ok({ decision: 'skip', triage: assessment.triage, plan: null, strategy: 'none', note: '简单任务：插件不参与执行' })
     }
 
     const local = decomposeLocal(text)
+    const decomposition = await this.decomposeTask(text, local, selection)
+
+    // 拆解定稿 → （可选）边界任务补模型票 → 逐个子任务期望值选档
+    const effortNotes: string[] = []
+    if (effortMode !== 'uniform' && effortPolicy.enabled && effortPolicy.smart && selection) {
+      effortNotes.push(...(await this.refineBorderline(decomposition.subtasks, effortPolicy, selection)))
+    }
+    this.settleTiers({
+      subtasks: decomposition.subtasks,
+      mode: effortMode,
+      qualityMode,
+      policy: effortPolicy,
+      economy: economyMode,
+      stats: this.readLedger(),
+    })
+    // 计划花费 = 每个子任务期望值选档给出的花费之和（不另算一套口径）
+    const estimatedCost = decomposition.subtasks.reduce((sum, item) => sum + (item.effortCost ?? 0), 0)
+
+    // 档位模式、质量目标与预估花费随计划一起落档（createPlan 负责默认值与校验，单一事实来源）
+    const plan = createPlan({
+      task: text,
+      intent: decomposition.intent,
+      taskSummary: oneLine(cleanTaskText(text), 200),
+      subtasks: decomposition.subtasks,
+      triage: assessment.triage,
+      sessionId: input.sessionId,
+      sourceMessageId: input.sourceMessageId ?? null,
+      fingerprint,
+      cwd: this.resolveCwd(input.agent),
+      pendingQuestions: input.pendingQuestions ?? [],
+      degradation: decomposition.degradation,
+      effortMode,
+      qualityMode,
+      economyMode,
+      estimatedCost,
+      ...(this.config.maxTokens ? { budget: { maxTokens: Math.max(2_000, this.config.maxTokens) } } : {}),
+    })
+
+    if (decomposition.planningUsage) {
+      addUsage(plan, {
+        requests: decomposition.planningUsage.requests,
+        inputTokens: decomposition.planningUsage.usage.inputTokens,
+        outputTokens: decomposition.planningUsage.usage.outputTokens,
+        cacheReadTokens: decomposition.planningUsage.usage.cacheReadTokens,
+        cacheWriteTokens: decomposition.planningUsage.usage.cacheWriteTokens,
+      })
+    }
+    addNote(plan, `拆解策略：${decomposition.strategy}；子任务 ${decomposition.subtasks.length} 个`)
+    addNote(plan, effortLineForPlan(decomposition.subtasks))
+    for (const note of effortNotes) addNote(plan, note)
+    for (const note of local.notes) addNote(plan, note)
+    for (const warning of decomposition.warnings) addNote(plan, warning)
+    for (const note of assessAmbiguity(text).notes) addNote(plan, note)
+    // 只预警、不降档：钱不够就跑到那一步暂停问用户（契约 §1.7）
+    const overBudgetAt = Math.floor(plan.budget.maxTokens * 0.9)
+    if (estimatedCost > overBudgetAt) {
+      addNote(plan, `预计花费 ${estimatedCost} 超过预算 90%，可能中途暂停`)
+    }
+    if (plan.pendingQuestions.length > 0) {
+      forcePlanState(plan, 'awaiting-confirm', `等待用户确认 ${plan.pendingQuestions.length} 个问题`)
+    } else {
+      forcePlanState(plan, 'ready', '计划已就绪')
+    }
+    this.store.save(plan)
+    this.active.set(plan.planId, plan)
+    this.mutateSession(input.sessionId, (entry) => {
+      entry.currentPlanId = plan.planId
+    })
+    this.store.appendEvent(plan.planId, {
+      kind: 'plan-created',
+      strategy: decomposition.strategy,
+      triage: assessment.triage.kind,
+      degradation: decomposition.degradation,
+      effortMode,
+      economyMode,
+      qualityMode,
+      estimatedCost,
+    })
+
+    return ok({
+      decision: 'plan',
+      triage: assessment.triage,
+      plan,
+      strategy: decomposition.strategy,
+      note: `已建计划 ${plan.planId}，共 ${plan.subtasks.length} 个子任务`,
+    })
+  }
+
+  /** 同一任务已有活计划 → 直接复用，不重复建（返回的 decision 交给调用方原样回传） */
+  private findSameLivePlan(sessionId: string, fingerprint: string): PlanDecision | null {
+    for (const row of this.store.liveForSession(sessionId)) {
+      const loaded = this.store.load(row.planId)
+      if (!loaded.ok) continue
+      if (loaded.value.fingerprint !== fingerprint) continue
+      this.active.set(loaded.value.planId, loaded.value)
+      return {
+        decision: 'plan',
+        triage: loaded.value.triage,
+        plan: loaded.value,
+        strategy: 'existing',
+        note: `同一任务已有活计划 ${loaded.value.planId}，不重复建`,
+      }
+    }
+    return null
+  }
+
+  /** 会诊兜底：force 模式不花调用直接给"复杂"；其余模式走规则+模型会诊 */
+  private async assessForPlan(text: string, mode: 'auto' | 'force', selection: ModelSelection | null): Promise<TaskAssessment> {
+    if (mode === 'force') {
+      return {
+        triage: { kind: 'complex', confidence: 1, reason: '用户要求直接建计划', source: 'explicit' },
+        intent: { kind: 'clear', questions: [], reason: '强制建计划', source: 'fallback' },
+        questions: [],
+        source: 'rule',
+      }
+    }
+    return assessTask(text, {
+      cache: this.cache,
+      modelKey: selection ? `${selection.provider}/${selection.model}` : 'unknown',
+      ...(selection
+        ? {
+            callModel: (prompt: string) =>
+              this.answerFrom(selection, prompt, {
+                maxTokens: 4_096,
+                timeoutMs: 40_000,
+                expectJson: true,
+                purpose: 'assess',
+                reasoningEffort: 'low',
+              }),
+          }
+        : {}),
+    })
+  }
+
+  /** 拆解定稿：模型优先（一次重试），失败退回本地规则；两种路径的降级说明逐字保留 */
+  private async decomposeTask(text: string, local: DecomposeResult, selection: ModelSelection | null): Promise<Decomposition> {
     let subtasks: Subtask[] = [...local.subtasks]
-    let strategy = local.strategy
+    let strategy: DecomposeStrategy = local.strategy
     let intent = shortenPaths(text.replace(/\s+/g, ' ')).slice(0, 60)
     let degradation: string | null = null
     let warnings: string[] = []
     let planningUsage: ModelCallResult | null = null
 
     if (selection && needsModelPlanning(text, local)) {
-      const answer = await this.callText(selection, plannerPrompt(text), {
+      const answer = await this.invokeModel(selection, plannerPrompt(text), {
         maxTokens: 6_144,
         timeoutMs: this.config.plannerTimeoutMs ?? 60_000,
         expectJson: true,
@@ -766,7 +964,7 @@ export class WorkplanService {
         planningUsage = answer.value
         let normalized = normalizeModelPayload(safeJsonParse(answer.value.text), text)
         if (!normalized.ok) {
-          const retry = await this.callText(selection, plannerPrompt(text, normalized.error.message), {
+          const retry = await this.invokeModel(selection, plannerPrompt(text, normalized.error.message), {
             maxTokens: 6_144,
             timeoutMs: this.config.plannerTimeoutMs ?? 60_000,
             expectJson: true,
@@ -790,112 +988,30 @@ export class WorkplanService {
     }
 
     if (strategy !== 'model' && degradation === null) degradation = local.degradation
+    return { subtasks, strategy, intent, warnings, degradation, planningUsage }
+  }
 
-    // 拆解定稿 → （可选）边界任务补模型票 → 逐个子任务期望值选档
-    const effortNotes: string[] = []
-    if (effortMode !== 'uniform' && effortPolicy.enabled && effortPolicy.smart && selection) {
-      // 只补"没有模型票、且落在档位边界带"的任务：一次调用、low 档，失败只记备注。
-      // 传的是同一批子任务对象（只是筛掉已有票的），所以补票直接写回原对象，不会覆盖拆解给的票。
-      const needHint = subtasks.filter((item) => !item.effortHint && isBorderline(complexityScore(item).score, effortPolicy))
-      if (needHint.length > 0) {
-        const refined = await refineEfforts(needHint, {
-          policy: effortPolicy,
-          callModel: async (prompt: string) => {
-            const answer = await this.callText(selection, prompt, {
-              maxTokens: 1_024,
-              timeoutMs: 20_000,
-              expectJson: true,
-              purpose: 'refine-effort',
-              reasoningEffort: 'low',
-            })
-            return answer.ok ? ok(answer.value.text) : fail(answer.error)
-          },
-        })
-        if (refined.error) effortNotes.push(`边界定档未生效（${refined.error.publicMessage}），已保持规则档`)
-        else if (refined.refined > 0) effortNotes.push(`边界任务由模型定档 ${refined.refined} 个`)
-      }
-    }
-    this.assignEffortTiers({
-      subtasks,
-      mode: effortMode,
-      qualityMode,
-      policy: effortPolicy,
-      economy: economyMode,
-      stats: this.loadEffortStats(),
+  /**
+   * 边界补票：只补"没有模型票、且落在档位边界带"的任务；一次调用、low 档，失败只记备注。
+   * 传的是同一批子任务对象（只是筛掉已有票的），所以补票直接写回原对象，不会覆盖拆解给的票。
+   */
+  private async refineBorderline(subtasks: Subtask[], policy: EffortPolicy, selection: ModelSelection): Promise<string[]> {
+    const needHint = subtasks.filter((item) => !item.effortHint && isBorderline(complexityScore(item).score, policy))
+    if (needHint.length === 0) return []
+    const refined = await refineEfforts(needHint, {
+      policy,
+      callModel: (prompt: string) =>
+        this.textFrom(selection, prompt, {
+          maxTokens: 1_024,
+          timeoutMs: 20_000,
+          expectJson: true,
+          purpose: 'refine-effort',
+          reasoningEffort: 'low',
+        }),
     })
-    // 计划花费 = 每个子任务期望值选档给出的花费之和（不另算一套口径）
-    const estimatedCost = subtasks.reduce((sum, item) => sum + (item.effortCost ?? 0), 0)
-
-    // 档位模式、质量目标与预估花费随计划一起落档（createPlan 负责默认值与校验，单一事实来源）
-    const plan = createPlan({
-      task: text,
-      intent,
-      taskSummary: oneLine(cleanTaskText(text), 200),
-      subtasks,
-      triage: assessment.triage,
-      sessionId: input.sessionId,
-      sourceMessageId: input.sourceMessageId ?? null,
-      fingerprint,
-      cwd: this.resolveCwd(input.agent),
-      pendingQuestions: input.pendingQuestions ?? [],
-      degradation,
-      effortMode,
-      qualityMode,
-      economyMode,
-      estimatedCost,
-      ...(this.config.maxTokens ? { budget: { maxTokens: Math.max(2_000, this.config.maxTokens) } } : {}),
-    })
-
-    if (planningUsage) {
-      addUsage(plan, {
-        requests: planningUsage.requests,
-        inputTokens: planningUsage.usage.inputTokens,
-        outputTokens: planningUsage.usage.outputTokens,
-        cacheReadTokens: planningUsage.usage.cacheReadTokens,
-        cacheWriteTokens: planningUsage.usage.cacheWriteTokens,
-      })
-    }
-    addNote(plan, `拆解策略：${strategy}；子任务 ${subtasks.length} 个`)
-    addNote(plan, effortLineForPlan(subtasks))
-    for (const note of effortNotes) addNote(plan, note)
-    for (const note of local.notes) addNote(plan, note)
-    for (const warning of warnings) addNote(plan, warning)
-    for (const note of assessAmbiguity(text).notes) addNote(plan, note)
-    // 只预警、不降档：钱不够就跑到那一步暂停问用户（契约 §1.7）
-    const overBudgetAt = Math.floor(plan.budget.maxTokens * 0.9)
-    if (estimatedCost > overBudgetAt) {
-      addNote(plan, `预计花费 ${estimatedCost} 超过预算 90%，可能中途暂停`)
-    }
-    if (plan.pendingQuestions.length > 0) {
-      const moved = setPlanState(plan, 'awaiting-confirm', `等待用户确认 ${plan.pendingQuestions.length} 个问题`)
-      if (!moved.ok) plan.state = 'awaiting-confirm'
-    } else {
-      const moved = setPlanState(plan, 'ready', '计划已就绪')
-      if (!moved.ok) plan.state = 'ready'
-    }
-    this.store.save(plan)
-    this.active.set(plan.planId, plan)
-    this.updateSession(input.sessionId, (entry) => {
-      entry.currentPlanId = plan.planId
-    })
-    this.store.appendEvent(plan.planId, {
-      kind: 'plan-created',
-      strategy,
-      triage: assessment.triage.kind,
-      degradation,
-      effortMode,
-      economyMode,
-      qualityMode,
-      estimatedCost,
-    })
-
-    return ok({
-      decision: 'plan',
-      triage: assessment.triage,
-      plan,
-      strategy,
-      note: `已建计划 ${plan.planId}，共 ${plan.subtasks.length} 个子任务`,
-    })
+    if (refined.error) return [`边界定档未生效（${refined.error.publicMessage}），已保持规则档`]
+    if (refined.refined > 0) return [`边界任务由模型定档 ${refined.refined} 个`]
+    return []
   }
 
   private pushRecent(sessionId: string, text: string): void {
@@ -938,7 +1054,8 @@ export class WorkplanService {
 
   // ————————————————————————— 执行 —————————————————————————
 
-  private buildJudge(plan: Plan, agent: Agent | undefined, selection: ModelSelection | null, effortPolicy: EffortPolicy): JudgeFn {
+  /** 评审闭包：机器核验事实 + 子任务 + 交卷声明进评审，调用用量记进计划账本 */
+  private buildJudge(plan: Plan, selection: ModelSelection | null): JudgeFn {
     const ledger = new Ledger(plan)
     return async (subtask, report, verify) => {
       if (!selection) {
@@ -947,7 +1064,7 @@ export class WorkplanService {
       const effort = judgeEffortFor(subtask)
       return judgeReport(
         async (prompt) => {
-          const answer = await this.callText(selection, prompt, {
+          const answer = await this.invokeModel(selection, prompt, {
             maxTokens: 4_096,
             timeoutMs: 60_000,
             expectJson: true,
@@ -970,6 +1087,7 @@ export class WorkplanService {
     }
   }
 
+  /** 子任务任务书：上游已完成的小结 + 本轮缺口（返修时只补缺口） */
   private buildBrief(plan: Plan): (subtask: Subtask, gaps: readonly string[]) => string {
     return (subtask, gaps) => {
       const upstream = plan.subtasks
@@ -995,16 +1113,14 @@ export class WorkplanService {
     const resolved = this.resolvePlan(input.sessionId, input.planId)
     if (!resolved.ok) return fail(resolved.error)
     const plan = resolved.value
+
     if (plan.state === 'cancelled') return fail(failure('PLAN_STATE_INVALID', '计划已取消'))
     if (plan.state === 'awaiting-confirm') {
       return fail(failure('PLAN_NOT_READY', '计划还在等待用户确认', { detail: { questions: plan.pendingQuestions } }))
     }
-    if (plan.state === 'done') {
-      const progress = planProgress(plan)
-      return ok({ state: plan.state, done: progress.done, total: progress.total, blocked: [], summary: summarizePlan(plan), usage: plan.usage })
-    }
-    const existing = this.running.get(plan.planId)
-    if (existing) return existing
+    if (plan.state === 'done') return ok(this.doneResult(plan))
+    const inFlight = this.running.get(plan.planId)
+    if (inFlight) return inFlight
 
     if (!plan.cwd) {
       plan.cwd = this.resolveCwd(input.agent)
@@ -1014,7 +1130,7 @@ export class WorkplanService {
     if (!selection) return fail(failure('MODEL_UNAVAILABLE', '当前会话没有可用的模型选择，无法执行计划'))
 
     // 执行期档位策略：旧计划没有字段按 adaptive；预算从不改档（只决定跑不跑）
-    const effortPolicy = this.policyForPlan(plan)
+    const effortPolicy = this.effortPolicyOfPlan(plan)
     const effortDeps: SchedulerEffortDeps = { effortPolicy, adaptiveEffort: effortPolicy.enabled }
 
     const ledger = new Ledger(plan)
@@ -1041,53 +1157,22 @@ export class WorkplanService {
     // 记账基线：本轮开跑前每个子任务被派过几次活（用来区分"这一轮做的"和"上一轮做完的"）
     const beforeAttempts = new Map<string, number>(plan.subtasks.map((subtask) => [subtask.id, plan.records[subtask.id]?.attempts ?? 0]))
 
-    const work = (async (): Promise<Result<RunResult, Failure>> => {
-      const outcome = await runPlan(
-        plan,
-        {
-          executor,
-          judge: this.buildJudge(plan, input.agent, selection, effortPolicy),
-          verifyContext: { cwd: plan.cwd ?? this.resolveCwd(input.agent), signal: controller.signal, ignorePaths: [this.store.dir] },
-          persist: (item) => {
-            this.store.save(item)
-          },
-          ledger,
-          concurrency: this.config.maxConcurrency ?? 2,
-          maxRepairs: this.config.maxRepairs ?? 1,
-          buildBrief: this.buildBrief(plan),
-          ...effortDeps,
-        },
-        { signal: controller.signal },
-      )
-      // 记账：跑完（含被取消/中止）都按"实际用过的档位 + 真实成败"记一笔，只影响未来计划
-      const recorded = this.recordEffortOutcomes(plan, beforeAttempts)
-      if (recorded > 0) {
-        this.store.appendEvent(plan.planId, { kind: 'effort-recorded', count: recorded })
-      }
-      if (!outcome.ok) return fail(outcome.error)
-      this.store.save(plan)
-      this.store.appendEvent(plan.planId, {
-        kind: 'run-finished',
-        state: outcome.value.state,
-        done: outcome.value.done,
-        total: outcome.value.total,
-      })
-      this.updateSession(input.sessionId, (entry) => {
-        entry.currentPlanId = plan.state === 'done' || plan.state === 'cancelled' ? null : plan.planId
-      })
-      return ok({
-        state: outcome.value.state,
-        done: outcome.value.done,
-        total: outcome.value.total,
-        blocked: outcome.value.blocked,
-        summary: outcome.value.summary,
-        usage: plan.usage,
-      })
-    })()
+    const work = this.executePlan(plan, {
+      sessionId: input.sessionId,
+      agent: input.agent,
+      selection,
+      effortPolicy,
+      effortDeps,
+      ledger,
+      executor,
+      controller,
+      beforeAttempts,
+    })
 
     this.running.set(plan.planId, work)
+    const mode = input.mode ?? 'wait'
     try {
-      if ((input.mode ?? 'wait') === 'async') {
+      if (mode === 'async') {
         work.finally(() => this.running.delete(plan.planId))
         return ok({
           state: 'running',
@@ -1100,8 +1185,79 @@ export class WorkplanService {
       }
       return await work
     } finally {
-      if ((input.mode ?? 'wait') !== 'async') this.running.delete(plan.planId)
+      if (mode !== 'async') this.running.delete(plan.planId)
       if (this.aborts.get(plan.planId) === controller) this.aborts.delete(plan.planId)
+    }
+  }
+
+  /** 一轮执行：调度 → 记账 → 落盘 → 事件 → 会话当前计划归位 */
+  private async executePlan(
+    plan: Plan,
+    deps: {
+      sessionId: string
+      agent: Agent | undefined
+      selection: ModelSelection
+      effortPolicy: EffortPolicy
+      effortDeps: SchedulerEffortDeps
+      ledger: Ledger
+      executor: ReturnType<typeof createSubagentExecutor>
+      controller: AbortController
+      beforeAttempts: ReadonlyMap<string, number>
+    },
+  ): Promise<Result<RunResult, Failure>> {
+    const outcome = await runPlan(
+      plan,
+      {
+        executor: deps.executor,
+        judge: this.buildJudge(plan, deps.selection),
+        verifyContext: { cwd: plan.cwd ?? this.resolveCwd(deps.agent), signal: deps.controller.signal, ignorePaths: [this.store.dir] },
+        persist: (item) => {
+          this.store.save(item)
+        },
+        ledger: deps.ledger,
+        concurrency: this.config.maxConcurrency ?? 2,
+        maxRepairs: this.config.maxRepairs ?? 1,
+        buildBrief: this.buildBrief(plan),
+        ...deps.effortDeps,
+      },
+      { signal: deps.controller.signal },
+    )
+    // 记账：跑完（含被取消/中止）都按"实际用过的档位 + 真实成败"记一笔，只影响未来计划
+    const recorded = this.bookOutcomes(plan, deps.beforeAttempts)
+    if (recorded > 0) {
+      this.store.appendEvent(plan.planId, { kind: 'effort-recorded', count: recorded })
+    }
+    if (!outcome.ok) return fail(outcome.error)
+    this.store.save(plan)
+    this.store.appendEvent(plan.planId, {
+      kind: 'run-finished',
+      state: outcome.value.state,
+      done: outcome.value.done,
+      total: outcome.value.total,
+    })
+    this.mutateSession(deps.sessionId, (entry) => {
+      entry.currentPlanId = TERMINAL_PLAN_STATES.has(plan.state) ? null : plan.planId
+    })
+    return ok({
+      state: outcome.value.state,
+      done: outcome.value.done,
+      total: outcome.value.total,
+      blocked: outcome.value.blocked,
+      summary: outcome.value.summary,
+      usage: plan.usage,
+    })
+  }
+
+  /** 已完成的计划再调用：只回结果，不重跑（也不重复记账） */
+  private doneResult(plan: Plan): RunResult {
+    const progress = planProgress(plan)
+    return {
+      state: plan.state,
+      done: progress.done,
+      total: progress.total,
+      blocked: [],
+      summary: summarizePlan(plan),
+      usage: plan.usage,
     }
   }
 
@@ -1160,7 +1316,7 @@ export class WorkplanService {
       this.markInFlightSkipped(plan)
       if (plan.state !== 'cancelled' && plan.state !== 'done') setPlanState(plan, 'cancelled', '用户取消了计划')
       this.store.save(plan)
-      this.updateSession(input.sessionId, (entry) => {
+      this.mutateSession(input.sessionId, (entry) => {
         if (entry.currentPlanId === plan.planId) entry.currentPlanId = null
       })
       return ok({ planId: plan.planId, action: 'cancel', state: plan.state, note: '已取消', newPlanId: null })
@@ -1188,7 +1344,7 @@ export class WorkplanService {
         // 重拆沿用原计划的对照/省钱/质量口径：A/B 或省钱的账不能因为重拆就被悄悄改掉
         effortMode: plan.effortMode === 'uniform' ? 'uniform' : 'adaptive',
         economyMode: plan.economyMode !== undefined ? plan.economyMode === true : this.config.economyMode === true,
-        qualityMode: this.qualityModeFor(plan.qualityMode),
+        qualityMode: this.qualityModeOf(plan.qualityMode),
       })
       if (!decision.ok) return fail(decision.error)
       const newPlanId = decision.value.plan?.planId ?? plan.planId
@@ -1209,24 +1365,26 @@ export class WorkplanService {
     return ok({ planId: plan.planId, action: 'resume', state: resumed.value.state, note: resumed.value.summary, newPlanId: null })
   }
 
+  /** 在途子任务如实标 skipped：暂停/取消后不能永远挂在"在跑" */
   private markInFlightSkipped(plan: Plan): void {
     for (const subtask of plan.subtasks) {
       const record = plan.records[subtask.id]
       if (!record) continue
-      if (record.state === 'running' || record.state === 'judging' || record.state === 'repairing') {
+      if (isInFlight(record.state)) {
         record.state = 'skipped'
         record.finishedAt = Date.now()
       }
     }
   }
 
+  /** 打断真的在跑的子代理（宿主没有该能力时安静跳过） */
   private interruptChildren(plan: Plan, agent: Agent | undefined): void {
     const service = this.ctx.get('subagents')
     if (!agent || !service || typeof service.interrupt !== 'function') return
     for (const subtask of plan.subtasks) {
       const record = plan.records[subtask.id]
       if (!record?.childId) continue
-      if (record.state !== 'running' && record.state !== 'judging' && record.state !== 'repairing') continue
+      if (!isInFlight(record.state)) continue
       try {
         service.interrupt(record.childId, { kind: 'ancestor', agent })
       } catch {
@@ -1241,10 +1399,9 @@ export class WorkplanService {
     if (!sessionId) return ''
     const plan = this.currentPlanFor(sessionId)
     if (!plan) return ''
-    if (plan.state === 'done' || plan.state === 'cancelled') return ''
+    if (TERMINAL_PLAN_STATES.has(plan.state)) return ''
     const progress = planProgress(plan)
-    const confirmed = plan.task.includes('【用户补充确认')
-    const noAsk = confirmed ? '（用户已确认，不要再问用户）' : ''
+    const noAsk = plan.task.includes('【用户补充确认') ? '（用户已确认，不要再问用户）' : ''
 
     if (plan.state === 'awaiting-confirm') {
       const questions = plan.pendingQuestions.slice(0, 2).join('；') || '有信息需要确认'
@@ -1279,6 +1436,7 @@ export class WorkplanService {
 
   lessons(limit = 8): string[] {
     const lessons: string[] = []
+    const ceiling = Math.max(1, Math.min(20, limit))
     for (const row of this.store.list().slice(0, 12)) {
       if (row.legacy) continue
       const loaded = this.store.load(row.planId)
@@ -1288,7 +1446,7 @@ export class WorkplanService {
         const gaps = record?.judge?.gaps ?? record?.verify?.gaps ?? (record?.failure ? [record.failure.publicMessage] : [])
         if (!gaps || gaps.length === 0) continue
         lessons.push(`${row.planId}/${subtask.id} ${subtask.title}：${gaps[0] ?? ''}`.slice(0, 200))
-        if (lessons.length >= Math.max(1, Math.min(20, limit))) return lessons
+        if (lessons.length >= ceiling) return lessons
       }
     }
     return lessons
@@ -1315,7 +1473,7 @@ export class WorkplanService {
     }))
     const active = rows.filter((row) => {
       const plan = this.active.get(row.planId)
-      return plan ? !['done', 'cancelled'].includes(plan.state) : false
+      return plan ? !TERMINAL_PLAN_STATES.has(plan.state) : false
     })
     return { version: '9.1.0', updatedAt: Date.now(), plans: rows, active }
   }

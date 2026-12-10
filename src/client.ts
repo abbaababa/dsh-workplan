@@ -1,9 +1,9 @@
-// dsh-workplan 9.1.0 · 看板（浏览器端，单文件经典脚本；第四次全量重写）
+// dsh-workplan 9.1.0 · 看板（浏览器端，单文件经典脚本；第五次全量重写）
 //
-// 这一版是整份重写，但对外一切照旧：同样的标题栏 / 状态卡 / 三个数字 / 计划列表 /
+// 这一版整份重写，但对外一切照旧：同样的标题栏 / 状态卡 / 三个数字 / 计划列表 /
 // 子任务卡 / 证据折叠，同样的配色、间距、字体与文案，同样的 `window.__ModuleLoader__.load`
-// 单文件结构与 `{ id, factory }` 接口。第四次重写只往界面上加两条"成本信息"，且只在
-// 数据真的带了新字段时才出现（旧数据一个像素都不变）：
+// 单文件结构与 `{ id, factory }` 接口。界面上的"成本信息"仍然只有两条，且只在数据真的
+// 带了新字段时才出现（旧数据一个像素都不变）：
 //   1. 子任务档位标签后面追加"把握 90% · 约 4100 tokens"（有 effortConfidence / effortCost 时）；
 //      定档理由 effortReason 仍然只做悬停提示，不占版面。
 //   2. 计划头部追加"质量模式：质量优先 / 平衡 / 省钱"（有 qualityMode 时）。
@@ -21,6 +21,9 @@
 // 数据：GET /dsh-workplan/v9/plans（列表）、/dsh-workplan/v9/plans?planId=（详情）；
 // 控制：POST /dsh-workplan/v9/control?planId=&action=hold|cancel|budget。
 // 不引入任何新依赖：React 由宿主通过 require('react') 提供。
+//
+// 本版内部按"常量 → 文案 → 样式 → 字典 → 展示辅助 → 数据收窄 → 选择判断 → 接口 → 界面"
+// 九段重排；所有对外的 HTML 结构、类名、属性顺序与文案保持逐字节一致。
 
 interface Window {
   __ModuleLoader__?: {
@@ -28,7 +31,7 @@ interface Window {
   }
 }
 
-// ───────────────────────────── 常量 ─────────────────────────────
+// ───────────────────────────── 一、常量 ─────────────────────────────
 
 const MODULE_ID = 'dsh-workplan'
 const NAMESPACE = 'dsh-workplan'
@@ -38,7 +41,7 @@ const CONTROL_ENDPOINT = '/dsh-workplan/v9/control'
 /** 列表与详情共用的轮询间隔（毫秒） */
 const POLL_MS = 5000
 
-// ───────────────────────────── 视图模型 ─────────────────────────────
+// ───────────────────────────── 二、视图模型 ─────────────────────────────
 // 接口回来的东西一律先当 unknown，逐字段收窄；下面这些类型是"收窄之后"的可信结构。
 
 /** 列表行：后端 payload().plans 的元素（legacy 为旧档，只读） */
@@ -165,7 +168,7 @@ type Translate = (key: string) => string
 type SetState<T> = (value: T | ((previous: T) => T)) => void
 type ControlAction = 'hold' | 'cancel' | 'budget'
 
-// ───────────────────────────── React 形状 ─────────────────────────────
+// ───────────────────────────── 三、React 形状 ─────────────────────────────
 // 不引第三方类型，只声明本文件真正用到的部分。
 
 interface MutableRef<T> {
@@ -226,7 +229,7 @@ interface PluginContext {
   locale: LocaleFacade
 }
 
-// ───────────────────────────── 文案（中文 / 英文） ─────────────────────────────
+// ───────────────────────────── 四、文案（中文 / 英文） ─────────────────────────────
 // 用一张三列表（key、中文、英文）做唯一事实来源，再生成宿主需要的两份字典；
 // 这样两种语言永远同 key、同数量，不会漏翻。
 
@@ -297,7 +300,7 @@ const MESSAGES: readonly MessageSpec[] = [
   ['effort_heavy', '重', 'Heavy'],
   ['effort_critical', '关键', 'Critical'],
   ['effort_dist', '难度分布', 'Difficulty'],
-  // 第四次重写新增：档位标签后的成功率 / 预计花费，以及计划质量模式
+  // 期望值选档：档位标签后的成功率 / 预计花费，以及计划质量模式
   ['effort_confidence', '把握', 'confidence'],
   ['effort_about', '约', '~'],
   ['quality_mode', '质量模式', 'Quality mode'],
@@ -323,7 +326,7 @@ function buildLocales(): LocaleDict {
 
 const LOCALE: LocaleDict = buildLocales()
 
-// ───────────────────────────── 样式（与上一版视觉一致） ─────────────────────────────
+// ───────────────────────────── 五、样式（与上一版视觉一致） ─────────────────────────────
 
 const THEME_VARIABLES: readonly string[] = [
   '--wp9-text: var(--dsw-alias-label-primary, var(--dsh-text-primary, #101828))',
@@ -521,7 +524,7 @@ ${PANEL_CSS}`
   }
 }
 
-// ───────────────────────────── 状态字典 ─────────────────────────────
+// ───────────────────────────── 六、状态字典 ─────────────────────────────
 
 const PLAN_STATES: ReadonlySet<string> = new Set([
   'draft',
@@ -624,7 +627,7 @@ function subtaskLabelKey(state: string): string {
   return SUBTASK_LABEL[state] ?? 'st_unknown'
 }
 
-// ───────────────────────────── 难度档与质量模式（纯附加信息） ─────────────────────────────
+// ───────────────────────────── 七、难度档与质量模式（纯附加信息） ─────────────────────────────
 
 /** 只认三档；旧数据 / 脏值一律当"没有"，绝不显示成奇怪标签 */
 const EFFORT_TIERS: ReadonlySet<string> = new Set(['light', 'heavy', 'critical'])
@@ -739,7 +742,7 @@ function effortSummaryOf(subtasks: readonly SubtaskView[]): EffortCounts | null 
   return counts.total > 0 ? counts : null
 }
 
-// ───────────────────────────── 展示辅助 ─────────────────────────────
+// ───────────────────────────── 八、展示辅助 ─────────────────────────────
 
 /** 长路径压成文件名：界面上给人看，不展示一长串目录 */
 function shortenPath(text: string): string {
@@ -764,7 +767,7 @@ function formatNumber(value: number): string {
   return String(Math.round(value))
 }
 
-// ───────────────────────────── 数据收窄（接口返回一律未知） ─────────────────────────────
+// ───────────────────────────── 九、数据收窄（接口返回一律未知） ─────────────────────────────
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null
@@ -776,6 +779,12 @@ function asArray(value: unknown): unknown[] {
 
 function asText(value: unknown): string {
   return typeof value === 'string' ? value : ''
+}
+
+/** 去空白后的非空文本：空串 / 空白 / 非字符串一律当作"没给" */
+function nonEmptyText(value: unknown): string | null {
+  const text = asText(value).trim()
+  return text ? text : null
 }
 
 function asNumber(value: unknown): number {
@@ -834,7 +843,7 @@ function normalizeChecks(input: unknown): CheckView[] {
   for (const item of asArray(input)) {
     const record = asRecord(item)
     if (!record) continue
-    const id = asText(record['id']).trim()
+    const id = nonEmptyText(record['id'])
     if (!id) continue
     out.push({
       id,
@@ -851,7 +860,7 @@ function normalizeArtifacts(input: unknown): ArtifactView[] {
   for (const item of asArray(input)) {
     const record = asRecord(item)
     if (!record) continue
-    const ref = asText(record['ref']).trim()
+    const ref = nonEmptyText(record['ref'])
     if (!ref) continue
     out.push({ kind: asText(record['kind']) || 'file', ref })
   }
@@ -912,13 +921,13 @@ function normalizeSubtasks(input: unknown): SubtaskView[] {
   for (const item of asArray(input)) {
     const record = asRecord(item)
     if (!record) continue
-    const id = asText(record['id']).trim()
+    const id = nonEmptyText(record['id'])
     if (!id) continue
     const acceptance: Array<{ id: string; text: string }> = []
     for (const rawCheck of asArray(record['acceptance'])) {
       const check = asRecord(rawCheck)
       if (!check) continue
-      const checkId = asText(check['id']).trim()
+      const checkId = nonEmptyText(check['id'])
       if (!checkId) continue
       acceptance.push({ id: checkId, text: asText(check['text']) })
     }
@@ -952,7 +961,7 @@ function normalizeSubtasks(input: unknown): SubtaskView[] {
 function normalizePlanRow(input: unknown): UiPlanRow | null {
   const record = asRecord(input)
   if (!record) return null
-  const planId = asText(record['planId']).trim()
+  const planId = nonEmptyText(record['planId'])
   if (!planId) return null
   return {
     planId,
@@ -996,7 +1005,7 @@ function normalizeListPayload(input: unknown): PlanListPayload | null {
 function normalizePlanDetail(input: unknown): PlanDetail | null {
   const record = asRecord(input)
   if (!record) return null
-  const planId = asText(record['planId']).trim()
+  const planId = nonEmptyText(record['planId'])
   if (!planId) return null
   if (!Array.isArray(record['subtasks'])) return null
   const records: Record<string, RecordView> = {}
@@ -1019,16 +1028,16 @@ function normalizePlanDetail(input: unknown): PlanDetail | null {
     records,
     pendingQuestions: textList(record['pendingQuestions']),
     budget: {
-      maxTokens: asCount(budget ? budget['maxTokens'] : undefined),
-      reserveTokens: asCount(budget ? budget['reserveTokens'] : undefined),
+      maxTokens: asCount(budget?.['maxTokens']),
+      reserveTokens: asCount(budget?.['reserveTokens']),
     },
     usage: {
-      requests: asCount(usage ? usage['requests'] : undefined),
-      inputTokens: asCount(usage ? usage['inputTokens'] : undefined),
-      outputTokens: asCount(usage ? usage['outputTokens'] : undefined),
-      cacheReadTokens: asCount(usage ? usage['cacheReadTokens'] : undefined),
-      cacheWriteTokens: asCount(usage ? usage['cacheWriteTokens'] : undefined),
-      estimatedTokens: asCount(usage ? usage['estimatedTokens'] : undefined),
+      requests: asCount(usage?.['requests']),
+      inputTokens: asCount(usage?.['inputTokens']),
+      outputTokens: asCount(usage?.['outputTokens']),
+      cacheReadTokens: asCount(usage?.['cacheReadTokens']),
+      cacheWriteTokens: asCount(usage?.['cacheWriteTokens']),
+      estimatedTokens: asCount(usage?.['estimatedTokens']),
     },
     degradation: asText(record['degradation']),
     legacy: asFlag(record['legacy']),
@@ -1053,7 +1062,7 @@ function detailFromEnvelope(input: unknown): PlanDetail | null {
   return normalizePlanDetail(nested ?? input)
 }
 
-// ───────────────────────────── 选择与判断 ─────────────────────────────
+// ───────────────────────────── 十、选择与判断 ─────────────────────────────
 
 /** 只有 done 算完成；skipped / waiting / blocked 一律不算（曾经的假完成病根） */
 function countsOf(plan: PlanDetail): Counts {
@@ -1083,7 +1092,7 @@ function issuesOf(state: string, record: RecordView | null): string[] {
     const text = value.trim()
     if (!text) return
     if (NO_ISSUE_TEXTS.has(text.toLowerCase())) return
-    if (out.indexOf(text) >= 0) return
+    if (out.includes(text)) return
     out.push(text)
   }
   if (record.failure) push(record.failure.publicMessage)
@@ -1103,11 +1112,19 @@ function planIssues(plan: PlanDetail): string[] {
     const record = plan.records[subtask.id]
     if (!record || record.state !== 'blocked') continue
     for (const issue of issuesOf(record.state, record)) {
-      if (out.indexOf(issue) >= 0) continue
-      out.push(issue)
+      if (!out.includes(issue)) out.push(issue)
     }
   }
   return out
+}
+
+/** 在列表里找第一条满足条件的行（找不到就是 null） */
+function firstMatching(
+  plans: readonly UiPlanRow[],
+  predicate: (row: UiPlanRow) => boolean,
+): UiPlanRow | null {
+  const found = plans.find(predicate)
+  return found ?? null
 }
 
 /**
@@ -1116,23 +1133,23 @@ function planIssues(plan: PlanDetail): string[] {
  */
 function pickActiveId(plans: readonly UiPlanRow[], activeRows: readonly UiPlanRow[], selected: string | null): string | null {
   if (selected && plans.some((row) => row.planId === selected)) return selected
-  const priority = ['running', 'awaiting-confirm', 'ready', 'paused', 'blocked', 'draft']
-  for (const state of priority) {
-    const found = plans.find((row) => row.state === state)
+  // 优先展示"正在发生"的计划，顺序即产品口径
+  for (const state of ['running', 'awaiting-confirm', 'ready', 'paused', 'blocked', 'draft']) {
+    const found = firstMatching(plans, (row) => row.state === state)
     if (found) return found.planId
   }
   const activeIds = new Set(activeRows.map((row) => row.planId))
-  const byActive = plans.find((row) => activeIds.has(row.planId))
+  const byActive = firstMatching(plans, (row) => activeIds.has(row.planId))
   if (byActive) return byActive.planId
-  const liveRow = plans.find((row) => row.state !== 'done' && row.state !== 'cancelled')
+  const liveRow = firstMatching(plans, (row) => row.state !== 'done' && row.state !== 'cancelled')
   if (liveRow) return liveRow.planId
-  const nonCancelled = plans.find((row) => row.state !== 'cancelled')
+  const nonCancelled = firstMatching(plans, (row) => row.state !== 'cancelled')
   if (nonCancelled) return nonCancelled.planId
   const first = plans[0]
   return first ? first.planId : null
 }
 
-// ───────────────────────────── 接口 ─────────────────────────────
+// ───────────────────────────── 十一、接口 ─────────────────────────────
 
 function requestJson(url: string): Promise<unknown> {
   return fetch(url, { headers: { accept: 'application/json' } }).then((response) => {
@@ -1163,7 +1180,7 @@ function submitControl(planId: string, action: ControlAction, value?: number): P
     })
 }
 
-// ───────────────────────────── 模块注册与界面 ─────────────────────────────
+// ───────────────────────────── 十二、模块注册与界面 ─────────────────────────────
 
 window.__ModuleLoader__?.load({
   id: MODULE_ID,
@@ -1217,6 +1234,7 @@ window.__ModuleLoader__?.load({
 
     // —— 数据 hooks：列表 5s 轮询；详情随选中计划轮询 ——
 
+    /** 列表：5 秒一轮；失败保留上一份数据，只置失败标记（界面提示"读取失败，可重试"） */
     function usePlanList(): { data: PlanListPayload | null; failed: boolean; reload: () => void } {
       const [data, setData] = useState<PlanListPayload | null>(null)
       const [failed, setFailed] = useState(false)
@@ -1257,6 +1275,7 @@ window.__ModuleLoader__?.load({
       return { data, failed, reload: load }
     }
 
+    /** 详情：选中计划一变就重拉；读不到就置失败并清空详情，避免展示上一张计划的内容 */
     function usePlanDetail(planId: string | null): { detail: PlanDetail | null; failed: boolean; retry: () => void } {
       const [detail, setDetail] = useState<PlanDetail | null>(null)
       const [failed, setFailed] = useState(false)
@@ -1457,6 +1476,7 @@ window.__ModuleLoader__?.load({
       const plan = props.plan
       const t = props.t
       const state = plan.state
+      const tone = toneOf(plan.state)
       const canHold = HOLDABLE.has(state)
       const canCancel = CANCELLABLE.has(state)
       const showResumeHint = state === 'paused' || state === 'blocked'
@@ -1473,11 +1493,11 @@ window.__ModuleLoader__?.load({
 
       return h(
         'section',
-        { className: 'wp9-hero', 'data-tone': toneOf(plan.state) },
+        { className: 'wp9-hero', 'data-tone': tone },
         h(
           'div',
           { className: 'wp9-hero-top' },
-          h(Pill, { text: t(planLabelKey(plan.state)), tone: toneOf(plan.state) }),
+          h(Pill, { text: t(planLabelKey(plan.state)), tone }),
           h('span', { className: 'wp9-hero-id' }, plan.planId),
         ),
         h('h2', { className: 'wp9-hero-title', title }, title || plan.planId),
@@ -1644,6 +1664,13 @@ window.__ModuleLoader__?.load({
       const usedTokens = usage !== null ? usage.inputTokens + usage.outputTokens : 0
       const limitTokens = plan !== null ? plan.budget.maxTokens : 0
       const time = formatTime(payload !== null ? payload.updatedAt : 0)
+      // 第三个数字的提示语：全部完成 > 有跳过 > 普通进度
+      const subtaskHint =
+        counts.total > 0 && counts.done === counts.total
+          ? t('allPassed')
+          : counts.skipped > 0
+            ? `${t('st_skipped')} ${counts.skipped}`
+            : t('progress')
 
       return h(
         'div',
@@ -1703,16 +1730,7 @@ window.__ModuleLoader__?.load({
           { className: 'wp9-kpis' },
           h(Kpi, { label: t('usage'), value: formatNumber(usedTokens), hint: `${t('limit')} ${formatNumber(limitTokens)}` }),
           h(Kpi, { label: t('requests'), value: String(usage ? usage.requests : 0), hint: t('cumulative') }),
-          h(Kpi, {
-            label: t('subtasks'),
-            value: `${counts.done}/${counts.total}`,
-            hint:
-              counts.total > 0 && counts.done === counts.total
-                ? t('allPassed')
-                : counts.skipped > 0
-                  ? `${t('st_skipped')} ${counts.skipped}`
-                  : t('progress'),
-          }),
+          h(Kpi, { label: t('subtasks'), value: `${counts.done}/${counts.total}`, hint: subtaskHint }),
         ),
 
         h(PlanListSection, {
@@ -1836,12 +1854,14 @@ window.__ModuleLoader__?.load({
       }
     }
 
+    /** 把任意组件包进错误边界：出错时整块降级，不牵连页面其它部分 */
     function guardComponent(component: AnyComponent, label: string): FnComponent {
       return function Guarded(props: Record<string, unknown>): unknown {
         return h(PanelErrorBoundary, { label }, h(component, props))
       }
     }
 
+    /** 文案翻译：宿主字典优先，异常或空值退回内置中文，界面文案绝不消失 */
     function makeTranslator(lookup: (key: string) => unknown, fallback: Record<string, string>): Translate {
       return (key: string) => {
         try {

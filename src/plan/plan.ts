@@ -1,4 +1,4 @@
-// 计划模型（9.1.0 第四次全量重写）：创建、状态推进、进度、摘要、序列化。
+// 计划模型（9.1.0 第五次全量重写）：创建、状态推进、进度、摘要、序列化。
 //
 // 唯一事实来源原则：计划对象就是账本，状态只经 state.ts 迁移表变更，用量只经
 // economy/usage.ts 入账；这里负责把它们拼成一份可保存、可校验、可展示的数据。
@@ -64,10 +64,10 @@ export function defaultBudget(subtaskCount: number): PlanBudget {
 // 运行时三处必须是同一个默认值，否则同一个计划在内存里和磁盘上会给出不同答案。
 // 质量目标缺省按"均衡"（success 目标 0.90）；quality/economy 只由用户显式选择。
 
-const EFFORT_TIERS: readonly EffortTier[] = ['light', 'heavy', 'critical']
-const EFFORT_SOURCES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy', 'fallback']
-const EFFORT_MODES: readonly EffortMode[] = ['adaptive', 'uniform']
-const QUALITY_MODES: readonly QualityMode[] = ['quality', 'balanced', 'economy']
+const TIER_VALUES: readonly EffortTier[] = ['light', 'heavy', 'critical']
+const SOURCE_VALUES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy', 'fallback']
+const MODE_VALUES: readonly EffortMode[] = ['adaptive', 'uniform']
+const QUALITY_VALUES: readonly QualityMode[] = ['quality', 'balanced', 'economy']
 
 /** 旧档/未定档计划缺档位时用的默认值：一句人话，界面直接能显示 */
 export const DEFAULT_EFFORT_TIER: EffortTier = 'heavy'
@@ -77,6 +77,11 @@ export const DEFAULT_EFFORT_REASON = '旧计划默认'
 export const UNSET_EFFORT_REASON = '未定档，按默认重档处理'
 /** 质量目标缺省值：均衡（契约 §1 的默认 q=0.90） */
 export const DEFAULT_QUALITY_MODE: QualityMode = 'balanced'
+
+/** 非负整数；非法值给 fallback（账本与记录字段共用这一套清洗口径） */
+function clampCount(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
+}
 
 /** 新建一条子任务记录：所有计数字段从 0 开始，状态从 pending 开始 */
 export function createRecord(subtaskId: string): SubtaskRecord {
@@ -129,36 +134,33 @@ export interface CreatePlanInput {
   planId?: string
 }
 
-function countOf(value: unknown, fallback = 0): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
-}
-
 /** 估算花费：只接受非负有限数；脏值按"没估算"处理（null），绝不写 NaN 进档案 */
-function readEstimatedCost(value: unknown): number | null {
+function parseCost(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
 }
 
 /** 质量目标：只认三个合法值；缺失/脏值按契约默认 balanced */
-function readQualityMode(value: unknown): QualityMode {
-  return isOneOf(value, QUALITY_MODES) ? value : DEFAULT_QUALITY_MODE
+function qualityModeOf(value: unknown): QualityMode {
+  return isOneOf(value, QUALITY_VALUES) ? value : DEFAULT_QUALITY_MODE
 }
 
 /** 档位三件套：非法值一律回落到默认，绝不把脏字符串带进运行时 */
-function normalizeEffortFields(subtask: Subtask): Pick<Subtask, 'effortTier' | 'effortReason' | 'effortSource'> {
-  const tier = EFFORT_TIERS.includes(subtask.effortTier as EffortTier) ? (subtask.effortTier as EffortTier) : DEFAULT_EFFORT_TIER
-  const source = EFFORT_SOURCES.includes(subtask.effortSource as EffortSource)
-    ? (subtask.effortSource as EffortSource)
-    : DEFAULT_EFFORT_SOURCE
-  const reason = typeof subtask.effortReason === 'string' && subtask.effortReason.trim() ? subtask.effortReason : UNSET_EFFORT_REASON
+function effortDefaults(subtask: Subtask): Pick<Subtask, 'effortTier' | 'effortReason' | 'effortSource'> {
+  const tier = isOneOf(subtask.effortTier, TIER_VALUES) ? subtask.effortTier : DEFAULT_EFFORT_TIER
+  const source = isOneOf(subtask.effortSource, SOURCE_VALUES) ? subtask.effortSource : DEFAULT_EFFORT_SOURCE
+  const reason =
+    typeof subtask.effortReason === 'string' && subtask.effortReason.trim()
+      ? subtask.effortReason
+      : UNSET_EFFORT_REASON
   return { effortTier: tier, effortReason: reason, effortSource: source }
 }
 
 /** 可选档位扩展：只保留类型正确的值；缺失/非法就是"没有"，绝不硬凑 */
 type EffortExtras = Pick<Subtask, 'effortConsensus' | 'effortConfidence' | 'effortCost' | 'effortHint'>
 
-function readEffortExtras(raw: Record<string, unknown>): EffortExtras {
+function parseEffortExtras(raw: Record<string, unknown>): EffortExtras {
   const extras: EffortExtras = {}
-  if (isOneOf(raw.effortConsensus, EFFORT_TIERS)) extras.effortConsensus = raw.effortConsensus
+  if (isOneOf(raw.effortConsensus, TIER_VALUES)) extras.effortConsensus = raw.effortConsensus
   if (typeof raw.effortConfidence === 'number' && Number.isFinite(raw.effortConfidence)) {
     extras.effortConfidence = Math.max(0, Math.min(1, raw.effortConfidence))
   }
@@ -168,11 +170,7 @@ function readEffortExtras(raw: Record<string, unknown>): EffortExtras {
   const hint = raw.effortHint
   if (hint && typeof hint === 'object' && !Array.isArray(hint)) {
     const record = hint as Record<string, unknown>
-    if (
-      isOneOf(record.tier, EFFORT_TIERS) &&
-      typeof record.confidence === 'number' &&
-      Number.isFinite(record.confidence)
-    ) {
+    if (isOneOf(record.tier, TIER_VALUES) && typeof record.confidence === 'number' && Number.isFinite(record.confidence)) {
       extras.effortHint = { tier: record.tier, confidence: Math.max(0, Math.min(1, record.confidence)) }
     }
   }
@@ -180,7 +178,7 @@ function readEffortExtras(raw: Record<string, unknown>): EffortExtras {
 }
 
 /** 建计划时复制一条子任务：补齐暗号与档位默认值，可选扩展只保留合法值 */
-function copySubtask(subtask: Subtask): Subtask {
+function cloneSubtask(subtask: Subtask): Subtask {
   const {
     effortConsensus: _consensus,
     effortConfidence: _confidence,
@@ -192,23 +190,39 @@ function copySubtask(subtask: Subtask): Subtask {
     ...rest,
     nonce: subtask.nonce || newNonce(),
     dependsOn: [...subtask.dependsOn],
-    ...normalizeEffortFields(subtask),
-    ...readEffortExtras(subtask as unknown as Record<string, unknown>),
+    ...effortDefaults(subtask),
+    ...parseEffortExtras(subtask as unknown as Record<string, unknown>),
   }
 }
 
-function mergedBudget(partial: Partial<PlanBudget> | undefined, count: number): PlanBudget {
+/**
+ * 预算归一：默认值兜底，用户值只覆盖合法部分。
+ * 预留额度不能超过总预算，否则账本一开机就等于没钱。
+ */
+function normalizeBudget(raw: Partial<PlanBudget> | undefined, count: number): PlanBudget {
   const base = defaultBudget(count)
-  if (!partial) return base
+  if (!raw) return base
+  const maxTokens = Math.max(1, clampCount(raw.maxTokens, base.maxTokens))
   const budget: PlanBudget = {
-    maxSubtasks: Math.max(1, countOf(partial.maxSubtasks, base.maxSubtasks)),
-    maxRequests: Math.max(1, countOf(partial.maxRequests, base.maxRequests)),
-    maxTokens: Math.max(1, countOf(partial.maxTokens, base.maxTokens)),
-    reserveTokens: countOf(partial.reserveTokens, base.reserveTokens),
+    maxSubtasks: Math.max(1, clampCount(raw.maxSubtasks, base.maxSubtasks)),
+    maxRequests: Math.max(1, clampCount(raw.maxRequests, base.maxRequests)),
+    maxTokens,
+    reserveTokens: clampCount(raw.reserveTokens, base.reserveTokens),
   }
-  // 预留额度不能超过总预算，否则账本一开机就等于没钱
-  budget.reserveTokens = Math.min(budget.reserveTokens, budget.maxTokens)
+  budget.reserveTokens = Math.min(budget.reserveTokens, maxTokens)
   return budget
+}
+
+/** 计划的用量初值：六项全零，绝不从别处借用预算数 */
+function zeroUsage(): PlanUsage {
+  return {
+    requests: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    estimatedTokens: 0,
+  }
 }
 
 /**
@@ -219,7 +233,7 @@ function mergedBudget(partial: Partial<PlanBudget> | undefined, count: number): 
  */
 export function createPlan(input: CreatePlanInput): Plan {
   const now = input.now ?? Date.now()
-  const subtasks: Subtask[] = input.subtasks.map((subtask) => copySubtask(subtask))
+  const subtasks: Subtask[] = input.subtasks.map((subtask) => cloneSubtask(subtask))
   const records: Record<string, SubtaskRecord> = {}
   for (const subtask of subtasks) records[subtask.id] = createRecord(subtask.id)
   const plan: Plan = {
@@ -237,29 +251,27 @@ export function createPlan(input: CreatePlanInput): Plan {
     state: 'draft',
     subtasks,
     records,
-    budget: mergedBudget(input.budget, subtasks.length),
-    usage: {
-      requests: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      estimatedTokens: 0,
-    },
+    budget: normalizeBudget(input.budget, subtasks.length),
+    usage: zeroUsage(),
     triage: input.triage,
     notes: [],
     pendingQuestions: [...(input.pendingQuestions ?? [])],
     degradation: input.degradation ?? null,
     // 预算只决定"跑不跑"，永不降档：这里只记录用户的模式选择与估算，不改任何档位
     effortMode: input.effortMode ?? 'adaptive',
-    qualityMode: readQualityMode(input.qualityMode),
+    qualityMode: qualityModeOf(input.qualityMode),
     economyMode: input.economyMode === true,
-    estimatedCost: readEstimatedCost(input.estimatedCost),
+    estimatedCost: parseCost(input.estimatedCost),
   }
   refreshReady(plan)
   // 新建计划的时间戳以调用方给的 now 为准（refreshReady 只负责状态，不改"创建时刻"的语义）
   plan.updatedAt = now
   return plan
+}
+
+/** 所有前置是否都真的完成（只有 done 放行） */
+function upstreamDone(plan: Plan, subtask: Subtask): boolean {
+  return subtask.dependsOn.every((dependency) => plan.records[dependency]?.state === 'done')
 }
 
 /**
@@ -269,19 +281,16 @@ export function createPlan(input: CreatePlanInput): Plan {
  */
 export function refreshReady(plan: Plan): number {
   let changed = 0
-  const depsDone = (subtask: Subtask): boolean =>
-    subtask.dependsOn.every((dependency) => plan.records[dependency]?.state === 'done')
   for (const subtask of plan.subtasks) {
     const record = plan.records[subtask.id]
     if (!record) continue
-    if (record.state === 'waiting' && depsDone(subtask) && canTransitionSubtask('waiting', 'pending')) {
+    if (record.state === 'waiting' && upstreamDone(plan, subtask) && canTransitionSubtask('waiting', 'pending')) {
       // 上游已恢复：先放回 pending（契约 1.4），并清掉"在等上游"的旧失败信息
       record.state = 'pending'
       record.failure = null
       changed += 1
     }
-    if (record.state !== 'pending') continue
-    if (!depsDone(subtask)) continue
+    if (record.state !== 'pending' || !upstreamDone(plan, subtask)) continue
     if (!canTransitionSubtask('pending', 'ready')) continue
     record.state = 'ready'
     changed += 1
@@ -315,33 +324,35 @@ export interface RecordPatch extends SubtaskPatch {
   escalations?: number
 }
 
-function toStatePatch(patch: RecordPatch): SubtaskPatch {
-  const statePatch: SubtaskPatch = {}
-  if ('startedAt' in patch) statePatch.startedAt = patch.startedAt ?? null
-  if ('finishedAt' in patch) statePatch.finishedAt = patch.finishedAt ?? null
-  if ('childId' in patch) statePatch.childId = patch.childId ?? null
-  if (typeof patch.attempts === 'number') statePatch.attempts = Math.max(0, Math.floor(patch.attempts))
-  if (typeof patch.repairs === 'number') statePatch.repairs = Math.max(0, Math.floor(patch.repairs))
-  return statePatch
+/** 只挑出属于状态迁移的字段；其它字段由内容补丁处理 */
+function statePatchOf(patch: RecordPatch): SubtaskPatch {
+  const moved: SubtaskPatch = {}
+  if ('startedAt' in patch) moved.startedAt = patch.startedAt ?? null
+  if ('finishedAt' in patch) moved.finishedAt = patch.finishedAt ?? null
+  if ('childId' in patch) moved.childId = patch.childId ?? null
+  if (typeof patch.attempts === 'number') moved.attempts = Math.max(0, Math.floor(patch.attempts))
+  if (typeof patch.repairs === 'number') moved.repairs = Math.max(0, Math.floor(patch.repairs))
+  return moved
 }
 
-function applyRecordPatch(record: SubtaskRecord, patch: RecordPatch): void {
+/** 把补丁里的"记录内容"字段写到记录上；计数字段统一清洗，档位字段只认合法类型 */
+function applyContentPatch(record: SubtaskRecord, patch: RecordPatch): void {
   if ('failure' in patch) record.failure = patch.failure ?? null
   if ('report' in patch) record.report = patch.report ?? null
   if ('verify' in patch) record.verify = patch.verify ?? null
   if ('judge' in patch) record.judge = patch.judge ?? null
   if ('evidenceText' in patch) record.evidenceText = patch.evidenceText ?? null
-  if ('inputTokens' in patch) record.inputTokens = countOf(patch.inputTokens)
-  if ('outputTokens' in patch) record.outputTokens = countOf(patch.outputTokens)
-  if ('cacheReadTokens' in patch) record.cacheReadTokens = countOf(patch.cacheReadTokens)
-  if ('cacheWriteTokens' in patch) record.cacheWriteTokens = countOf(patch.cacheWriteTokens)
-  if ('estimatedTokens' in patch) record.estimatedTokens = countOf(patch.estimatedTokens)
+  if ('inputTokens' in patch) record.inputTokens = clampCount(patch.inputTokens)
+  if ('outputTokens' in patch) record.outputTokens = clampCount(patch.outputTokens)
+  if ('cacheReadTokens' in patch) record.cacheReadTokens = clampCount(patch.cacheReadTokens)
+  if ('cacheWriteTokens' in patch) record.cacheWriteTokens = clampCount(patch.cacheWriteTokens)
+  if ('estimatedTokens' in patch) record.estimatedTokens = clampCount(patch.estimatedTokens)
   // 档位字段：只接受非空字符串（空串=没记录），布尔只认真 true
   if ('effortUsed' in patch) {
     record.effortUsed = typeof patch.effortUsed === 'string' && patch.effortUsed ? patch.effortUsed : null
   }
   if ('effortFallback' in patch) record.effortFallback = patch.effortFallback === true
-  if ('escalations' in patch) record.escalations = countOf(patch.escalations)
+  if ('escalations' in patch) record.escalations = clampCount(patch.escalations)
 }
 
 /**
@@ -357,13 +368,13 @@ export function setSubtaskState(
   const record = plan.records[subtaskId]
   if (!record) return fail(failure('PLAN_NOT_FOUND', `计划 ${plan.planId} 里没有子任务 ${subtaskId}`))
   const snapshot: SubtaskRecord = { ...record }
-  const moved = transitionSubtask(plan, subtaskId, state, toStatePatch(patch))
+  const moved = transitionSubtask(plan, subtaskId, state, statePatchOf(patch))
   if (!moved.ok) {
     // 防御性回滚：迁移函数保证不改字段，但这里再兜一层，避免将来改动让它悄悄漏改
     Object.assign(record, snapshot)
     return fail(moved.error)
   }
-  applyRecordPatch(record, patch)
+  applyContentPatch(record, patch)
   plan.updatedAt = Date.now()
   return ok(record)
 }
@@ -394,18 +405,18 @@ export function addUsage(
     estimatedTokens?: number
   },
 ): void {
-  plan.usage.requests = safeAddCount(plan.usage.requests, usage.requests)
-  plan.usage.inputTokens = safeAddCount(plan.usage.inputTokens, usage.inputTokens)
-  plan.usage.outputTokens = safeAddCount(plan.usage.outputTokens, usage.outputTokens)
-  plan.usage.cacheReadTokens = safeAddCount(plan.usage.cacheReadTokens, usage.cacheReadTokens)
-  plan.usage.cacheWriteTokens = safeAddCount(plan.usage.cacheWriteTokens, usage.cacheWriteTokens)
-  plan.usage.estimatedTokens = safeAddCount(plan.usage.estimatedTokens, usage.estimatedTokens)
+  plan.usage.requests = addCountSafely(plan.usage.requests, usage.requests)
+  plan.usage.inputTokens = addCountSafely(plan.usage.inputTokens, usage.inputTokens)
+  plan.usage.outputTokens = addCountSafely(plan.usage.outputTokens, usage.outputTokens)
+  plan.usage.cacheReadTokens = addCountSafely(plan.usage.cacheReadTokens, usage.cacheReadTokens)
+  plan.usage.cacheWriteTokens = addCountSafely(plan.usage.cacheWriteTokens, usage.cacheWriteTokens)
+  plan.usage.estimatedTokens = addCountSafely(plan.usage.estimatedTokens, usage.estimatedTokens)
   plan.updatedAt = Date.now()
 }
 
 /** 安全加法：超过安全整数就截断，账本里永远不出现不精确的大数 */
-function safeAddCount(current: unknown, incoming: unknown): number {
-  const sum = countOf(current) + countOf(incoming)
+function addCountSafely(current: unknown, incoming: unknown): number {
+  const sum = clampCount(current) + clampCount(incoming)
   return Number.isSafeInteger(sum) ? sum : Number.MAX_SAFE_INTEGER
 }
 
@@ -425,33 +436,21 @@ export interface Progress {
 /** 进度统计：只有 done 计入完成百分比；waiting/blocked/skipped 都不算完成 */
 export function planProgress(plan: Plan): Progress {
   const total = plan.subtasks.length
-  let done = 0
-  let blocked = 0
-  let waiting = 0
-  let skipped = 0
-  let running = 0
-  let pending = 0
-  let ready = 0
+  const counts = { done: 0, blocked: 0, waiting: 0, skipped: 0, running: 0, ready: 0, pending: 0 }
   for (const subtask of plan.subtasks) {
     const state = plan.records[subtask.id]?.state ?? 'pending'
-    if (state === 'done') done += 1
-    else if (state === 'blocked') blocked += 1
-    else if (state === 'waiting') waiting += 1
-    else if (state === 'skipped') skipped += 1
-    else if (state === 'running' || state === 'judging' || state === 'repairing') running += 1
-    else if (state === 'ready') ready += 1
-    else pending += 1
+    if (state === 'done') counts.done += 1
+    else if (state === 'blocked') counts.blocked += 1
+    else if (state === 'waiting') counts.waiting += 1
+    else if (state === 'skipped') counts.skipped += 1
+    else if (state === 'running' || state === 'judging' || state === 'repairing') counts.running += 1
+    else if (state === 'ready') counts.ready += 1
+    else counts.pending += 1
   }
   return {
-    done,
+    ...counts,
     total,
-    blocked,
-    waiting,
-    skipped,
-    running,
-    pending,
-    ready,
-    percent: total === 0 ? 0 : Math.round((done / total) * 100),
+    percent: total === 0 ? 0 : Math.round((counts.done / total) * 100),
   }
 }
 
@@ -525,54 +524,52 @@ const SUBTASK_STATES: readonly SubtaskState[] = [
 
 const TASK_KINDS: readonly TaskKind[] = ['analysis', 'code', 'data', 'doc', 'mixed']
 const WORKLOADS: readonly Workload[] = ['small', 'medium', 'large']
-const REPORT_STATUSES = setOf(['done', 'blocked', 'partial'])
-
-function setOf(values: readonly string[]): ReadonlySet<string> {
-  return new Set(values)
-}
+const REPORT_STATUSES: ReadonlySet<string> = new Set(['done', 'blocked', 'partial'])
 
 function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
   return typeof value === 'string' && (allowed as readonly string[]).includes(value)
 }
 
-function readText(value: unknown, fallback = ''): string {
+function textOf(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback
 }
 
-function readTextOrNull(value: unknown): string | null {
+function textOrNull(value: unknown): string | null {
   return typeof value === 'string' ? value : null
 }
 
-function readOptionalId(value: unknown): string | null {
+function idOrNull(value: unknown): string | null {
   return typeof value === 'string' && value ? value : null
 }
 
-function readStringList(value: unknown): string[] {
+function stringList(value: unknown): string[] {
   if (!Array.isArray(value)) return []
   return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
 }
 
-function readTimestamp(value: unknown, fallback: number): number {
+function timestampOf(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
 }
 
-function readTimestampOrNull(value: unknown): number | null {
+function timestampOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
 }
 
-function readPlanUsage(raw: unknown): PlanUsage {
+/** 用量读档：每个计数单独清洗，缺字段按 0 */
+function parseUsage(raw: unknown): PlanUsage {
   const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   return {
-    requests: countOf(record.requests),
-    inputTokens: countOf(record.inputTokens),
-    outputTokens: countOf(record.outputTokens),
-    cacheReadTokens: countOf(record.cacheReadTokens),
-    cacheWriteTokens: countOf(record.cacheWriteTokens),
-    estimatedTokens: countOf(record.estimatedTokens),
+    requests: clampCount(record.requests),
+    inputTokens: clampCount(record.inputTokens),
+    outputTokens: clampCount(record.outputTokens),
+    cacheReadTokens: clampCount(record.cacheReadTokens),
+    cacheWriteTokens: clampCount(record.cacheWriteTokens),
+    estimatedTokens: clampCount(record.estimatedTokens),
   }
 }
 
-function readTriage(raw: unknown): TriageResult {
+/** 分流结果读档：未知值按最保守的 unknown/fallback，把握截到 0..1 */
+function parseTriage(raw: unknown): TriageResult {
   const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   const kind = isOneOf(record.kind, ['simple', 'complex', 'unknown'] as const) ? record.kind : 'unknown'
   const source = isOneOf(record.source, ['explicit', 'rule', 'model', 'cache', 'fallback'] as const)
@@ -582,20 +579,47 @@ function readTriage(raw: unknown): TriageResult {
     typeof record.confidence === 'number' && Number.isFinite(record.confidence)
       ? Math.min(1, Math.max(0, record.confidence))
       : 0
-  return { kind, confidence, reason: readText(record.reason, '读档补齐'), source }
+  return { kind, confidence, reason: textOf(record.reason, '读档补齐'), source }
 }
 
-function readBudget(raw: unknown, count: number): PlanBudget {
+/** 预算读档：用同一套归一逻辑，避免与建计划时的预算口径分叉 */
+function parseBudget(raw: unknown, count: number): PlanBudget {
   const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   const base = defaultBudget(count)
   const budget: PlanBudget = {
-    maxSubtasks: Math.max(1, countOf(record.maxSubtasks, base.maxSubtasks)),
-    maxRequests: Math.max(1, countOf(record.maxRequests, base.maxRequests)),
-    maxTokens: Math.max(1, countOf(record.maxTokens, base.maxTokens)),
-    reserveTokens: countOf(record.reserveTokens, base.reserveTokens),
+    maxSubtasks: Math.max(1, clampCount(record.maxSubtasks, base.maxSubtasks)),
+    maxRequests: Math.max(1, clampCount(record.maxRequests, base.maxRequests)),
+    maxTokens: Math.max(1, clampCount(record.maxTokens, base.maxTokens)),
+    reserveTokens: clampCount(record.reserveTokens, base.reserveTokens),
   }
   budget.reserveTokens = Math.min(budget.reserveTokens, budget.maxTokens)
   return budget
+}
+
+/** 交卷报告：只认三种状态；其余整份当没有（不硬凑半份报告） */
+function parseReport(raw: unknown): SubtaskRecord['report'] {
+  if (!raw || typeof raw !== 'object') return null
+  return REPORT_STATUSES.has(String((raw as Record<string, unknown>).status))
+    ? (raw as SubtaskRecord['report'])
+    : null
+}
+
+/** 核验结果：passed 必须是真正的布尔值，否则整份当没有 */
+function parseVerify(raw: unknown): SubtaskRecord['verify'] {
+  if (!raw || typeof raw !== 'object') return null
+  return typeof (raw as Record<string, unknown>).passed === 'boolean' ? (raw as SubtaskRecord['verify']) : null
+}
+
+/** 评审结果：与核验一样只认真正的布尔 passed；字段差由调用方保证 */
+function parseJudge(raw: unknown): SubtaskRecord['judge'] {
+  if (!raw || typeof raw !== 'object') return null
+  return typeof (raw as Record<string, unknown>).passed === 'boolean' ? (raw as SubtaskRecord['judge']) : null
+}
+
+/** 失败信息：code 必须是字符串，否则整份当没有 */
+function parseFailure(raw: unknown): Failure | null {
+  if (!raw || typeof raw !== 'object') return null
+  return typeof (raw as Record<string, unknown>).code === 'string' ? (raw as Failure) : null
 }
 
 function readRecord(raw: unknown, subtaskId: string, planId: string): Result<SubtaskRecord, Failure> {
@@ -609,50 +633,40 @@ function readRecord(raw: unknown, subtaskId: string, planId: string): Result<Sub
       }),
     )
   }
-  const state: SubtaskState = isOneOf(record.state, SUBTASK_STATES) ? record.state : 'pending'
-  const reportRaw = record.report
-  const report =
-    reportRaw && typeof reportRaw === 'object' && REPORT_STATUSES.has(String((reportRaw as Record<string, unknown>).status))
-      ? (reportRaw as SubtaskRecord['report'])
-      : null
-  const verifyRaw = record.verify
-  const verify =
-    verifyRaw && typeof verifyRaw === 'object' && typeof (verifyRaw as Record<string, unknown>).passed === 'boolean'
-      ? (verifyRaw as SubtaskRecord['verify'])
-      : null
-  const judgeRaw = record.judge
-  const judge =
-    judgeRaw && typeof judgeRaw === 'object' && typeof (judgeRaw as Record<string, unknown>).passed === 'boolean'
-      ? (judgeRaw as SubtaskRecord['judge'])
-      : null
-  const failureRaw = record.failure
-  const failureValue =
-    failureRaw && typeof failureRaw === 'object' && typeof (failureRaw as Record<string, unknown>).code === 'string'
-      ? (failureRaw as Failure)
-      : null
   return ok({
     ...base,
-    state,
-    attempts: countOf(record.attempts),
-    repairs: countOf(record.repairs),
-    childId: readOptionalId(record.childId),
-    startedAt: readTimestampOrNull(record.startedAt),
-    finishedAt: readTimestampOrNull(record.finishedAt),
-    report,
-    verify,
-    judge,
-    failure: failureValue,
-    evidenceText: readTextOrNull(record.evidenceText),
-    inputTokens: countOf(record.inputTokens),
-    outputTokens: countOf(record.outputTokens),
-    cacheReadTokens: countOf(record.cacheReadTokens),
-    cacheWriteTokens: countOf(record.cacheWriteTokens),
-    estimatedTokens: countOf(record.estimatedTokens),
+    state: isOneOf(record.state, SUBTASK_STATES) ? record.state : 'pending',
+    attempts: clampCount(record.attempts),
+    repairs: clampCount(record.repairs),
+    childId: idOrNull(record.childId),
+    startedAt: timestampOrNull(record.startedAt),
+    finishedAt: timestampOrNull(record.finishedAt),
+    report: parseReport(record.report),
+    verify: parseVerify(record.verify),
+    judge: parseJudge(record.judge),
+    failure: parseFailure(record.failure),
+    evidenceText: textOrNull(record.evidenceText),
+    inputTokens: clampCount(record.inputTokens),
+    outputTokens: clampCount(record.outputTokens),
+    cacheReadTokens: clampCount(record.cacheReadTokens),
+    cacheWriteTokens: clampCount(record.cacheWriteTokens),
+    estimatedTokens: clampCount(record.estimatedTokens),
     // 9.1.0 新增：旧档没有这三个字段，createRecord 已经给了默认值，这里只覆盖合法值
-    effortUsed: readTextOrNull(record.effortUsed),
+    effortUsed: textOrNull(record.effortUsed),
     effortFallback: record.effortFallback === true,
-    escalations: countOf(record.escalations),
+    escalations: clampCount(record.escalations),
   })
+}
+
+/** 验收项读档：id 缺失用序号补，文本缺失给空串，绝不因一个坏项拒载整条子任务 */
+function parseAcceptance(raw: unknown): Subtask['acceptance'] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value))
+    .map((value, position) => ({
+      id: typeof value.id === 'string' && value.id ? value.id : `A${position + 1}`,
+      text: textOf(value.text),
+    }))
 }
 
 function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
@@ -660,33 +674,25 @@ function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
   const record = raw as Record<string, unknown>
   const id = typeof record.id === 'string' ? record.id.trim() : ''
   if (!id) return fail(failure('STORE_CORRUPT', `第 ${index + 1} 个子任务缺少 id`))
-  const acceptance = Array.isArray(record.acceptance)
-    ? record.acceptance
-        .filter((value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value))
-        .map((value, position) => ({
-          id: typeof value.id === 'string' && value.id ? value.id : `A${position + 1}`,
-          text: readText(value.text),
-        }))
-    : []
   return ok({
     id,
-    title: readText(record.title, id),
-    goal: readText(record.goal),
-    inputs: readStringList(record.inputs),
-    deliverable: readText(record.deliverable),
-    acceptance,
-    quality: readStringList(record.quality),
-    dependsOn: [...new Set(readStringList(record.dependsOn))],
+    title: textOf(record.title, id),
+    goal: textOf(record.goal),
+    inputs: stringList(record.inputs),
+    deliverable: textOf(record.deliverable),
+    acceptance: parseAcceptance(record.acceptance),
+    quality: stringList(record.quality),
+    dependsOn: [...new Set(stringList(record.dependsOn))],
     kind: isOneOf(record.kind, TASK_KINDS) ? record.kind : 'mixed',
     readOnly: record.readOnly === true,
-    nonce: readText(record.nonce),
+    nonce: textOf(record.nonce),
     workload: isOneOf(record.workload, WORKLOADS) ? record.workload : 'medium',
     // 9.1.0 新增：档位缺失/不合法时按契约 §2 的升级默认值补齐（旧档不许因此被拒载）
-    effortTier: isOneOf(record.effortTier, EFFORT_TIERS) ? record.effortTier : DEFAULT_EFFORT_TIER,
-    effortSource: isOneOf(record.effortSource, EFFORT_SOURCES) ? record.effortSource : DEFAULT_EFFORT_SOURCE,
-    effortReason: readText(record.effortReason).trim() || DEFAULT_EFFORT_REASON,
+    effortTier: isOneOf(record.effortTier, TIER_VALUES) ? record.effortTier : DEFAULT_EFFORT_TIER,
+    effortSource: isOneOf(record.effortSource, SOURCE_VALUES) ? record.effortSource : DEFAULT_EFFORT_SOURCE,
+    effortReason: textOf(record.effortReason).trim() || DEFAULT_EFFORT_REASON,
     // 可选扩展：缺失就是缺失（保持"没给建议/没算过"），非法值丢弃，不拒载也不硬凑
-    ...readEffortExtras(record),
+    ...parseEffortExtras(record),
   })
 }
 
@@ -714,6 +720,25 @@ export function planFromFile(raw: unknown, options: { allowLegacy?: boolean } = 
   return validateV10(body)
 }
 
+/** 子任务数组：逐条解析并查重；任何一条坏掉整份失败（不返回半个计划） */
+function readSubtasks(raw: unknown, planId: string): Result<Subtask[], Failure> {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return fail(failure('STORE_CORRUPT', `计划 ${planId} 没有可执行的子任务`))
+  }
+  const subtasks: Subtask[] = []
+  const seen = new Set<string>()
+  for (const [index, item] of raw.entries()) {
+    const parsed = readSubtask(item, index)
+    if (!parsed.ok) return fail(parsed.error)
+    if (seen.has(parsed.value.id)) {
+      return fail(failure('STORE_CORRUPT', `计划 ${planId} 的子任务 id 重复：${parsed.value.id}`))
+    }
+    seen.add(parsed.value.id)
+    subtasks.push(parsed.value)
+  }
+  return ok(subtasks)
+}
+
 function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
   const planId = typeof body.planId === 'string' ? body.planId.trim() : ''
   if (!planId) return fail(failure('STORE_CORRUPT', '计划缺少 planId'))
@@ -723,21 +748,9 @@ function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
     return fail(failure('STORE_CORRUPT', `计划 ${planId} 的状态不合法：${String(stateRaw)}`))
   }
 
-  const subtasksRaw = body.subtasks
-  if (!Array.isArray(subtasksRaw) || subtasksRaw.length === 0) {
-    return fail(failure('STORE_CORRUPT', `计划 ${planId} 没有可执行的子任务`))
-  }
-  const subtasks: Subtask[] = []
-  const seen = new Set<string>()
-  for (const [index, item] of subtasksRaw.entries()) {
-    const parsed = readSubtask(item, index)
-    if (!parsed.ok) return fail(parsed.error)
-    if (seen.has(parsed.value.id)) {
-      return fail(failure('STORE_CORRUPT', `计划 ${planId} 的子任务 id 重复：${parsed.value.id}`))
-    }
-    seen.add(parsed.value.id)
-    subtasks.push(parsed.value)
-  }
+  const subtasksParsed = readSubtasks(body.subtasks, planId)
+  if (!subtasksParsed.ok) return fail(subtasksParsed.error)
+  const subtasks = subtasksParsed.value
 
   const recordsRaw = body.records && typeof body.records === 'object' ? (body.records as Record<string, unknown>) : {}
   const records: Record<string, SubtaskRecord> = {}
@@ -747,38 +760,37 @@ function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
     records[subtask.id] = parsed.value
   }
 
-  const createdAt = readTimestamp(body.createdAt, Date.now())
-  const updatedAt = readTimestamp(body.updatedAt, createdAt)
-  const task = readText(body.task)
-  const intent = readText(body.intent)
-  const plan: Plan = {
+  const createdAt = timestampOf(body.createdAt, Date.now())
+  const updatedAt = timestampOf(body.updatedAt, createdAt)
+  const task = textOf(body.task)
+  const intent = textOf(body.intent)
+  return ok({
     schemaVersion: SCHEMA_VERSION,
     planId,
-    sessionId: readOptionalId(body.sessionId),
-    sourceMessageId: readOptionalId(body.sourceMessageId),
-    fingerprint: readText(body.fingerprint) || stableId(task.trim().toLowerCase(), 32),
-    cwd: readOptionalId(body.cwd),
+    sessionId: idOrNull(body.sessionId),
+    sourceMessageId: idOrNull(body.sourceMessageId),
+    fingerprint: textOf(body.fingerprint) || stableId(task.trim().toLowerCase(), 32),
+    cwd: idOrNull(body.cwd),
     task,
-    taskSummary: readText(body.taskSummary) || intent,
+    taskSummary: textOf(body.taskSummary) || intent,
     intent,
     createdAt,
     updatedAt,
     state: isOneOf(stateRaw, PLAN_STATES) ? stateRaw : 'draft',
     subtasks,
     records,
-    budget: readBudget(body.budget, subtasks.length),
-    usage: readPlanUsage(body.usage),
-    triage: readTriage(body.triage),
-    notes: readStringList(body.notes).slice(-40),
-    pendingQuestions: readStringList(body.pendingQuestions),
-    degradation: readTextOrNull(body.degradation),
+    budget: parseBudget(body.budget, subtasks.length),
+    usage: parseUsage(body.usage),
+    triage: parseTriage(body.triage),
+    notes: stringList(body.notes).slice(-40),
+    pendingQuestions: stringList(body.pendingQuestions),
+    degradation: textOrNull(body.degradation),
     // 9.1.0 新增：缺字段按默认补齐（旧 v10 档照样能读，不许因此拒载）
-    effortMode: isOneOf(body.effortMode, EFFORT_MODES) ? body.effortMode : 'adaptive',
-    qualityMode: readQualityMode(body.qualityMode),
+    effortMode: isOneOf(body.effortMode, MODE_VALUES) ? body.effortMode : 'adaptive',
+    qualityMode: qualityModeOf(body.qualityMode),
     economyMode: body.economyMode === true,
-    estimatedCost: readEstimatedCost(body.estimatedCost),
-  }
-  return ok(plan)
+    estimatedCost: parseCost(body.estimatedCost),
+  })
 }
 
 /**
@@ -786,8 +798,8 @@ function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
  * 状态无法识别时按 blocked 展示（这样最安全：不会把旧计划直接拿去跑），并把原因写进 degradation。
  */
 function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
-  const subtasksRaw = Array.isArray(body.subtasks) ? body.subtasks : []
-  const subtasks = subtasksRaw.map((item) => {
+  const rawSubtasks = Array.isArray(body.subtasks) ? body.subtasks : []
+  const subtasks = rawSubtasks.map((item) => {
     const record = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
     // 契约 §2 的升级默认值：旧计划一律按"重档 + 旧计划默认"展示，不冒充新定档结果
     return {
@@ -800,10 +812,10 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
     }
   })
   // 旧档记录里的状态名可能对不上 9.1.0：无法识别的按 blocked 展示（最安全，不会被当成可执行）
-  const recordsRaw = body.records && typeof body.records === 'object' ? (body.records as Record<string, unknown>) : {}
+  const rawRecords = body.records && typeof body.records === 'object' ? (body.records as Record<string, unknown>) : {}
   const records: Record<string, unknown> = {}
   let stateFixes = 0
-  for (const [key, value] of Object.entries(recordsRaw)) {
+  for (const [key, value] of Object.entries(rawRecords)) {
     const record = value && typeof value === 'object' ? { ...(value as Record<string, unknown>) } : {}
     if (record.state !== undefined && !isOneOf(record.state, SUBTASK_STATES)) {
       record.state = 'blocked'
@@ -821,8 +833,8 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
     schemaVersion: SCHEMA_VERSION,
     state,
     sourceMessageId: null,
-    fingerprint: stableId(readText(body.task), 32),
-    taskSummary: readText(body.intent),
+    fingerprint: stableId(textOf(body.task), 32),
+    taskSummary: textOf(body.intent),
     subtasks,
     records,
     notes: [],

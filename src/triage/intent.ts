@@ -1,4 +1,4 @@
-// 意图解析与校验（9.1.0 第四次全量重写）。
+// 意图解析与校验（9.1.0 第五次全量重写）。
 //
 // 四类结论：
 //   ask    —— 需要先向用户确认（用户明确要求先问，或任务信息确实不足）
@@ -12,8 +12,10 @@
 //   2) 校验模型生成的问题确实是"具体、能回答、能对上任务"的问题；
 //   3) 保留独立的 classifyIntent 入口，供单测与工具复用（不参与主流程）。
 //
-// 第四次的写法：把"拒收口径"做成一张可逐条勾选的表（QUESTION_GATES），
-// 把"kind 同义写法"做成有序匹配表（KIND_MATCHERS）。判定顺序、过滤口径、
+// 第五次的组织方式：把"拒收口径"排成一张可逐条勾选的表（QUESTION_GATES），
+// 把"kind 同义写法"排成有序匹配表（KIND_MATCHERS），再让三个入口各取所需：
+// validateQuestions 只走"过滤表"，parseIntentPayload 只走"收窄表"，
+// classifyIntent 负责"模型调用 → 收窄 → 兜底"的顺序。判定顺序、过滤口径、
 // 兜底文字与上一版完全一致，行为差异应为零。
 
 import type { Failure } from '../core/errors.js'
@@ -42,7 +44,7 @@ export const INTENT_INSTRUCTION = [
   '不许问"你要我问什么""哪些地方需要确认"这种空话，也不许问"是/否"废话题。',
 ].join('\n')
 
-/* ── 1. 问题过滤口径 ───────────────────────────────────────────────── */
+/* ── 一、问题过滤口径 ─────────────────────────────────────────────── */
 
 /** 空话问题：等于把"该问什么"又丢回给用户，问了也补不出信息 */
 const FILLER_QUESTION =
@@ -77,7 +79,7 @@ const QUESTION_GATES: readonly QuestionGate[] = [
   { name: '空泛问法', reject: (question) => VAGUE_QUESTION.test(question) },
 ]
 
-/* ── 2. 问题是否"扎根"在任务里 ─────────────────────────────────────── */
+/* ── 二、问题是否"扎根"在任务里 ───────────────────────────────────── */
 
 /** 两字片段：中文里最小的、能表达含义的比对单位 */
 const GRAM_SIZE = 2
@@ -132,7 +134,7 @@ export function validateQuestions(questions: readonly string[], task: string): s
   return accepted
 }
 
-/* ── 3. kind 收窄 ───────────────────────────────────────────────────── */
+/* ── 三、kind 收窄 ─────────────────────────────────────────────────── */
 
 type KindMatcher = { readonly kind: IntentKind; readonly hit: (value: string, has: (word: string) => boolean) => boolean }
 
@@ -175,7 +177,7 @@ export function parseIntentPayload(text: string): IntentResult | null {
   return { kind, questions, reason, source: 'model' }
 }
 
-/* ── 4. 独立入口（兼容用） ─────────────────────────────────────────── */
+/* ── 四、独立入口（兼容用） ────────────────────────────────────────── */
 
 export interface IntentDeps {
   callModel?: (prompt: string) => Promise<{ ok: true; text: string } | { ok: false; error: Failure }>

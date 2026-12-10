@@ -1,6 +1,7 @@
-// DSH 宿主接口声明（9.1.0 第四次全量重写）。
+// DSH 宿主接口声明（9.1.0 第五次全量重写）。
 // 原则：只声明"本插件真的会用到"的宿主契约，逐项对照本机 @deepseek-ai/dsh 的公开声明。
 // 本文件几乎全是类型；运行时只导出一个纯函数 extractTextContent，方便单测与 mock。
+// 章节顺序按"数据形状 → 会话 → 模型 → 子代理 → 平台服务 → 交互 → 拦截 → 上下文"排列。
 
 /* ── 一、JSON Schema 与工具定义 ─────────────────────────────────────── */
 
@@ -340,9 +341,8 @@ function isTextBlock(block: unknown): block is { type: 'text'; text: string } {
 export function extractTextContent(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
-  const parts: string[] = []
-  for (const block of content) {
-    if (isTextBlock(block)) parts.push(block.text)
-  }
-  return parts.join('\n')
+  return content
+    .filter(isTextBlock)
+    .map((block) => block.text)
+    .join('\n')
 }
