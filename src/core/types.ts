@@ -127,6 +127,8 @@ export interface SubtaskRecord {
   verify: VerifyOutcome | null
   judge: JudgeOutcome | null
   failure: Failure | null
+  /** 子代理最后一次交卷的原文（用于解析器修复后重新核验，避免重跑子代理白花钱） */
+  evidenceText: string | null
   /** 实测用量（来自模型 usage） */
   inputTokens: number
   outputTokens: number

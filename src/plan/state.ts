@@ -29,7 +29,7 @@ export const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly Subtask
   judging: ['done', 'repairing', 'blocked', 'skipped'],
   repairing: ['running', 'judging', 'blocked', 'skipped'],
   done: [],
-  blocked: ['pending', 'ready', 'running', 'skipped'],
+  blocked: ['pending', 'ready', 'running', 'done', 'skipped'],
   skipped: ['pending', 'ready'],
 }
 

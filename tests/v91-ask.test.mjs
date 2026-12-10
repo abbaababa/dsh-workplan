@@ -79,3 +79,21 @@ test('模型不出题时如实返回 fallback，不编造问题', async () => {
   assert.equal(generated.source, 'fallback')
   assert.equal(generated.questions.length, 0)
 })
+test('可多选的问题：模型标记 multiSelect 后，选项卡片允许同时选（不再逼用户二选一）', () => {
+  const parsed = parseQuestionsPayload(
+    JSON.stringify({
+      questions: [
+        {
+          header: '口径',
+          question: '报告需要包含哪些内容？',
+          options: ['历史事实', '概率情景', '公司基本面'],
+          recommended: 0,
+          multiSelect: true,
+        },
+      ],
+    }),
+    TASK,
+  )
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0].multiSelect, true)
+})

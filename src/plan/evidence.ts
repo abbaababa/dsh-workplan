@@ -80,12 +80,28 @@ function parseAcceptanceLines(lines: readonly string[]): Map<string, { result: C
   return map
 }
 
+/**
+ * 清洗产物路径：真实交卷里常把说明写在路径后面，例如
+ *   /Users/x/清单.csv（工作区根目录的同字节副本，cmp 比对 IDENTICAL）
+ * 旧实现把整段当路径 → 真文件被判"不存在"，整份计划被误杀。
+ */
+export function cleanPathRef(raw: string): string {
+  let ref = String(raw ?? '').trim()
+  // 先砍掉字段分隔符之后的字节/指纹段（有些交卷把 "| bytes:" 写进了 path 行）
+  const bar = ref.indexOf('|')
+  if (bar >= 0) ref = ref.slice(0, bar).trim()
+  // 路径后面若跟着中文/英文说明（括号或逗号开头），从第一个注释符处截断
+  const cut = ref.search(/[（(，,；;。]/)
+  if (cut > 0) ref = ref.slice(0, cut).trim()
+  return ref
+}
+
 function parseArtifacts(lines: readonly string[]): Artifact[] {
   const artifacts: Artifact[] = []
   for (const line of lines) {
     const match = /^-?\s*path\s*[:：]\s*(.+?)(?:\s*\|\s*bytes\s*[:：]\s*(\d+))?(?:\s*\|\s*sha256\s*[:：]\s*([a-f0-9]*))?$/i.exec(line)
     if (!match?.[1]) continue
-    const ref = match[1].trim()
+    const ref = cleanPathRef(match[1])
     if (!ref) continue
     artifacts.push({
       kind: 'file',
@@ -98,18 +114,37 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
 }
 
 function parseCommands(lines: readonly string[]): CommandProof[] {
+  // 兼容两种交卷写法：
+  //   - cmd: npm test | exit: 0 | output: ...
+  //   - cmd: npm test\n  exit: 0\n  output: ...
+  const chunks: string[] = []
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (/^-?\s*cmd\s*[:：]/i.test(line)) {
+      chunks.push(line.replace(/^-?\s*cmd\s*[:：]\s*/i, ''))
+      continue
+    }
+    if (chunks.length > 0 && /^(exit|output)\s*[:：]/i.test(line)) {
+      chunks[chunks.length - 1] += ` | ${line}`
+    }
+  }
   const commands: CommandProof[] = []
-  for (const line of lines) {
-    const match = /^-?\s*cmd\s*[:：]\s*(.+?)(?:\s*\|\s*exit\s*[:：]\s*(-?\d+))?(?:\s*\|\s*output\s*[:：]\s*(.*))?$/i.exec(line)
-    if (!match?.[1]) continue
-    const cmd = match[1].trim()
+  for (const chunk of chunks) {
+    const parts = chunk.split('|').map((part) => part.trim())
+    const cmd = parts[0] ?? ''
     if (!cmd) continue
-    commands.push({
-      cmd,
-      exit: match[2] !== undefined ? Number(match[2]) : null,
-      source: 'self',
-      output: match[3] ? match[3].slice(0, 400) : null,
-    })
+    let exit: number | null = null
+    let output: string | null = null
+    for (const part of parts.slice(1)) {
+      const exitMatch = /^exit\s*[:：]\s*(-?\d+)/i.exec(part)
+      if (exitMatch?.[1] !== undefined) {
+        exit = Number(exitMatch[1])
+        continue
+      }
+      const outputMatch = /^output\s*[:：]\s*(.*)$/i.exec(part)
+      if (outputMatch) output = (outputMatch[1] ?? '').slice(0, 400)
+    }
+    commands.push({ cmd, exit, source: 'self', output })
   }
   return commands
 }

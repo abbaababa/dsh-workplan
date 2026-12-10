@@ -32,7 +32,7 @@ import { buildSessionNotice, buildSubtaskBrief } from './plan/brief.js'
 import { decomposeLocal, needsModelPlanning, normalizeModelPayload, plannerPrompt, shortenPaths } from './plan/decompose.js'
 import { assessAmbiguity } from './plan/ambiguity.js'
 import { addNote, addUsage, createPlan, createRecord, isFinished, planProgress, refreshReady, setPlanState, summarizePlan } from './plan/plan.js'
-import { pushNote, resetRetryableSubtasks } from './plan/state.js'
+import { pushNote } from './plan/state.js'
 import { askClarification, generateQuestions, spliceAnswers, toAskQuestions } from './plan/ask.js'
 import type { AskQuestion } from './plan/ask.js'
 import { PlanStore } from './persist/store.js'
@@ -750,7 +750,6 @@ export class WorkplanService {
       setPlanState(plan, 'ready', '用户已确认，问题清单清空')
       this.store.save(plan)
     }
-    resetRetryableSubtasks(plan)
     refreshReady(plan)
 
     const work = (async (): Promise<Result<RunResult, Failure>> => {

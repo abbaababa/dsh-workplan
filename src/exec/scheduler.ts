@@ -20,6 +20,7 @@ import { planProgress, refreshReady, setSubtaskState, summarizePlan } from '../p
 import type { JudgeOutcome, Plan, PlanState, PlanUsage, Subtask, SubtaskReport, SubtaskState } from '../core/types.js'
 import { parseEvidence } from '../plan/evidence.js'
 import { blockDownstream, readySubtasks } from '../plan/graph.js'
+import { pushNote, resetRetryableSubtasks } from '../plan/state.js'
 import { decideRepair } from './repair.js'
 import { verifyReport } from './verify.js'
 import type { VerifyContext } from './verify.js'
@@ -104,6 +105,15 @@ export async function runPlan(plan: Plan, deps: SchedulerDeps, options: RunOptio
     if (!moved.ok) return fail(moved.error)
   }
 
+  // 先尝试"用已交证据重新核验"：解析器修复后不必重跑子代理
+  await recoverBlockedEvidence(plan, deps)
+  const resetCount = resetRetryableSubtasks(plan)
+  if (resetCount > 0) {
+    pushNote(plan, `恢复执行：${resetCount} 个子任务复位重试`)
+    deps.persist(plan)
+  }
+  refreshReady(plan)
+
   const concurrency = Math.max(1, Math.min(6, Math.floor(deps.concurrency)))
   let budgetPaused = false
 
@@ -158,6 +168,54 @@ export async function runPlan(plan: Plan, deps: SchedulerDeps, options: RunOptio
 
   deps.persist(plan)
   return ok(summarize(plan))
+}
+
+/**
+ * 恢复核验：对"卡住但留有交卷原文"的子任务，用当前解析器重新解析+核验。
+ * 通过就不重跑子代理（省钱、也不会把已经做好的活再做一遍）；不通过则保持卡住。
+ */
+async function recoverBlockedEvidence(plan: Plan, deps: SchedulerDeps): Promise<number> {
+  let recovered = 0
+  for (const subtask of plan.subtasks) {
+    const record = plan.records[subtask.id]
+    if (!record || record.state !== 'blocked' || !record.evidenceText) continue
+    const parsed = parseEvidence(record.evidenceText, { nonce: subtask.nonce, subtask })
+    if (!parsed.ok || !parsed.report) continue
+    const verify = verifyReport(
+      subtask,
+      { report: parsed.report, evidenceOk: true },
+      { ...deps.verifyContext, ...(record.startedAt !== null ? { startedAt: record.startedAt } : {}) },
+    )
+    if (!verify.passed) continue
+    let judge = record.judge
+    if (!judge?.passed) {
+      const judged = await deps.judge(subtask, parsed.report, verify)
+      if (!judged.ok || !judged.value.passed) continue
+      judge = judged.value
+    }
+    const moved = setSubtaskState(plan, subtask.id, 'done', {
+      finishedAt: Date.now(),
+      report: parsed.report,
+      verify,
+      judge,
+      failure: null,
+    })
+    if (!moved.ok) continue
+    pushNote(plan, `恢复核验：${subtask.id} 用已交证据重新核验通过，未重跑子代理`)
+    recovered += 1
+  }
+  if (recovered > 0) {
+    // 上游恢复后，把"等它"的下游放回 pending，让它们正常继续
+    for (const subtask of plan.subtasks) {
+      const record = plan.records[subtask.id]
+      if (!record || record.state !== 'blocked') continue
+      const depsDone = subtask.dependsOn.every((id) => plan.records[id]?.state === 'done')
+      if (!depsDone) continue
+      setSubtaskState(plan, subtask.id, 'pending', { failure: null })
+    }
+    deps.persist(plan)
+  }
+  return recovered
 }
 
 function markInFlightSkipped(plan: Plan): void {
@@ -316,7 +374,7 @@ async function executeOnce(
   if (!parsed.ok || !parsed.report) {
     const verify = verifyReport(subtask, { report: emptyReport(), evidenceOk: false }, { ...deps.verifyContext, ...(record.startedAt !== null ? { startedAt: record.startedAt } : {}) })
     const withGap = { ...verify, gaps: [parsed.error || '证据块不合规', ...verify.gaps].slice(0, 6), passed: false }
-    setSubtaskState(plan, subtask.id, 'judging', { verify: withGap, report: null })
+    setSubtaskState(plan, subtask.id, 'judging', { verify: withGap, report: null, evidenceText: output.value.text })
     deps.persist(plan)
     return ok({ cancelled: false, report: emptyReport(), verify: withGap, judge: null })
   }
@@ -337,7 +395,7 @@ async function executeOnce(
     if (judged.ok) judge = judged.value
     else judge = { passed: false, score: 0, gaps: [judged.error.publicMessage], reason: judged.error.message }
   }
-  setSubtaskState(plan, subtask.id, 'judging', { report, verify, judge })
+  setSubtaskState(plan, subtask.id, 'judging', { report, verify, judge, evidenceText: output.value.text })
   deps.persist(plan)
   return ok({ cancelled: false, report, verify, judge })
 }

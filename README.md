@@ -65,7 +65,7 @@ commands:
 ```bash
 npm run check   # 分层检查 + tsc 严格模式
 npm run build   # src → lib，src/client.ts → client.js
-npm test        # 构建 + 123 项测试
+npm test        # 构建 + 132 项测试
 ```
 
 架构与接口契约见 `docs/9.1.0-architecture.md`；9.0.0 的旧测试归档在 `tests/v9-legacy/`（保留追溯，不再运行）。

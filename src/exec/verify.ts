@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import type { CommandProof, Subtask, SubtaskReport, VerifyOutcome } from '../core/types.js'
-import { coverAcceptance } from '../plan/evidence.js'
+import { cleanPathRef, coverAcceptance } from '../plan/evidence.js'
 
 const FORBIDDEN_SHELL = /[;&|><`$(){}[\]\n]/
 const HASH = /^[a-f0-9]{64}$/i
@@ -159,44 +159,47 @@ export function verifyReport(subtask: Subtask, input: VerifyInput | SubtaskRepor
   }
 
   // 主产物：交付物看起来是文件，就必须真实存在且非空
-  if (looksLikeFile(subtask.deliverable)) {
-    const path = resolvePath(context.cwd, subtask.deliverable)
+  const deliverableRef = cleanPathRef(subtask.deliverable)
+  if (looksLikeFile(deliverableRef)) {
+    const path = resolvePath(context.cwd, deliverableRef)
     try {
       const stat = statSync(path)
-      if (!stat.isFile()) gaps.push(`主产物不是文件：${subtask.deliverable}`)
-      else if (stat.size === 0) gaps.push(`主产物是空文件：${subtask.deliverable}`)
+      if (!stat.isFile()) gaps.push(`主产物不是文件：${deliverableRef}`)
+      else if (stat.size === 0) gaps.push(`主产物是空文件：${deliverableRef}`)
     } catch {
-      gaps.push(`主产物不存在：${subtask.deliverable}`)
+      gaps.push(`主产物不存在：${deliverableRef}`)
     }
   }
 
   // 声明的产物：存在 + 非空 + 字节/指纹一致
   for (const artifact of report.artifacts) {
     if (artifact.kind !== 'file') continue
-    const path = resolvePath(context.cwd, artifact.ref)
+    const ref = cleanPathRef(artifact.ref)
+    const path = resolvePath(context.cwd, ref)
     let size = 0
     try {
       const stat = statSync(path)
+      if (stat.isDirectory()) continue // 目录产物：存在即可（不核对字节/指纹）
       if (!stat.isFile()) {
-        gaps.push(`产物不是文件：${artifact.ref}`)
+        gaps.push(`产物不是文件：${ref}`)
         continue
       }
       size = stat.size
       if (size === 0) gaps.push(`产物是空文件：${artifact.ref}`)
     } catch {
-      gaps.push(`产物不存在：${artifact.ref}`)
+      gaps.push(`产物不存在：${ref}`)
       continue
     }
     if (artifact.bytes !== null && artifact.bytes !== size) {
-      gaps.push(`产物大小不符：${artifact.ref}（声明 ${artifact.bytes}，实际 ${size}）`)
+      gaps.push(`产物大小不符：${ref}（声明 ${artifact.bytes}，实际 ${size}）`)
     }
     if (artifact.sha256 !== null) {
       if (!HASH.test(artifact.sha256)) {
-        gaps.push(`产物指纹格式不对：${artifact.ref}`)
+        gaps.push(`产物指纹格式不对：${ref}`)
       } else {
         const actual = digest(path)
-        if (actual === null) gaps.push(`产物无法计算指纹：${artifact.ref}`)
-        else if (actual.toLowerCase() !== artifact.sha256.toLowerCase()) gaps.push(`产物指纹不一致：${artifact.ref}`)
+        if (actual === null) gaps.push(`产物无法计算指纹：${ref}`)
+        else if (actual.toLowerCase() !== artifact.sha256.toLowerCase()) gaps.push(`产物指纹不一致：${ref}`)
       }
     }
   }
@@ -204,11 +207,12 @@ export function verifyReport(subtask: Subtask, input: VerifyInput | SubtaskRepor
   if (subtask.readOnly) {
     for (const artifact of report.artifacts) {
       if (artifact.kind !== 'file') continue
-      const path = resolvePath(context.cwd, artifact.ref)
+      const ref = cleanPathRef(artifact.ref)
+      const path = resolvePath(context.cwd, ref)
       try {
         const stat = statSync(path)
         if (context.startedAt !== undefined && stat.mtimeMs > context.startedAt + 1_000) {
-          gaps.push(`只读任务改写了文件：${artifact.ref}`)
+          gaps.push(`只读任务改写了文件：${ref}`)
         }
       } catch {
         // 不存在的问题上面已经记过

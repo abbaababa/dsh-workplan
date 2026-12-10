@@ -40,10 +40,10 @@ export interface AssessDeps {
 
 export const ASSESS_INSTRUCTION = [
   '你是任务会诊器。读完用户消息，只输出一个 JSON：',
-  '{"complex":true,"ask":false,"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2"],"recommended":0}],"reason":"不超过30字"}',
+  '{"complex":true,"ask":false,"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2"],"recommended":0,"multiSelect":false}],"reason":"不超过30字"}',
   'complex：需要多步骤、读写文件、多个产物、专业分析或验证才为 true；一句话能答完、不读写文件为 false。',
   'ask：只有"不问就会做错"时才为 true；用户明确要求"先问再开始"时必须为 true。',
-  'questions：ask 为 true 时给 1-3 个问题；每个问题 2-4 个互斥、具体、能直接点选的选项（每个不超过 30 字），推荐项由 recommended 指定；',
+  'questions：ask 为 true 时给 1-3 个问题；每个问题 2-4 个互斥、具体、能直接点选的选项（每个不超过 30 字），推荐项由 recommended 指定；多个选项可同时成立时 multiSelect=true；',
   '禁止问"你要我问什么""哪些地方需要确认"这类空话；任务里已写明的不要问；不要问"是/否"这种废话题。',
 ].join('\n')
 

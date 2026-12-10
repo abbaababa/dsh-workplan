@@ -25,13 +25,14 @@ export interface AskQuestion {
 
 export const QUESTIONS_INSTRUCTION = [
   '你要为用户的一项任务补问"不确认就会做错"的信息。只输出 JSON：',
-  '{"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2","选项3"],"recommended":0}]}',
+  '{"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2","选项3"],"recommended":0,"multiSelect":false}]}',
   '规则：',
   '1) 最多 3 个问题；每个问题 2-4 个**互斥、具体、能直接点选**的选项，每个选项不超过 30 字；',
   '2) 选项必须是"不同做法/不同口径"，不能是"是/否/随便"这种废话；推荐项放在 recommended 指定的位置；',
   '3) 问题必须指向任务里的具体内容（对象/数据/时间/格式/验收口径）；任务里已写明的不要问；',
   '4) 禁止问"你要我问什么""哪些地方需要确认"这类空话；',
-  '5) 用户永远可以自定义补充，所以不要把"其他"写进选项。',
+  '5) 用户永远可以自定义补充，所以不要把"其他"写进选项；',
+  '6) 如果多个选项可以同时成立（例如“两种口径都要”），把 multiSelect 设为 true，否则 false。',
 ].join('\n')
 
 export interface GenerateQuestionsDeps {
@@ -83,11 +84,13 @@ export function parseQuestionsPayload(text: string, task: string): AskQuestion[]
       const recommendedRaw = typeof item.recommended === 'number' ? Math.floor(item.recommended) : 0
       const recommended = recommendedRaw >= 0 && recommendedRaw < options.length ? recommendedRaw : 0
       const header = readString(item.header, 20) ?? undefined
+      const multiSelect = item.multiSelect === true
       accepted.push({
         question,
         options,
         recommended,
         ...(header ? { header } : {}),
+        ...(multiSelect ? { multiSelect: true } : {}),
       })
       if (accepted.length >= 3) break
     }

@@ -60,6 +60,7 @@ export function createRecord(subtaskId: string): SubtaskRecord {
     verify: null,
     judge: null,
     failure: null,
+    evidenceText: null,
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
@@ -141,6 +142,7 @@ export interface RecordPatch extends SubtaskPatch {
   report?: SubtaskRecord['report']
   verify?: SubtaskRecord['verify']
   judge?: SubtaskRecord['judge']
+  evidenceText?: string | null
   inputTokens?: number
   outputTokens?: number
   cacheReadTokens?: number
@@ -172,6 +174,7 @@ function applyRecordPatch(record: SubtaskRecord, patch: RecordPatch): void {
   if (patch.report !== undefined) record.report = patch.report
   if (patch.verify !== undefined) record.verify = patch.verify
   if (patch.judge !== undefined) record.judge = patch.judge
+  if (patch.evidenceText !== undefined) record.evidenceText = patch.evidenceText
   if (patch.inputTokens !== undefined) record.inputTokens = Math.max(0, Math.floor(patch.inputTokens))
   if (patch.outputTokens !== undefined) record.outputTokens = Math.max(0, Math.floor(patch.outputTokens))
   if (patch.cacheReadTokens !== undefined) record.cacheReadTokens = Math.max(0, Math.floor(patch.cacheReadTokens))
@@ -370,6 +373,7 @@ function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
       ...(rawRecord.verify && typeof rawRecord.verify === 'object' ? { verify: rawRecord.verify as SubtaskRecord['verify'] } : {}),
       ...(rawRecord.judge && typeof rawRecord.judge === 'object' ? { judge: rawRecord.judge as SubtaskRecord['judge'] } : {}),
       ...(rawRecord.failure && typeof rawRecord.failure === 'object' ? { failure: rawRecord.failure as SubtaskRecord['failure'] } : {}),
+      ...(typeof rawRecord.evidenceText === 'string' ? { evidenceText: rawRecord.evidenceText } : {}),
     }
   }
   const plan: Plan = {

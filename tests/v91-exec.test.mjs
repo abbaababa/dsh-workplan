@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { verifyReport, commandAllowed, tokenizeCommand, runCommand } from '../lib/exec/verify.js'
+import { cleanPathRef, parseEvidence } from '../lib/plan/evidence.js'
+import { setSubtaskState } from '../lib/plan/plan.js'
 import { judgeReport, buildJudgePrompt, parseJudgePayload } from '../lib/exec/judge.js'
 import { decideRepair, buildRepairBrief } from '../lib/exec/repair.js'
 import { runPlan, finalizePlan } from '../lib/exec/scheduler.js'
@@ -394,4 +396,92 @@ test('命令解析：缺引号/带 shell 元字符一律拒绝', () => {
   assert.equal(commandAllowed('cat a.txt | wc -l'), false)
   assert.equal(commandAllowed('echo $(whoami)'), false)
   assert.equal(tokenizeCommand('cat "a b.txt"')?.args[0], 'a b.txt')
+})
+
+test('产物路径后面带中文说明：清洗后按真实文件核验（真机缺陷回归）', () => {
+  const real = join(cwd, '2026_remaining_trading_days.csv')
+  writeFileSync(real, 'date,is_trading\n2026-12-11,1\n')
+  const annotated = `${real}（工作区根目录的同字节副本，cmp 比对 IDENTICAL）`
+  assert.equal(cleanPathRef(annotated), real)
+  assert.equal(cleanPathRef(`${real}（说明`), real)
+  assert.equal(cleanPathRef(`${real}，说明`), real)
+  const parsed = parseEvidence(
+    `<<<WP-EVIDENCE nonce=NONCE1>>>\nstatus: done\nsummary: 做了日历\nacceptance:\nA1: pass | ${real} 共 2 行\nartifacts:\n- path: ${annotated} | sha256: \n<<<END-WP-EVIDENCE>>>`,
+    { nonce: 'NONCE1', subtask: subtask({ kind: 'data', deliverable: '交付物' }) },
+  )
+  assert.equal(parsed.ok, true)
+  const outcome = verifyReport(subtask({ kind: 'data', deliverable: '交付物' }), parsed.report, { cwd, runCommands: false })
+  assert.equal(outcome.passed, true, JSON.stringify(outcome.gaps))
+})
+
+test('目录产物：存在即可，不因"不是文件"被判失败', () => {
+  const dir = join(cwd, 'sanqi_T1_calendar_20261211')
+  mkdirSync(dir, { recursive: true })
+  const parsed = parseEvidence(
+    `<<<WP-EVIDENCE nonce=NONCE1>>>\nstatus: done\nsummary: 目录已生成\nacceptance:\nA1: pass | 目录内 3 个文件\nartifacts:\n- path: ${dir}（口径说明目录） | bytes: \n<<<END-WP-EVIDENCE>>>`,
+    { nonce: 'NONCE1', subtask: subtask({ kind: 'data', deliverable: '交付物' }) },
+  )
+  assert.equal(parsed.ok, true)
+  const outcome = verifyReport(subtask({ kind: 'data', deliverable: '交付物' }), parsed.report, { cwd, runCommands: false })
+  assert.equal(outcome.passed, true, JSON.stringify(outcome.gaps))
+})
+
+test('恢复核验：解析器修好后用已交证据通过，不重跑子代理（真机缺陷回归）', async () => {
+  const plan = makePlan(2)
+  const first = plan.subtasks[0]
+  const second = plan.subtasks[1]
+  const goodEvidence = toEvidenceBlock(
+    {
+      status: 'done',
+      summary: '日历已完成',
+      acceptance: first.acceptance.map((item) => ({ id: item.id, criterion: item.text, result: 'pass', evidence: '2026-12-11 至 12-31 共 15 个交易日' })),
+      artifacts: [],
+      commands: [],
+      question: null,
+      options: [],
+    },
+    first.nonce,
+  )
+  setSubtaskState(plan, first.id, 'blocked', { finishedAt: Date.now(), evidenceText: goodEvidence, failure: { code: 'VERIFY_FAILED', message: '旧解析器误杀', publicMessage: '旧解析器误杀', retryable: false } })
+  setSubtaskState(plan, second.id, 'blocked', { finishedAt: Date.now() })
+
+  let executed = 0
+  const outcome = await runPlan(plan, {
+    executor: fakeExecutor(async ({ subtask }) => {
+      executed += 1
+      return ok({ text: evidenceFor(subtask), stopReason: 'completed', childId: 'c1', estimatedTokens: 20 })
+    }),
+    judge: async () => ok({ passed: true, score: 100, gaps: [], reason: 'ok' }),
+    verifyContext: { cwd, runCommands: false },
+    persist: () => {},
+    ledger: new Ledger(plan),
+    concurrency: 1,
+    maxRepairs: 0,
+    buildBrief: () => 'brief',
+  })
+  assert.equal(outcome.ok, true)
+  assert.equal(plan.records[first.id].state, 'done', '旧证据应被重新核验通过')
+  assert.equal(executed, 1, '只应执行被复位的那一个子任务，不重跑已交卷的')
+  assert.equal(plan.records[second.id].state, 'done')
+})
+
+test('命令证据：多行写法（cmd / exit / output 分行）也能正确解析（真机缺陷回归）', () => {
+  const block = [
+    '<<<WP-EVIDENCE nonce=NONCE1>>>',
+    'status: done',
+    'summary: 跑了测试',
+    'acceptance:',
+    'A1: pass | 测试全绿',
+    'commands:',
+    '- cmd: node --test',
+    '  exit: 0',
+    '  output: 12 tests pass',
+    '<<<END-WP-EVIDENCE>>>',
+  ].join('\n')
+  const parsed = parseEvidence(block, { nonce: 'NONCE1', subtask: subtask() })
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.report.commands.length, 1)
+  assert.equal(parsed.report.commands[0].cmd, 'node --test')
+  assert.equal(parsed.report.commands[0].exit, 0)
+  assert.match(String(parsed.report.commands[0].output), /tests pass/)
 })
