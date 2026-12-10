@@ -54,6 +54,7 @@ import type { AskQuestion } from './plan/ask.js'
 import { PlanStore } from './persist/store.js'
 import { TriageCache } from './triage/cache.js'
 import { assessTask } from './triage/classify.js'
+import { isDiscussionOnly } from './triage/rules.js'
 import type { TaskAssessment } from './triage/classify.js'
 
 export interface WorkplanConfig {
@@ -466,6 +467,8 @@ export class WorkplanService {
     if (!message?.text) return
     const text = cleanTaskText(message.text).trim()
     if (text.length < 4) return
+    // 双保险：纯讨论/提问/确认不建计划（classify 里也有同一道闸）
+    if (isDiscussionOnly(text)) return
 
     const seenKey = `${sessionId}::${message.id ?? text.slice(0, 32)}`
     const now = Date.now()

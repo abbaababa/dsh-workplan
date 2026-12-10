@@ -37,7 +37,7 @@ import type { AskQuestion } from '../plan/ask.js'
 import type { CachedAssessment, TriageCache } from './cache.js'
 import type { IntentResult } from './intent.js'
 import { fallbackQuestions, hasClarifyDirective, isMetaAboutPlugin } from '../plan/ambiguity.js'
-import { hasWorkSignal, normalizeTaskText, ruleTriage } from './rules.js'
+import { hasWorkSignal, isDiscussionOnly, normalizeTaskText, ruleTriage } from './rules.js'
 
 export interface TaskAssessment {
   triage: TriageResult
@@ -342,6 +342,15 @@ function fallbackVerdict(text: string, rule: TriageResult | null, directive: boo
 export async function assessTask(rawText: string, deps: AssessDeps = {}): Promise<TaskAssessment> {
   const text = normalizeTaskText(rawText)
   if (!text) return quietAssessment('空消息：没有可执行内容', 'rule')
+  // 真机缺陷修复：讨论/提问/确认不建计划（零成本，先于任何模型调用）
+  if (isDiscussionOnly(text)) {
+    return {
+      triage: { kind: 'simple', confidence: 0.95, reason: '这是讨论/提问/确认，不是要执行的任务', source: 'rule' },
+      intent: { kind: 'meta', questions: [], reason: '讨论/提问/确认：不建计划', source: 'fallback' },
+      questions: [],
+      source: 'rule',
+    }
+  }
 
   const rule = ruleTriage(text)
   // 硬闸门：用户写了"不清楚先问"就必须问（不看"直接做"授权；后者在没有提问要求时才生效）

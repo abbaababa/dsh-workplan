@@ -219,3 +219,35 @@ export function ruleTriage(rawText: string): TriageResult | null {
     `动作/产物信号明确，结构分 ${score}（步骤 ${facts.bullets}、产物 ${facts.deliverables}、硬要求 ${facts.requirements}）`,
   )
 }
+
+// ————————————————————— 讨论/提问 vs 任务 —————————————————————
+//
+// 真机缺陷：用户问"期望值部件具体实现逻辑是什么？""五个部件如何协作？"这类
+// 讨论插件本身的问题，被误判成任务，弹确认卡片甚至自动建计划。
+// 这里用零成本规则挡在会诊之前：**纯提问、且没有明确"要你做东西"的请求**，一律不建计划。
+// 不误杀真任务：出现"帮我/请/给我/开始/执行"或句首动作词，仍然照常走会诊。
+
+const CONFIRM_ONLY = /^(?:已开启|已重载|已重启|已启用|同意|好的|可以|行|没问题|继续|收到|明白|谢谢|多谢)(?:[\s+＋]*[A-Za-z0-9一二三四五六七八九十]*)?[\s!！。.]*$/
+const QUESTION_OPEN = /^(?:为什么|怎么|如何|是否|能否|会不会|可不可以|请问|你觉得|你认为|是不是|有没有|多少|哪些|哪个|什么|什么时候|谁)/
+const QUESTION_TAIL = /[？?]\s*$|(?:吗|呢)\s*[。！!]?\s*$/
+const ASK_HOW = /^(?:为什么|怎么|如何|是否|能否|会不会|可不可以|请问|你觉得|你认为|是不是|有没有)/
+const STRONG_REQUEST = /(帮我|请|麻烦|给我|替我|需要你|开始|执行|跑一下|做一下|写一下|生成|创建|新建|整理|修改|修复|重写|导出|保存|输出|制作)/
+const LEADING_ACTION = /^(?:分析|检查|排查|定位|测试|删除|移动|复制|合并|拆分|汇总|总结|对比|评估|翻译|画|安装|部署|实现|开发|搭建)/
+
+/**
+ * 是不是"只是在讨论/提问/确认"，不是要插件执行任务。
+ * 判定顺序：确认语 → 非问句 → 问句里有没有明确请求 → 以"为什么/怎么/如何"开头且没"帮我" → 视为讨论。
+ */
+export function isDiscussionOnly(rawText: string): boolean {
+  const text = normalizeTaskText(rawText)
+  if (!text) return true
+  if (CONFIRM_ONLY.test(text)) return true
+  if (text.length > 800) return false
+  const question = QUESTION_OPEN.test(text) || QUESTION_TAIL.test(text)
+  if (!question) return false
+  const asksHow = ASK_HOW.test(text)
+  const asksMe = /(帮我|请|麻烦|给我|替我|需要你)/.test(text)
+  if (asksHow && !asksMe) return true
+  if (!STRONG_REQUEST.test(text) && !LEADING_ACTION.test(text)) return true
+  return false
+}
