@@ -219,15 +219,24 @@ export class WorkplanService {
     })
   }
 
+  /** 只有"活着"的计划才算当前计划；done/cancelled 必须让位，否则新任务会被当成"补充"吞掉 */
   private currentPlanFor(sessionId: string): Plan | null {
     const state = this.sessionStateOf(sessionId)
     if (state.currentPlanId) {
       const inMemory = this.active.get(state.currentPlanId)
-      if (inMemory) return inMemory
-      const loaded = this.store.load(state.currentPlanId)
-      if (loaded.ok) {
-        this.active.set(loaded.value.planId, loaded.value)
-        return loaded.value
+      const candidate = inMemory ?? (() => {
+        const loaded = this.store.load(state.currentPlanId as string)
+        return loaded.ok ? loaded.value : null
+      })()
+      if (candidate) {
+        if (candidate.state === 'done' || candidate.state === 'cancelled') {
+          this.updateSession(sessionId, (entry) => {
+            if (entry.currentPlanId === candidate.planId) entry.currentPlanId = null
+          })
+        } else {
+          this.active.set(candidate.planId, candidate)
+          return candidate
+        }
       }
     }
     const live = this.store.liveForSession(sessionId).find((row) => row.state !== 'draft')
@@ -770,7 +779,7 @@ export class WorkplanService {
         total: outcome.value.total,
       })
       this.updateSession(input.sessionId, (entry) => {
-        entry.currentPlanId = plan.planId
+        entry.currentPlanId = plan.state === 'done' || plan.state === 'cancelled' ? null : plan.planId
       })
       return ok({
         state: outcome.value.state,

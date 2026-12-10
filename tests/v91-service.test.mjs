@@ -1,7 +1,7 @@
 // 9.1.0 服务层测试：触发来源过滤、同消息去重、先问再做、自动执行、重启恢复
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -51,6 +51,8 @@ function makeCtx(options = {}) {
     subagents: {
       startActivation: async (request) => {
         activations.push(request)
+        // 模拟子代理真的写出产物（核验会 stat 它）
+        writeFileSync(join(CWD, 'out.md'), 'hello world\n')
         const brief = request.prompt?.[0]?.text ?? ''
         const nonce = /暗号：([A-F0-9]+)/.exec(brief)?.[1] ?? 'NONE'
         const ids = [...brief.matchAll(/^(A\d+) /gm)].map((match) => match[1])
@@ -339,4 +341,40 @@ test('模型给的"概括"出现任务里没有的日期 → 丢弃，改用任�
   const plan = created.value.plan
   assert.ok(plan, '应该建出计划')
   assert.ok(!String(plan.intent).includes('5月8日'), `概括不能带任务里没有的日期：${plan.intent}`)
+})
+
+test('已取消的"当前计划"不能让位 → 新任务必须能建新计划（真机缺陷回归）', async () => {
+  const { ctx } = makeCtx()
+  const service = new WorkplanService(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-s-')), autoRun: false, cacheFile: null })
+  const agent = { id: 'a1', session: { id: 's1', header: {} }, model: { current: () => ({ provider: 'p', model: 'm' }) } }
+  const first = await service.planTask({ sessionId: 's1', agent, task: '把资料整理成报告文件', mode: 'force' })
+  const plan = first.value.plan
+  await service.control({ sessionId: 's1', agent, planId: plan.planId, action: 'cancel' })
+
+  await service.onPreStep(
+    { agent, messages: [userMessage('请把第二份资料也整理成一份完整报告文件，要求通俗易懂。', 'm-next')] },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  const plans = service.payload().plans
+  assert.equal(plans.length, 2, `新任务必须新建计划，实际 ${plans.length} 份`)
+  const fresh = plans.find((row) => row.planId !== plan.planId)
+  assert.ok(fresh && fresh.state !== 'cancelled')
+})
+
+test('已完成的计划不能让位 → 新任务仍能建新计划（真机缺陷回归）', async () => {
+  const { ctx } = makeCtx()
+  const service = new WorkplanService(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-s-')), autoRun: false, cacheFile: null })
+  const agent = { id: 'a1', session: { id: 's1', header: {} }, model: { current: () => ({ provider: 'p', model: 'm' }) } }
+  const created = await service.planTask({ sessionId: 's1', agent, task: '写一个 hello.txt 文件', mode: 'force' })
+  const plan = created.value.plan
+  const run = await service.runPlanFor({ sessionId: 's1', agent, planId: plan.planId, mode: 'wait' })
+  assert.equal(run.ok, true)
+  assert.equal(service.planDetail(plan.planId).state, 'done')
+
+  await service.onPreStep(
+    { agent, messages: [userMessage('请再写一份完整的三七互娱分析报告文件，要求通俗易懂、不超过 500 字。', 'm-after-done')] },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  const plans = service.payload().plans
+  assert.equal(plans.length, 2, `上一份已完成也不能挡住新任务，实际 ${plans.length} 份`)
 })
