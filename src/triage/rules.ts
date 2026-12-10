@@ -242,6 +242,11 @@ const ASKS_ME_EN = /\b(?:can you|could you|would you|please|help me)\b/i
  * 是不是"只是在讨论/提问/确认"，不是要插件执行任务。
  * 判定顺序：确认语 → 非问句 → 问句里有没有明确请求 → 以"为什么/怎么/如何"开头且没"帮我" → 视为讨论。
  */
+/** 确认语（已开启/同意/好的…）：既用于讨论闸门，也用于"待确认计划"的短回答 */
+export function isConfirmationText(rawText: string): boolean {
+  return CONFIRM_ONLY.test(normalizeTaskText(rawText))
+}
+
 export function isDiscussionOnly(rawText: string): boolean {
   const text = normalizeTaskText(rawText)
   if (!text) return true

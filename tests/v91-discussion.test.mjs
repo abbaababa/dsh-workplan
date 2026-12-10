@@ -150,3 +150,25 @@ test('英文提问不误触发，英文任务不误杀', () => {
   assert.equal(isDiscussionOnly('Please write a short report about this directory'), false)
   assert.equal(isDiscussionOnly('Fix the bug and run tests'), false)
 })
+
+test('待确认计划：极短确认语（同意）也会被吸收，不会卡住', async () => {
+  const calls = []
+  const { ctx } = fakeCtx(calls)
+  const service = new WorkplanService(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-disc-s-')), autoRun: false, cacheFile: null })
+  const agent = { id: 'a1', session: { id: 's1', header: {} }, model: { current: () => ({ provider: 'p', model: 'm' }) } }
+  const task = '帮我做个数据分析报告。对以上内容有任何不清楚的地方必须先询问用户得到明确答复后才能开始！'
+  await service.onPreStep(
+    { agent, messages: [{ id: 'm-ask', role: 'user', content: [{ type: 'text', text: task }], source: { kind: 'user' } }] },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  const plan = service.planDetail(service.payload().plans[0].planId)
+  assert.equal(plan.state, 'awaiting-confirm')
+  await service.onPreStep(
+    { agent, messages: [{ id: 'm-yes', role: 'user', content: [{ type: 'text', text: '同意' }], source: { kind: 'user' } }] },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  const after = service.planDetail(plan.planId)
+  assert.equal(after.state, 'ready')
+  assert.match(after.task, /【用户补充确认】/)
+  assert.match(after.task, /同意/)
+})

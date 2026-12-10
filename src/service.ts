@@ -54,7 +54,7 @@ import type { AskQuestion } from './plan/ask.js'
 import { PlanStore } from './persist/store.js'
 import { TriageCache } from './triage/cache.js'
 import { assessTask } from './triage/classify.js'
-import { isDiscussionOnly } from './triage/rules.js'
+import { isConfirmationText, isDiscussionOnly } from './triage/rules.js'
 import type { TaskAssessment } from './triage/classify.js'
 
 export interface WorkplanConfig {
@@ -466,7 +466,15 @@ export class WorkplanService {
     const message = latestUserMessage(payload.messages)
     if (!message?.text) return
     const text = cleanTaskText(message.text).trim()
-    if (text.length < 4) return
+    if (text.length < 4) {
+      // 极短消息正常跳过；但如果计划正"待确认"，短确认语（同意/好的）必须当作回答吸收
+      const waiting = this.currentPlanFor(sessionId)
+      if (waiting && waiting.state === 'awaiting-confirm' && isConfirmationText(text)) {
+        this.harvestConfirmation(waiting, text, agent)
+        this.markHandled(sessionId, message.id ?? '')
+      }
+      return
+    }
     // 双保险：纯讨论/提问/确认不建计划（classify 里也有同一道闸）
     if (isDiscussionOnly(text)) return
 
