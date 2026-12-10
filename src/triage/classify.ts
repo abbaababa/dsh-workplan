@@ -45,6 +45,9 @@ export interface TaskAssessment {
   questions: AskQuestion[]
   /** rule=规则定案（0 调用）；model=模型定案；cache=缓存；fallback=模型不可用 */
   source: 'rule' | 'model' | 'cache' | 'fallback'
+  /** 语义意图：task=要干活；discussion=提问/讨论；confirmation=确认；meta=讨论插件本身 */
+  intentKind?: 'task' | 'discussion' | 'confirmation' | 'meta'
+  intentConfidence?: number
   /**
    * 拆解阶段的档位建议透传位（类型来自 plan/effort.ts）：会诊不产出，缺席=没有建议。
    */
@@ -60,8 +63,14 @@ export interface AssessDeps {
 
 /** 会诊提示词：原文与上一版逐字一致（提示词也是行为的一部分，不能顺手改） */
 export const ASSESS_INSTRUCTION = [
-  '你是任务会诊器。读完用户消息，只输出一个 JSON：',
-  '{"complex":true,"ask":false,"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2","选项3"],"recommended":0,"multiSelect":false}],"reason":"不超过30字"}',
+  '你是任务会诊器。先判断用户是在"要干活"还是在"讨论/确认"，再判断难易。只输出一个 JSON：',
+  '{"intentKind":"task|discussion|confirmation|meta","intentConfidence":0.0,"complex":true,"ask":false,"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2","选项3"],"recommended":0,"multiSelect":false}],"reason":"不超过30字"}',
+  'intentKind：task=要求做东西/产出/修改/执行；discussion=提问、讨论、评价、求证，不要求执行；',
+  'confirmation=对已有计划的确认/同意/开启/继续；meta=在讨论插件本身。intentConfidence 是 0-1 的把握，不确定就写低。',
+  '示例（只学语义，不要照抄）：',
+  '- "这套机制到底怎么运转的" → discussion；"我想听听你对这个设计的看法" → discussion；',
+  '- "行，就按这个做" → confirmation；"已开启" → confirmation；',
+  '- "帮我把它整理成文档" → task；"照这个思路来一版" → task。',
   'complex：需要多步骤、读写文件、多个产物、专业分析或验证才为 true；一句话能答完、不读写文件为 false。',
   'ask：只有"不问就会做错"时才为 true；用户明确要求"先问再开始"时必须为 true（这是硬规则，不许多判 false）。',
   'questions：ask 为 true 时给 1-3 个问题；每个问题必须带 2-4 个互斥、具体、能直接点选的选项（每个选项不超过 30 字），',
@@ -73,6 +82,8 @@ export const ASSESS_INSTRUCTION = [
 export interface ParsedAssessment {
   /** null 表示模型没说清，按"没有"处理（由调用方用规则结论兜底） */
   complex: boolean | null
+  intentKind: 'task' | 'discussion' | 'confirmation' | 'meta' | null
+  intentConfidence: number | null
   ask: boolean
   questions: AskQuestion[]
   meta: boolean
@@ -88,6 +99,25 @@ const CONFIDENCE_CEIL = 0.95
 function clampConfidence(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return CONFIDENCE_DEFAULT
   return Math.min(CONFIDENCE_CEIL, Math.max(CONFIDENCE_FLOOR, value))
+}
+
+const INTENT_TASK = /task|execute|do|action/
+const INTENT_DISCUSSION = /discussion|chat|question|qa|talk/
+const INTENT_CONFIRMATION = /confirmation|confirm|ack|approval|agree/
+const INTENT_META = /meta|plugin/
+
+function readIntentKind(value: string | null): ParsedAssessment['intentKind'] {
+  if (!value) return null
+  const raw = value.toLowerCase()
+  if (INTENT_CONFIRMATION.test(raw)) return 'confirmation'
+  if (INTENT_META.test(raw)) return 'meta'
+  if (INTENT_DISCUSSION.test(raw)) return 'discussion'
+  if (INTENT_TASK.test(raw)) return 'task'
+  return null
+}
+
+function readIntentConfidence(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null
 }
 
 /** kind 字段的同义写法探测器：模型爱把结论塞进 kind/type 里 */
@@ -129,8 +159,11 @@ export function parseAssessmentPayload(text: string, task = ''): ParsedAssessmen
   const questions = kindFacts.meta ? [] : parseQuestionsPayload(text, task)
   const reason = (pickString(record, ['reason', 'why'], 60) ?? '模型判定').slice(0, 60)
 
+  const intentKind = kindFacts.meta ? 'meta' : readIntentKind(pickString(record, ['intentKind', 'intent_kind', 'intent'], 20))
   return {
     complex,
+    intentKind,
+    intentConfidence: readIntentConfidence(record.intentConfidence),
     ask,
     questions,
     meta: kindFacts.meta,
@@ -265,6 +298,20 @@ async function modelVerdict(
   if (!parsed) return null
 
   const meta = parsed.meta && !directive
+  // 语义意图：讨论/确认/低把握 → 不建计划（硬闸门"先问"优先，仍按任务处理）
+  const semantic = parsed.intentKind
+  const uncertain = parsed.intentConfidence !== null && parsed.intentConfidence < 0.55
+  if (!directive && (semantic === 'discussion' || semantic === 'confirmation' || uncertain)) {
+    const reason = parsed.reason || '模型判定：讨论/确认，不建计划'
+    return {
+      triage: { kind: 'simple', confidence: parsed.intentConfidence ?? 0.7, reason, source: 'model' },
+      intent: { kind: 'meta', questions: [], reason, source: 'model' },
+      questions: [],
+      source: 'model',
+      ...(semantic ? { intentKind: semantic } : { intentKind: 'discussion' as const }),
+      ...(parsed.intentConfidence !== null ? { intentConfidence: parsed.intentConfidence } : {}),
+    }
+  }
   // 模型说"不用问"但用户明确要求先问：硬闸门优先，理由也要如实写清
   const forcedAsk = directive && !parsed.ask
   const reason = forcedAsk ? '用户明确要求先问，按硬闸门必须问' : parsed.reason
@@ -291,7 +338,14 @@ async function modelVerdict(
       : { kind: 'clear', questions: [], reason, source: 'model' }
 
   if (cacheKey && deps.cache) deps.cache.set(cacheKey, { triage, intent, questions })
-  return { triage, intent, questions, source: 'model' }
+  return {
+    triage,
+    intent,
+    questions,
+    source: 'model',
+    ...(meta ? {} : { intentKind: 'task' as const }),
+    ...(parsed.intentConfidence !== null ? { intentConfidence: parsed.intentConfidence } : {}),
+  }
 }
 
 /**

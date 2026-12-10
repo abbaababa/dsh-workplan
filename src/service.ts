@@ -503,6 +503,11 @@ export class WorkplanService {
     })
     this.cache.persist()
 
+    // 语义意图：讨论/确认/插件讨论一律不建计划（模型判定，规则闸门之上再加一道）
+    if (assessment.intentKind && assessment.intentKind !== 'task') {
+      this.markHandled(sessionId, message.id ?? '')
+      return
+    }
     if (assessment.intent.kind === 'meta' || assessment.intent.kind === 'ignore') {
       this.markHandled(sessionId, message.id ?? '')
       return
