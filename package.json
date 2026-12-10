@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "9.0.0",
-  "description": "TypeScript rewrite: adaptive decomposition with atomic subtasks, model-aware protocol adaptation, machine-verified evidence, independent review, and strict token budgets.",
+  "version": "9.1.0",
+  "description": "TypeScript rewrite (9.1.0): source-tagged triggering, model-generated clarifying questions, model-first decomposition, nonce-bound evidence, strict state machine, honest verification, and token budgets.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -48,7 +48,8 @@
     "README.en.md",
     "README.zh.md",
     "LICENSE",
-    "SECURITY.md"
+    "SECURITY.md",
+    "docs"
   ],
   "engines": {
     "node": ">=22",
@@ -70,8 +71,7 @@
     "clean": "rm -rf dist dist-tests",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check-layers.mjs && node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test --test-reporter=spec tests/v9-*.test.mjs",
-    "test:legacy": "node --import ./tests/setup-event-loop-anchor.ts --test --test-reporter=spec tests/event-loop-anchor-global.test.ts tests/release-sha256.test.ts",
+    "test": "npm run build && node --test --test-reporter=spec tests/v91-*.test.mjs",
     "verify": "npm run check && npm test",
     "verify:live-catalog": "npm run build && node scripts/verify-live-catalog.mjs",
     "preview": "node scripts/render-preview.ts --emit"

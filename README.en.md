@@ -1,4 +1,6 @@
-# dsh-workplan 8.0.0
+> **9.1.0 is a full rewrite**: this file keeps the English overview; the authoritative version, behavior, evidence protocol and metrics are in [README.md](README.md). Some details below may describe older versions.
+
+# dsh-workplan 9.1.0
 
 > **Single source of truth on this machine**: `/Users/open/Documents/Stocks/dsh-workplan` (local tag `v8.0.0`).
 > Both the `web` and `headless` DSH profiles symlink to this checkout; the older 3.3.2 copy was moved (not deleted) into `~/.dsh/workplan/archived-versions/`.

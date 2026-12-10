@@ -1,4 +1,6 @@
-# dsh-workplan 8.0.0
+> **9.1.0 已全量重写**：本文件保留中文简介；版本、行为、证据协议与指标以 [README.md](README.md) 为准（本文件下半部分可能仍描述旧版本细节）。
+
+# dsh-workplan 9.1.0
 
 > **本机唯一可信源码**：`/Users/open/Documents/Stocks/dsh-workplan`（本地标签 `v8.0.0`）。
 > DSH 的 `web` 与 `headless` 档案都以软链接指向这一份源码；其它位置的同名目录都是历史拷贝，旧的 3.3.2 已移入 `~/.dsh/workplan/archived-versions/`（只移动、未删除）。

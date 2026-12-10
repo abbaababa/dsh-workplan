@@ -1,6 +1,6 @@
-// 结果类型：本插件内部用「返回值」表达可预期失败，而不是到处抛异常。
-// 理由：抛异常会让「模型限流」这种日常事件冒到宿主主流程；Result 强制调用方
-// 显式处理失败分支，类型系统会拦住漏处理。
+// 结果类型（9.1.0 重写）。
+// 本插件内部用「返回值」表达可预期失败，而不是到处抛异常：
+// 抛异常会让「模型限流」这种日常事件冒到宿主主流程；Result 强制调用方显式处理失败分支。
 
 export type Result<T, E = Failure> = { ok: true; value: T } | { ok: false; error: E }
 
@@ -32,4 +32,13 @@ export function mapResult<T, U, E>(result: Result<T, E>, map: (value: T) => U): 
 
 export function unwrapError<T>(result: Result<T, Failure>): Failure | null {
   return result.ok ? null : result.error
+}
+
+/** 把"可能抛异常的函数"折叠成 Result，异常按失败分类 */
+export function attempt<T>(run: () => T, classify: (error: unknown) => Failure): Result<T, Failure> {
+  try {
+    return ok(run())
+  } catch (error) {
+    return fail(classify(error))
+  }
 }

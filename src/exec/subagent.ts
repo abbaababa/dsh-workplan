@@ -1,166 +1,154 @@
-// 子代理适配器：把"任务书"真正派给 DSH 的子代理，再把它的交卷文本收回来。
-// 关键点：硬超时、可取消、失败不抛出、结果必须能被证据解析。
+// 子代理执行器（9.1.0 重写）。
+//
+// 9.0.0 的病根：
+//   1. 只读 output 文本，从不读 stopReason：aborted/partial 的结果也可能被当成"交卷"。
+//   2. 外部取消依赖事件监听，已经 abort 的 signal 不会再触发 → 子代理照跑 10 分钟。
+//   3. dispose() 返回 Promise 却被当同步调用，超时/取消时可能产生未处理拒绝。
+//   4. maxDepth 写死为 1（绝对深度），父代理只要在深度 ≥1 就全部启动失败。
+//
+// 9.1.0：只用宿主官方契约（startActivation / result.stopReason / dispose），
+// 取消与超时都会真的中断子代理，并等待释放完成。
 
-import type { Agent } from '../core/dsh-types.js'
-import type { ActivationResult, DshContext, PromptBlock } from '../core/dsh-types.js'
+import type { Agent, DshContext, SubagentResult } from '../core/dsh-types.js'
+import { extractTextContent } from '../core/dsh-types.js'
 import type { Failure } from '../core/errors.js'
-import { classifyError, failure } from '../core/errors.js'
+import { failure } from '../core/errors.js'
 import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import { estimateTokens } from '../core/text.js'
-import { buildSubtaskBrief } from '../plan/brief.js'
-import { parseEvidence } from '../plan/evidence.js'
-import type { Subtask, SubtaskReport } from '../core/types.js'
-import { buildRepairBrief } from './repair.js'
-import type { Executor, ExecutorContext, ExecutorOutput } from './scheduler.js'
+import type { Subtask } from '../core/types.js'
+
+export interface ExecutorRunInput {
+  subtask: Subtask
+  brief: string
+  attempt: number
+  signal?: AbortSignal
+  onChildStart?(childId: string): void
+}
+
+export interface ExecutorRunOutput {
+  text: string
+  stopReason: SubagentResult['stopReason']
+  childId: string | null
+  /** 宿不给子代理用量，只能估算；调用方必须如实标"估算" */
+  estimatedTokens: number
+}
+
+export type SubtaskExecutor = {
+  run(input: ExecutorRunInput): Promise<Result<ExecutorRunOutput, Failure>>
+}
 
 export interface SubagentExecutorOptions {
   ctx: DshContext
-  /** 父代理（当前会话的代理对象） */
   parent: Agent
   cwd: string
-  task: string
-  /** 单个子任务硬超时，默认 10 分钟 */
   timeoutMs?: number
 }
 
-function waitResult(activation: ActivationResult, signal?: AbortSignal): Promise<ActivationResult> {
-  const pending = activation.result ?? Promise.resolve(activation)
-  if (!signal) return pending
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => reject(signal.reason ?? new Error('aborted'))
-    signal.addEventListener('abort', onAbort, { once: true })
-    pending.then(
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout: () => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      onTimeout()
+      reject(new Error('SUBTASK_TIMEOUT'))
+    }, Math.max(5_000, timeoutMs))
+    promise.then(
       (value) => {
-        signal.removeEventListener('abort', onAbort)
+        clearTimeout(timer)
         resolve(value)
       },
       (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
+        clearTimeout(timer)
         reject(error)
       },
     )
   })
 }
 
-/**
- * 取子代理的最终答复。
- * 宿主契约（dsh-subagent 的 SubagentResult）：最终答复在 `output` 数组里，
- * 每个 ContentBlock 的 text 字段才是正文——不是 `text`、不是 `message`。
- * 兼容旧字段是为了在没有 output 时仍能读到内容，但以 output 为准。
- */
-function textOfResult(result: ActivationResult): string {
-  const record = result as Record<string, unknown>
-  const output = record.output
-  if (Array.isArray(output)) {
-    const text = output
-      .map((block) => (block && typeof block === 'object' && typeof (block as { text?: unknown }).text === 'string' ? (block as { text: string }).text : ''))
-      .filter(Boolean)
-      .join('\n')
-    if (text.trim()) return text
-  }
-  if (typeof result.text === 'string' && result.text.trim()) return result.text
-  const message = record.message
-  if (typeof message === 'string') return message
-  if (message && typeof message === 'object') {
-    const content = (message as { content?: unknown }).content
-    if (typeof content === 'string') return content
-    if (Array.isArray(content)) {
-      return content
-        .map((part) => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string' ? (part as { text: string }).text : ''))
-        .join('\n')
-    }
-  }
-  return ''
-}
-
-export function createSubagentExecutor(options: SubagentExecutorOptions): Executor {
-  const timeoutMs = Math.max(30_000, options.timeoutMs ?? 600_000)
+export function createSubagentExecutor(options: SubagentExecutorOptions): SubtaskExecutor {
+  const timeoutMs = Math.max(5_000, options.timeoutMs ?? 600_000)
 
   return {
-    async run(subtask: Subtask, context: ExecutorContext): Promise<Result<ExecutorOutput, Failure>> {
-      const baseBrief = buildSubtaskBrief(subtask, {
-        task: options.task,
-        upstream: context.upstream,
-        maxTokens: 1_200,
-      })
-      const brief = context.gaps.length > 0 ? buildRepairBrief(baseBrief, context.gaps) : baseBrief
+    async run(input: ExecutorRunInput): Promise<Result<ExecutorRunOutput, Failure>> {
+      const service = options.ctx.get('subagents')
+      if (!service || typeof service.startActivation !== 'function') {
+        return fail(failure('MODEL_UNAVAILABLE', '当前 profile 没有 subagents 服务，无法派子代理'))
+      }
+      if (input.signal?.aborted) return fail(failure('CANCELLED', '派活前已被取消', { retryable: false }))
 
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(new Error('SUBTASK_TIMEOUT')), timeoutMs)
-      const onExternal = (): void => controller.abort(context.signal?.reason ?? new Error('aborted'))
-      context.signal?.addEventListener('abort', onExternal, { once: true })
+      const onAbort = (): void => controller.abort(input.signal?.reason ?? new Error('CANCELLED'))
+      if (input.signal) {
+        if (input.signal.aborted) controller.abort(input.signal.reason)
+        else input.signal.addEventListener('abort', onAbort, { once: true })
+      }
 
-      let activation: ActivationResult | null = null
+      let childId: string | null = null
+      let activation: { childId?: string; result?: Promise<SubagentResult>; dispose?: () => Promise<void> } | null = null
       try {
-        const prompt: PromptBlock[] = [{ type: 'text', text: brief }]
-        activation = await options.ctx.subagents.startActivation({
+        activation = await service.startActivation({
           provider: 'spawn',
-          label: `workplan:${subtask.id} ${subtask.title}`.slice(0, 120),
-          prompt,
+          label: `workplan:${input.subtask.id} ${input.subtask.title}`.slice(0, 120),
+          prompt: [{ type: 'text', text: input.brief }],
           parent: options.parent,
           cwd: options.cwd,
-          maxDepth: 1,
           signal: controller.signal,
           delivery: 'caller',
         })
+        childId = activation.childId ?? null
+        if (childId) input.onChildStart?.(childId)
 
-        if (activation.childId) context.onChildStart?.(String(activation.childId))
+        const result = await withTimeout(
+          activation.result ?? Promise.reject(new Error('子代理没有返回 result')),
+          timeoutMs,
+          () => {
+            controller.abort(new Error('SUBTASK_TIMEOUT'))
+          },
+        )
 
-        // 子代理一旦发布，外围的中断信号并不会自动停掉它；
-        // 必须在中断/超时时显式 dispose，否则会出现"计划已取消、子代理还在跑"。
-        const disposeChild = (): void => {
-          try {
-            void activation?.dispose?.()
-          } catch {
-            // 已释放
-          }
+        const text = extractTextContent(result.output)
+        if (result.stopReason !== 'completed') {
+          const reason = result.diagnostic ? `：${String(result.diagnostic).slice(0, 160)}` : ''
+          return fail(
+            failure(result.stopReason === 'aborted' ? 'CANCELLED' : 'SUBTASK_FAILED', `子代理未正常完成（${result.stopReason}）${reason}`, {
+              retryable: false,
+              detail: { stopReason: result.stopReason },
+            }),
+          )
         }
-        controller.signal.addEventListener('abort', disposeChild, { once: true })
-        const result = await waitResult(activation, controller.signal)
-        const text = textOfResult(result)
-        // 宿主不返回子代理的 token 用量：这里给出"下限估算"（按任务书与答复长度），
-        // 用于预算守卫；真实用量以宿主的会话统计为准，报告中会标注这是估算。
-        const inputTokens = estimateTokens(brief)
-        const outputTokens = estimateTokens(text)
-
-        const parsed = parseEvidence(text)
-        let report: SubtaskReport
-        if (parsed.ok) {
-          report = parsed.value
-        } else {
-          // 没有合规证据块：不假装成功，按"交卷不合规"处理，交给核验/返修流程
-          report = {
-            status: 'partial',
-            summary: text.slice(0, 400) || '子代理没有返回内容',
-            acceptance: [],
-            artifacts: [],
-            commands: [],
-            question: null,
-            options: [],
-          }
+        if (!text.trim()) {
+          return fail(failure('SUBTASK_FAILED', '子代理没有返回任何正文', { retryable: false }))
         }
-
         return ok({
-          report,
-          requests: 1,
-          inputTokens,
-          outputTokens,
-          ...(activation.childId ? { childId: String(activation.childId) } : {}),
+          text,
+          stopReason: result.stopReason,
+          childId,
+          estimatedTokens: estimateTokens(input.brief) + estimateTokens(text),
         })
       } catch (error) {
-        const classified = controller.signal.aborted && String((error as { message?: string })?.message ?? '').includes('SUBTASK_TIMEOUT')
-          ? failure('SUBTASK_TIMEOUT', `子任务超过 ${Math.round(timeoutMs / 1000)} 秒未完成`)
-          : classifyError(error)
-        return fail(classified)
+        if (controller.signal.aborted) {
+          const timedOut = controller.signal.reason instanceof Error && controller.signal.reason.message === 'SUBTASK_TIMEOUT'
+          return fail(
+            timedOut
+              ? failure('SUBTASK_TIMEOUT', `子任务超时（${Math.round(timeoutMs / 1000)} 秒）`, { retryable: false })
+              : failure('CANCELLED', '子任务被取消', { retryable: false }),
+          )
+        }
+        const message = error instanceof Error ? error.message : String(error)
+        return fail(failure('SUBTASK_FAILED', `派活失败：${message.slice(0, 200)}`, { retryable: false }))
       } finally {
-        clearTimeout(timer)
-        context.signal?.removeEventListener('abort', onExternal)
+        input.signal?.removeEventListener('abort', onAbort)
+        // 取消/超时后必须显式中断并等待释放，否则子代理会继续跑、继续花钱
+        if (controller.signal.aborted && childId) {
+          try {
+            service.interrupt(childId, { kind: 'ancestor', agent: options.parent })
+          } catch {
+            // 子代理可能已经结束
+          }
+        }
         try {
           await activation?.dispose?.()
         } catch {
-          // 已释放
+          // 释放失败不应影响主流程（子代理已经结束）
         }
       }
     },

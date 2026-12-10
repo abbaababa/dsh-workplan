@@ -1,306 +1,369 @@
-// 调度：按依赖图放行、按并发上限开跑、按预算闸门刹车。
-// 每个子任务走同一条流水线：执行 → 机器核验 → （不合格）返修一次 → 独立评审 → 定状态。
+// 调度器（9.1.0 重写）：把计划真正跑完，并保证"没做完的绝不算完成"。
+//
+// 9.0.0 的病根：
+//   1. skipped 被当成"已结束"，暂停后恢复会立刻判 done（done=0 却显示 100%）。
+//   2. 评审/返修两个 await 之后不再检查取消 → 取消后还会再花一次模型调用。
+//   3. 预算"先查后跑"，并发下同时越过闸门，超支 (并发−1) 倍。
+//   4. 返修失败被静默吞掉，唯一一次机会被消耗。
+//
+// 9.1.0 的口径：
+//   - 每个 await 之后都检查取消；取消 → 在途标 skipped、计划 paused。
+//   - 派活前先 reserve、结束后 settle；并发也不会超支。
+//   - 只有"核验通过 + 评审通过"才 done；否则修一次；还不行就 blocked。
+//   - 全部子任务 done 才允许计划 done；终检逐条对账。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
-import { ok } from '../core/result.js'
+import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
-import type { JudgeOutcome, Plan, Subtask, SubtaskReport } from '../core/types.js'
-import { Ledger } from '../economy/usage.js'
-import { addNote, hasBlocked, isFinished, setPlanState, setSubtaskState } from '../plan/plan.js'
-import { readySubtasks } from '../plan/graph.js'
+import { planProgress, refreshReady, setSubtaskState, summarizePlan } from '../plan/plan.js'
+import type { JudgeOutcome, Plan, PlanState, PlanUsage, Subtask, SubtaskReport, SubtaskState } from '../core/types.js'
+import { parseEvidence } from '../plan/evidence.js'
+import { blockDownstream, readySubtasks } from '../plan/graph.js'
 import { decideRepair } from './repair.js'
-import type { VerifyContext } from './verify.js'
 import { verifyReport } from './verify.js'
-
-export interface ExecutorContext {
-  attempt: number
-  /** 子代理一启动就回调 childId，便于取消时精确打断（不要等跑完） */
-  onChildStart?: (childId: string) => void
-  /** 上游子任务的结论摘要（只传摘要，不传全文） */
-  upstream: string[]
-  /** 返修时的具体缺口；空数组表示首次执行 */
-  gaps: string[]
-  signal?: AbortSignal
-}
-
-export interface ExecutorOutput {
-  report: SubtaskReport
-  requests: number
-  inputTokens: number
-  outputTokens: number
-  /** 子代理会话 id：记下来才能在取消时精确打断它 */
-  childId?: string
-}
-
-export interface Executor {
-  run(subtask: Subtask, context: ExecutorContext): Promise<Result<ExecutorOutput, Failure>>
-}
-
-export interface JudgeFn {
-  (subtask: Subtask, report: SubtaskReport, verify: ReturnType<typeof verifyReport>): Promise<Result<JudgeOutcome, Failure>>
-}
-
-export interface SchedulerDeps {
-  executor: Executor
-  judge: JudgeFn
-  verifyContext: VerifyContext
-  persist?: (plan: Plan) => void
-  now?: () => number
-  concurrency?: number
-  maxRepairs?: number
-  /** 每次执行前的预算预估（tokens）；默认 3000 */
-  estimateRunTokens?: number
-}
+import type { VerifyContext } from './verify.js'
+import type { JudgeFn } from './judge.js'
+import type { SubtaskExecutor } from './subagent.js'
+import { estimateRunTokens } from '../economy/usage.js'
+import type { Ledger } from '../economy/usage.js'
+import { setPlanState } from '../plan/state.js'
 
 export interface RunSummary {
-  state: 'done' | 'blocked' | 'paused' | 'cancelled'
+  state: PlanState
   done: number
   total: number
   blocked: string[]
-  reason: string
+  summary: string
+  usage: PlanUsage
 }
 
-function upstreamSummaries(plan: Plan, subtask: Subtask): string[] {
-  return subtask.dependsOn
-    .map((dependency) => {
-      const record = plan.records[dependency]
-      const summary = record?.report?.summary
-      return summary ? `${dependency}: ${summary.slice(0, 300)}` : null
-    })
-    .filter((item): item is string => Boolean(item))
+export interface SchedulerDeps {
+  executor: SubtaskExecutor
+  judge: JudgeFn
+  verifyContext: VerifyContext
+  persist(plan: Plan): void
+  ledger: Ledger
+  concurrency: number
+  maxRepairs: number
+  /** 由 service 提供：把计划摘要、上游摘要、缺口拼成任务书 */
+  buildBrief(subtask: Subtask, gaps: readonly string[]): string
 }
 
-export async function runPlan(
-  plan: Plan,
-  deps: SchedulerDeps,
-  options: { signal?: AbortSignal } = {},
-): Promise<Result<RunSummary, Failure>> {
-  const ledger = new Ledger(plan)
-  const concurrency = Math.max(1, Math.min(4, deps.concurrency ?? 2))
-  const maxRepairs = Math.max(0, deps.maxRepairs ?? 1)
-  const estimateRunTokens = Math.max(200, deps.estimateRunTokens ?? 3_000)
-  const persist = (): void => {
-    deps.persist?.(plan)
+export interface RunOptions {
+  signal?: AbortSignal
+}
+
+function cancelled(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
+
+function summarize(plan: Plan): RunSummary {
+  const progress = planProgress(plan)
+  return {
+    state: plan.state,
+    done: progress.done,
+    total: progress.total,
+    blocked: plan.subtasks
+      .filter((subtask) => plan.records[subtask.id]?.state === 'blocked')
+      .map((subtask) => subtask.id),
+    summary: summarizePlan(plan),
+    usage: plan.usage,
+  }
+}
+
+/** 终检：每个子任务都必须 done + 核验通过 + 评审通过，缺一项都不算完成 */
+export function finalizePlan(plan: Plan): { ok: boolean; blocked: string[]; reasons: string[] } {
+  const blocked: string[] = []
+  const reasons: string[] = []
+  for (const subtask of plan.subtasks) {
+    const record = plan.records[subtask.id]
+    if (!record || record.state !== 'done') {
+      blocked.push(subtask.id)
+      reasons.push(`${subtask.id} 状态是 ${record?.state ?? 'pending'}`)
+      continue
+    }
+    if (!record.verify?.passed) {
+      blocked.push(subtask.id)
+      reasons.push(`${subtask.id} 机器核验未通过`)
+    }
+    if (!record.judge?.passed) {
+      blocked.push(subtask.id)
+      reasons.push(`${subtask.id} 独立评审未通过`)
+    }
+  }
+  return { ok: blocked.length === 0, blocked, reasons }
+}
+
+export async function runPlan(plan: Plan, deps: SchedulerDeps, options: RunOptions = {}): Promise<Result<RunSummary, Failure>> {
+  const signal = options.signal
+  if (plan.state === 'cancelled') return fail(failure('PLAN_STATE_INVALID', '计划已取消'))
+  if (plan.state === 'done') return ok(summarize(plan))
+  if (plan.state !== 'running') {
+    const moved = setPlanState(plan, 'running', '开始执行')
+    if (!moved.ok) return fail(moved.error)
   }
 
-  setPlanState(plan, 'running')
-  persist()
+  const concurrency = Math.max(1, Math.min(6, Math.floor(deps.concurrency)))
+  let budgetPaused = false
 
-  const runOne = async (subtask: Subtask): Promise<void> => {
-    const record = plan.records[subtask.id]
-    if (!record) return
+  while (!cancelled(signal)) {
+    refreshReady(plan)
+    const ready = readySubtasks(plan.subtasks, plan.records)
+    if (ready.length === 0) break
 
-    const guard = ledger.guard(estimateRunTokens, 'subtask')
-    if (guard) {
-      setSubtaskState(plan, subtask.id, 'blocked', { failure: guard, finishedAt: deps.now?.() ?? Date.now() })
-      addNote(plan, `${subtask.id} 因预算暂停：${guard.publicMessage}`)
-      return
-    }
-
-    const attempt = record.attempts + 1
-    const startedAt = deps.now?.() ?? Date.now()
-    setSubtaskState(plan, subtask.id, 'running', { attempts: attempt, startedAt })
-    persist()
-
-    const context: ExecutorContext = {
-      attempt,
-      upstream: upstreamSummaries(plan, subtask),
-      gaps: [],
-      onChildStart: (childId: string) => {
-        setSubtaskState(plan, subtask.id, 'running', { attempts: attempt, startedAt, childId })
-        persist()
-      },
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    }
-
-    let output = await deps.executor.run(subtask, context)
-    // 执行期间被取消/暂停：不要再把结果写进计划，直接标跳过
-    if (options.signal?.aborted) {
-      setSubtaskState(plan, subtask.id, 'skipped', { finishedAt: deps.now?.() ?? Date.now() })
-      persist()
-      return
-    }
-    if (!output.ok) {
-      if (output.error.code === 'PLAN_BUDGET_EXCEEDED') {
-        setSubtaskState(plan, subtask.id, 'blocked', { failure: output.error, finishedAt: Date.now() })
-        addNote(plan, `${subtask.id} 因预算暂停：${output.error.publicMessage}`)
+    const batch = ready.slice(0, concurrency)
+    let stop = false
+    const running = batch.map(async (subtask) => {
+      if (stop) return
+      const estimate = estimateRunTokens(subtask)
+      if (!deps.ledger.canAfford(estimate)) {
+        budgetPaused = true
+        stop = true
         return
       }
-      setSubtaskState(plan, subtask.id, 'blocked', { failure: output.error, finishedAt: Date.now() })
-      persist()
-      return
+      deps.ledger.reserve(estimate)
+      await runSubtask(plan, subtask, deps, signal, estimate)
+      deps.persist(plan)
+    })
+    await Promise.all(running)
+    if (budgetPaused || cancelled(signal)) break
+  }
+
+  if (cancelled(signal)) {
+    markInFlightSkipped(plan)
+    if (plan.state === 'running') setPlanState(plan, 'paused', '执行被取消（已暂停）')
+    deps.persist(plan)
+    return ok(summarize(plan))
+  }
+
+  // 收尾：所有终态之后做终检；skipped/blocked 一律不算完成
+  const progress = planProgress(plan)
+  if (progress.total > 0 && progress.done === progress.total) {
+    const final = finalizePlan(plan)
+    if (final.ok) {
+      setPlanState(plan, 'done', '全部子任务通过核验与评审')
+    } else {
+      setPlanState(plan, 'blocked', `终检未通过：${final.reasons.slice(0, 4).join('；')}`)
     }
+  } else if (budgetPaused) {
+    setPlanState(plan, 'paused', '预算不足，已暂停（可调高预算后继续）')
+  } else {
+    const blockedIds = plan.subtasks
+      .filter((subtask) => plan.records[subtask.id]?.state === 'blocked')
+      .map((subtask) => subtask.id)
+    const reason = blockedIds.length > 0 ? `卡住的子任务：${blockedIds.join('、')}` : '还有子任务没有完成'
+    setPlanState(plan, 'blocked', `执行结束但未全部完成（${reason}）`)
+  }
 
-    ledger.add({ requests: output.value.requests, inputTokens: output.value.inputTokens, outputTokens: output.value.outputTokens })
-    let report = output.value.report
-    let verify = verifyReport(subtask, report, deps.verifyContext)
+  deps.persist(plan)
+  return ok(summarize(plan))
+}
 
-    // 机器核验不过 → 返修一次
-    let repairs = record.repairs
-    if (!verify.passed) {
-      const decision = decideRepair({
-        repairs,
-        maxRepairs,
-        budgetOk: ledger.canAfford(estimateRunTokens),
-        verify,
-        judge: null,
-      })
-      if (decision.repair) {
-        repairs += 1
-        setSubtaskState(plan, subtask.id, 'repairing', { repairs, verify })
-        persist()
-        addNote(plan, `${subtask.id} 机器核验未通过，返修一次：${decision.gaps[0] ?? ''}`)
-        const repairGuard = ledger.guard(estimateRunTokens, 'repair')
-        if (repairGuard) {
-          setSubtaskState(plan, subtask.id, 'blocked', { failure: repairGuard, verify, finishedAt: Date.now() })
-          return
-        }
-        const repairOutput = await deps.executor.run(subtask, { ...context, attempt: attempt + 1, gaps: decision.gaps })
-        if (repairOutput.ok) {
-          ledger.add({
-            requests: repairOutput.value.requests,
-            inputTokens: repairOutput.value.inputTokens,
-            outputTokens: repairOutput.value.outputTokens,
-          })
-          report = repairOutput.value.report
-          verify = verifyReport(subtask, report, deps.verifyContext)
-        }
+function markInFlightSkipped(plan: Plan): void {
+  for (const subtask of plan.subtasks) {
+    const record = plan.records[subtask.id]
+    if (!record) continue
+    if (record.state === 'running' || record.state === 'judging' || record.state === 'repairing') {
+      setSubtaskState(plan, subtask.id, 'skipped', { finishedAt: Date.now() })
+    }
+  }
+}
+
+function settle(plan: Plan, ledger: Ledger, reserved: number, output: { estimatedTokens?: number } | null): void {
+  ledger.settle(reserved, {
+    requests: output ? 1 : 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    estimatedTokens: output?.estimatedTokens ?? 0,
+  })
+}
+
+async function runSubtask(
+  plan: Plan,
+  subtask: Subtask,
+  deps: SchedulerDeps,
+  signal: AbortSignal | undefined,
+  reserved: number,
+): Promise<void> {
+  const record = plan.records[subtask.id]
+  if (!record) return
+
+  setSubtaskState(plan, subtask.id, 'running', {
+    attempts: record.attempts + 1,
+    // 每次尝试都要刷新开始时间：只读核验靠它判断"文件是不是这次被改的"
+    startedAt: Date.now(),
+    finishedAt: null,
+    failure: null,
+  })
+  deps.persist(plan)
+
+  const first = await executeOnce(plan, subtask, deps, signal, reserved, deps.buildBrief(subtask, []))
+  if (!first.ok) return
+  if (first.value.cancelled) return
+
+  let report = first.value.report
+  let verify = first.value.verify
+  let judge = first.value.judge
+  let repairs = record.repairs
+
+  if (!verify.passed || !judge || !judge.passed) {
+    const decision = decideRepair({
+      repairs,
+      maxRepairs: deps.maxRepairs,
+      budgetOk: deps.ledger.canAfford(estimateRunTokens(subtask)),
+      verify,
+      judge,
+    })
+    if (decision.repair) {
+      setSubtaskState(plan, subtask.id, 'repairing', { repairs: repairs + 1 })
+      deps.persist(plan)
+      repairs += 1
+      const estimate = estimateRunTokens(subtask)
+      if (!deps.ledger.canAfford(estimate)) {
+        settle(plan, deps.ledger, 0, null)
+        markBlocked(plan, subtask, deps, verify, judge, '预算不足，无法返修')
+        return
       }
-    }
-
-    if (!verify.passed) {
-      setSubtaskState(plan, subtask.id, 'blocked', {
-        report,
-        verify,
-        repairs,
-        failure: failure('VERIFY_FAILED', verify.gaps.join('；') || '机器核验未通过'),
-        finishedAt: Date.now(),
-      })
-      persist()
-      return
-    }
-
-    setSubtaskState(plan, subtask.id, 'judging', { report, verify, repairs })
-    persist()
-    const judged = await deps.judge(subtask, report, verify)
-    let judge: JudgeOutcome | null = judged.ok ? judged.value : null
-    if (!judged.ok) {
-      setSubtaskState(plan, subtask.id, 'blocked', {
-        report,
-        verify,
-        repairs,
-        failure: judged.error,
-        finishedAt: Date.now(),
-      })
-      persist()
-      return
-    }
-
-    // 评审不过 → 返修一次再评
-    if (judge && !judge.passed) {
-      const decision = decideRepair({
-        repairs,
-        maxRepairs,
-        budgetOk: ledger.canAfford(estimateRunTokens),
-        verify,
-        judge,
-      })
-      if (decision.repair) {
-        repairs += 1
-        setSubtaskState(plan, subtask.id, 'repairing', { repairs, report, verify, judge })
-        persist()
-        addNote(plan, `${subtask.id} 评审未通过，返修一次：${decision.gaps[0] ?? ''}`)
-        const repairGuard = ledger.guard(estimateRunTokens, 'repair')
-        if (repairGuard) {
-          setSubtaskState(plan, subtask.id, 'blocked', { failure: repairGuard, report, verify, judge, finishedAt: Date.now() })
-          return
-        }
-        const repairOutput = await deps.executor.run(subtask, { ...context, attempt: attempt + 1, gaps: decision.gaps })
-        if (repairOutput.ok) {
-          ledger.add({
-            requests: repairOutput.value.requests,
-            inputTokens: repairOutput.value.inputTokens,
-            outputTokens: repairOutput.value.outputTokens,
-          })
-          report = repairOutput.value.report
-          verify = verifyReport(subtask, report, deps.verifyContext)
-          if (verify.passed) {
-            const rejudged = await deps.judge(subtask, report, verify)
-            judge = rejudged.ok ? rejudged.value : null
-          }
-        }
+      deps.ledger.reserve(estimate)
+      const repaired = await executeOnce(plan, subtask, deps, signal, estimate, deps.buildBrief(subtask, decision.gaps))
+      if (!repaired.ok) {
+        settle(plan, deps.ledger, estimate, null)
+        markBlocked(plan, subtask, deps, verify, judge, '返修失败：子代理没有返回有效交卷')
+        return
       }
+      if (repaired.value.cancelled) return
+      report = repaired.value.report
+      verify = repaired.value.verify
+      judge = repaired.value.judge
     }
+  }
 
-    if (verify.passed && judge?.passed) {
-      setSubtaskState(plan, subtask.id, 'done', {
+  if (verify.passed && judge?.passed) {
+    setSubtaskState(plan, subtask.id, 'done', {
+      finishedAt: Date.now(),
+      childId: null,
       report,
       verify,
       judge,
-      repairs,
-      ...(output.value.childId ? { childId: output.value.childId } : {}),
-      finishedAt: Date.now(),
     })
-    } else {
-      setSubtaskState(plan, subtask.id, 'blocked', {
-        report,
-        verify,
-        judge,
-        repairs,
-        ...(output.value.childId ? { childId: output.value.childId } : {}),
-        failure: failure('JUDGE_FAILED', judge?.gaps.join('；') || '评审未通过'),
-        finishedAt: Date.now(),
-      })
-    }
-    persist()
+    deps.persist(plan)
+    return
+  }
+  markBlocked(plan, subtask, deps, verify, judge, verify.passed ? '评审未通过' : '机器核验未通过')
+}
+
+interface OnceResult {
+  cancelled: boolean
+  report: SubtaskReport
+  verify: ReturnType<typeof verifyReport>
+  judge: JudgeOutcome | null
+}
+
+async function executeOnce(
+  plan: Plan,
+  subtask: Subtask,
+  deps: SchedulerDeps,
+  signal: AbortSignal | undefined,
+  reserved: number,
+  brief: string,
+): Promise<Result<OnceResult, Failure>> {
+  const record = plan.records[subtask.id]
+  if (!record) return fail(failure('PLAN_NOT_FOUND', '子任务记录不存在'))
+  if (cancelled(signal)) {
+    settle(plan, deps.ledger, reserved, null)
+    setSubtaskState(plan, subtask.id, 'skipped', { finishedAt: Date.now() })
+    return ok({ cancelled: true, report: emptyReport(), verify: emptyVerify(), judge: null })
   }
 
-  /** 取消/暂停时，把还在途中的子任务标成"跳过"，避免界面显示"正在做"但计划已停 */
-  const markAborted = (): void => {
-    for (const subtask of plan.subtasks) {
-      const record = plan.records[subtask.id]
-      if (record && ['running', 'judging', 'repairing'].includes(record.state)) {
-        setSubtaskState(plan, subtask.id, 'skipped', { finishedAt: deps.now?.() ?? Date.now() })
-      }
-    }
-  }
-
-  // 主循环：每轮取"就绪"的一批并发执行；没有就绪就结束（成功或受阻）
-  for (let round = 0; round < 200; round += 1) {
-    if (options.signal?.aborted) {
-      markAborted()
-      const cancelled = plan.state === 'cancelled'
-      setPlanState(plan, cancelled ? 'cancelled' : 'paused')
-      persist()
-      return ok({ state: cancelled ? 'cancelled' : 'paused', done: 0, total: plan.subtasks.length, blocked: [], reason: cancelled ? '用户取消' : '用户暂停' })
-    }
-    if (isFinished(plan)) break
-    const ready = readySubtasks(plan.subtasks, plan.records)
-    if (ready.length === 0) break
-    const batch = ready.slice(0, concurrency)
-    await Promise.all(batch.map((subtask) => runOne(subtask)))
-  }
-
-  if (options.signal?.aborted) markAborted()
-  const done = plan.subtasks.filter((subtask) => plan.records[subtask.id]?.state === 'done').length
-  const blocked = plan.subtasks.filter((subtask) => plan.records[subtask.id]?.state === 'blocked').map((subtask) => subtask.id)
-  // 用户已经取消的计划，绝不能被"迟到的执行结果"改回 blocked/done
-  const state: RunSummary['state'] = plan.state === 'cancelled'
-    ? 'cancelled'
-    : options.signal?.aborted
-      ? 'paused'
-      : blocked.length > 0 || !isFinished(plan)
-        ? 'blocked'
-        : 'done'
-  setPlanState(plan, state)
-  persist()
-
-  return ok({
-    state,
-    done,
-    total: plan.subtasks.length,
-    blocked,
-    reason: state === 'done' ? '全部子任务通过核验与评审' : hasBlocked(plan) ? '有子任务受阻' : '仍有子任务未完成',
+  const output = await deps.executor.run({
+    subtask,
+    brief,
+    attempt: record.attempts,
+    ...(signal ? { signal } : {}),
+    onChildStart: (childId: string) => {
+      const current = plan.records[subtask.id]
+      if (current) current.childId = childId
+      deps.persist(plan)
+    },
   })
+
+  if (cancelled(signal)) {
+    settle(plan, deps.ledger, reserved, null)
+    setSubtaskState(plan, subtask.id, 'skipped', { finishedAt: Date.now() })
+    return ok({ cancelled: true, report: emptyReport(), verify: emptyVerify(), judge: null })
+  }
+
+  if (!output.ok) {
+    settle(plan, deps.ledger, reserved, null)
+    setSubtaskState(plan, subtask.id, 'blocked', {
+      finishedAt: Date.now(),
+      failure: output.error,
+      childId: null,
+      estimatedTokens: record.estimatedTokens,
+    })
+    deps.persist(plan)
+    return ok({ cancelled: false, report: emptyReport(), verify: emptyVerify(), judge: null })
+  }
+
+  settle(plan, deps.ledger, reserved, output.value)
+
+  // 交卷 → 先进入 judging，再做证据解析与机器核验
+  setSubtaskState(plan, subtask.id, 'judging', { childId: null })
+  const parsed = parseEvidence(output.value.text, { nonce: subtask.nonce, subtask })
+  if (!parsed.ok || !parsed.report) {
+    const verify = verifyReport(subtask, { report: emptyReport(), evidenceOk: false }, { ...deps.verifyContext, ...(record.startedAt !== null ? { startedAt: record.startedAt } : {}) })
+    const withGap = { ...verify, gaps: [parsed.error || '证据块不合规', ...verify.gaps].slice(0, 6), passed: false }
+    setSubtaskState(plan, subtask.id, 'judging', { verify: withGap, report: null })
+    deps.persist(plan)
+    return ok({ cancelled: false, report: emptyReport(), verify: withGap, judge: null })
+  }
+
+  const report = parsed.report
+  const verify = verifyReport(subtask, { report, evidenceOk: true }, { ...deps.verifyContext, ...(record.startedAt !== null ? { startedAt: record.startedAt } : {}) })
+  let judge = null
+  if (verify.passed) {
+    if (cancelled(signal)) {
+      setSubtaskState(plan, subtask.id, 'skipped', { finishedAt: Date.now() })
+      return ok({ cancelled: true, report, verify, judge: null })
+    }
+    const judged = await deps.judge(subtask, report, verify)
+    if (cancelled(signal)) {
+      setSubtaskState(plan, subtask.id, 'skipped', { finishedAt: Date.now() })
+      return ok({ cancelled: true, report, verify, judge: null })
+    }
+    if (judged.ok) judge = judged.value
+    else judge = { passed: false, score: 0, gaps: [judged.error.publicMessage], reason: judged.error.message }
+  }
+  setSubtaskState(plan, subtask.id, 'judging', { report, verify, judge })
+  deps.persist(plan)
+  return ok({ cancelled: false, report, verify, judge })
+}
+
+function markBlocked(
+  plan: Plan,
+  subtask: Subtask,
+  deps: SchedulerDeps,
+  verify: ReturnType<typeof verifyReport>,
+  judge: { passed: boolean; gaps: string[] } | null,
+  reason: string,
+): void {
+  const gaps = [...(verify.passed ? [] : verify.gaps), ...(judge && !judge.passed ? judge.gaps : [])]
+  const state: SubtaskState = 'blocked'
+  setSubtaskState(plan, subtask.id, state, {
+    finishedAt: Date.now(),
+    failure: failure('VERIFY_FAILED', `${reason}：${gaps.slice(0, 4).join('；') || '无具体缺口'}`, { retryable: false }),
+  })
+  blockDownstream(plan.subtasks, plan.records, subtask.id, reason)
+  deps.persist(plan)
+}
+
+function emptyReport(): SubtaskReport {
+  return { status: 'done', summary: '', acceptance: [], artifacts: [], commands: [], question: null, options: [] }
+}
+
+function emptyVerify(): ReturnType<typeof verifyReport> {
+  return { passed: false, checks: [], gaps: ['没有交卷'], evidenceOk: false }
 }

@@ -1,161 +1,214 @@
-// 证据解析：子代理的"交卷凭证"必须机器可校验。
-// 自述不算证据：pass 必须带可复核的东西（命令输出/文件路径/引用），否则一律 unverified。
+// 证据协议（9.1.0 重写，替代 9.0.0 的 JSON 证据块）。
+//
+// 9.0.0 的三处致命问题：
+//   1. 任务书里自带一份完整的证据示例，子代理把示例抄回来，`parseEvidence` 就认为"有证据"。
+//   2. `pass` 只要求 evidence 字符串非空，"已核对""见上文"都能过。
+//   3. 命令退出码完全采信子代理自报，插件从不真跑。
+//
+// 9.1.0 的做法：
+//   - 每个子任务有随机暗号（nonce），证据块必须原样带回；抄模板不可能命中。
+//   - 逐行格式（不是 JSON），解析容错但校验严格；`pass` 必须给"可核对的内容"。
+//   - 明显是占位/回显（"已核对""见上文""无"、或任务书示例原句）→ 直接判不合规。
+//   - 命令区分"自报"与"真跑"：真实执行由 exec/verify.ts 完成并写入 source='executed'。
 
-import { failure } from '../core/errors.js'
-import type { Failure } from '../core/errors.js'
-import { fail, ok } from '../core/result.js'
-import type { Result } from '../core/result.js'
-import { clampText, extractJson } from '../core/text.js'
-import type { Artifact, Check, CheckResult, CommandProof, Subtask, SubtaskReport } from '../core/types.js'
-import { EVIDENCE_END, EVIDENCE_START } from './brief.js'
+import type { Artifact, Check, CommandProof, Subtask, SubtaskReport } from '../core/types.js'
 
-export function extractEvidenceBlock(text: string): string | null {
-  const start = text.indexOf(EVIDENCE_START)
-  if (start < 0) return null
-  const end = text.indexOf(EVIDENCE_END, start)
-  if (end < 0) return null
-  const inner = text.slice(start + EVIDENCE_START.length, end).trim()
-  return inner || null
+export const EVIDENCE_START = '<<<WP-EVIDENCE'
+export const EVIDENCE_END = '<<<END-WP-EVIDENCE>>>'
+
+const BLOCK = /<<<WP-EVIDENCE(?:\s+nonce=([A-Z0-9]+))?>>>([\s\S]*?)<<<END-WP-EVIDENCE>>>/g
+const PLACEHOLDER = /^(?:已核对|见上文|见附件|无|略|n\/a|todo|待补|同上|如上|已确认|ok)$/i
+const TEMPLATE_ECHO = /(命令输出或文件路径|关键内容\/数字|证据（文件路径)/
+
+export interface EvidenceParseResult {
+  ok: boolean
+  report: SubtaskReport | null
+  error: string
+  /** 命中的暗号（便于上层判断是否被回显） */
+  nonce: string | null
 }
 
-function readResult(value: unknown): CheckResult {
-  const text = String(value ?? '').trim().toLowerCase()
-  if (text === 'pass' || text === 'fail' || text === 'unverified') return text
-  return 'unverified'
-}
-
-function readChecks(value: unknown): Check[] {
-  if (!Array.isArray(value)) return []
-  const checks: Check[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object') continue
-    const record = item as Record<string, unknown>
-    const id = String(record.id ?? record.criterion ?? '').trim()
-    const evidence = String(record.evidence ?? record.proof ?? '').trim()
-    const result = readResult(record.result ?? record.status)
-    checks.push({
-      id: id || `A${checks.length + 1}`,
-      criterion: String(record.criterion ?? record.text ?? '').trim().slice(0, 200),
-      result: result === 'pass' && evidence.length === 0 ? 'unverified' : result,
-      evidence: clampText(evidence, 400),
-    })
+function lastBlock(text: string): { nonce: string | null; body: string } | null {
+  const source = String(text ?? '')
+  let found: { nonce: string | null; body: string } | null = null
+  BLOCK.lastIndex = 0
+  let match = BLOCK.exec(source)
+  while (match) {
+    found = { nonce: match[1] ?? null, body: match[2] ?? '' }
+    match = BLOCK.exec(source)
   }
-  return checks
+  return found
 }
 
-function readArtifacts(value: unknown): Artifact[] {
-  if (!Array.isArray(value)) return []
+function splitSections(body: string): Record<string, string[]> {
+  const sections: Record<string, string[]> = { acceptance: [], artifacts: [], commands: [] }
+  let current = ''
+  for (const rawLine of body.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const header = /^(status|summary|acceptance|artifacts|commands)\s*[:：]\s*(.*)$/i.exec(line)
+    if (header?.[1]) {
+      current = header[1].toLowerCase()
+      if (current === 'status' || current === 'summary') {
+        sections[current] = [header[2] ?? '']
+      }
+      continue
+    }
+    if (current === 'acceptance' || current === 'artifacts' || current === 'commands') {
+      sections[current]?.push(line)
+    }
+  }
+  return sections
+}
+
+function parseStatus(value: string): SubtaskReport['status'] {
+  const lower = value.toLowerCase()
+  if (lower.includes('partial')) return 'partial'
+  if (lower.includes('block') || lower.includes('卡')) return 'blocked'
+  return 'done'
+}
+
+function parseAcceptanceLines(lines: readonly string[]): Map<string, { result: Check['result']; evidence: string }> {
+  const map = new Map<string, { result: Check['result']; evidence: string }>()
+  for (const line of lines) {
+    const match = /^-?\s*(A\d+)\s*[:：]\s*(pass|fail|unverified|通过|不通过|未验证)\s*(?:\|(.*))?$/i.exec(line)
+    if (!match?.[1]) continue
+    const raw = (match[2] ?? '').toLowerCase()
+    const result: Check['result'] = raw === 'pass' || raw === '通过' ? 'pass' : raw === 'unverified' || raw === '未验证' ? 'unverified' : 'fail'
+    map.set(match[1].toUpperCase(), { result, evidence: (match[3] ?? '').trim() })
+  }
+  return map
+}
+
+function parseArtifacts(lines: readonly string[]): Artifact[] {
   const artifacts: Artifact[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object') continue
-    const record = item as Record<string, unknown>
-    const kindText = String(record.kind ?? '').trim().toLowerCase()
-    const kind = kindText === 'file' || kindText === 'url' || kindText === 'note' ? kindText : 'note'
-    const ref = String(record.ref ?? record.path ?? record.value ?? '').trim()
+  for (const line of lines) {
+    const match = /^-?\s*path\s*[:：]\s*(.+?)(?:\s*\|\s*bytes\s*[:：]\s*(\d+))?(?:\s*\|\s*sha256\s*[:：]\s*([a-f0-9]*))?$/i.exec(line)
+    if (!match?.[1]) continue
+    const ref = match[1].trim()
     if (!ref) continue
     artifacts.push({
-      kind,
-      ref: clampText(ref, 300),
-      sha256: typeof record.sha256 === 'string' ? record.sha256 : null,
-      bytes: typeof record.bytes === 'number' ? record.bytes : null,
+      kind: 'file',
+      ref,
+      bytes: match[2] ? Number(match[2]) : null,
+      sha256: match[3] && match[3].length > 0 ? match[3].toLowerCase() : null,
     })
-    if (artifacts.length >= 20) break
   }
   return artifacts
 }
 
-function readCommands(value: unknown): CommandProof[] {
-  if (!Array.isArray(value)) return []
-  const result: CommandProof[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object') continue
-    const record = item as Record<string, unknown>
-    const cmd = String(record.cmd ?? record.command ?? '').trim()
+function parseCommands(lines: readonly string[]): CommandProof[] {
+  const commands: CommandProof[] = []
+  for (const line of lines) {
+    const match = /^-?\s*cmd\s*[:：]\s*(.+?)(?:\s*\|\s*exit\s*[:：]\s*(-?\d+))?(?:\s*\|\s*output\s*[:：]\s*(.*))?$/i.exec(line)
+    if (!match?.[1]) continue
+    const cmd = match[1].trim()
     if (!cmd) continue
-    const rawExit = record.exit ?? record.exitCode ?? record.code
-    const exit = typeof rawExit === 'number' && Number.isFinite(rawExit) ? Math.floor(rawExit) : Number.isFinite(Number(rawExit)) && rawExit !== null && rawExit !== '' ? Math.floor(Number(rawExit)) : null
-    result.push({ cmd: cmd.slice(0, 300), exit })
-    if (result.length >= 10) break
-  }
-  return result
-}
-
-/** 解析交卷文本：优先取标记块，找不到就取最后一个 JSON 对象（宽容但不放水） */
-export function parseEvidence(text: string): Result<SubtaskReport, Failure> {
-  const block = extractEvidenceBlock(text)
-  const candidates = [block, extractJson(text)].filter((item): item is string => Boolean(item))
-  if (candidates.length === 0) return fail(failure('SUBTASK_FAILED', '交卷内容里没有证据块'))
-
-  for (const candidate of candidates) {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(candidate)
-    } catch {
-      continue
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-    const record = parsed as Record<string, unknown>
-    const statusText = String(record.status ?? '').trim().toLowerCase()
-    const status = statusText === 'done' || statusText === 'blocked' || statusText === 'partial' ? statusText : null
-    if (!status) continue
-    const question = String(record.question ?? '').trim()
-    if (status === 'blocked' && !question) {
-      return fail(failure('SUBTASK_BLOCKED', '标记为受阻但没有写清卡在哪里（question 为空）'))
-    }
-    const options = Array.isArray(record.options)
-      ? record.options.map((item) => String(item ?? '').trim()).filter(Boolean).slice(0, 5)
-      : []
-    return ok({
-      status,
-      summary: clampText(String(record.summary ?? record.conclusion ?? '').trim(), 600),
-      acceptance: readChecks(record.acceptance ?? record.checks),
-      artifacts: readArtifacts(record.artifacts),
-      commands: readCommands(record.commands),
-      question: question ? clampText(question, 400) : null,
-      options,
+    commands.push({
+      cmd,
+      exit: match[2] !== undefined ? Number(match[2]) : null,
+      source: 'self',
+      output: match[3] ? match[3].slice(0, 400) : null,
     })
   }
-
-  return fail(failure('SUBTASK_FAILED', '证据块不是合法 JSON 或缺少 status'))
+  return commands
 }
 
-export interface CoverageResult {
-  /** 验收项里没有对应回应的 */
-  missing: string[]
-  /** 回应了但写成 pass 却没有证据的（已按 unverified 处理，此处单独列出便于说明） */
-  unsupported: string[]
-  /** 明确没通过的 */
-  failed: string[]
-}
+/**
+ * 解析证据块。
+ * @param text 子代理的最终答复
+ * @param options.nonce 期望暗号（传了就必须匹配）
+ * @param options.subtask 用于把验收项对齐到 A1/A2…
+ */
+export function parseEvidence(text: string, options: { nonce?: string | null; subtask?: Subtask } = {}): EvidenceParseResult {
+  const block = lastBlock(text)
+  if (!block) {
+    return { ok: false, report: null, error: '没有找到证据块（<<<WP-EVIDENCE ...>>>）', nonce: null }
+  }
+  if (options.nonce && block.nonce !== options.nonce) {
+    return { ok: false, report: null, error: `证据暗号不匹配（期望 ${options.nonce}，实际 ${block.nonce ?? '缺失'}）`, nonce: block.nonce }
+  }
+  if (!block.nonce) {
+    return { ok: false, report: null, error: '证据块缺少暗号', nonce: null }
+  }
 
-export function coverAcceptance(subtask: Subtask, report: SubtaskReport): CoverageResult {
-  const expected = subtask.acceptance.map((item) => item.id)
-  const byId = new Map(report.acceptance.map((item) => [item.id, item]))
-  const missing: string[] = []
-  const unsupported: string[] = []
-  const failed: string[] = []
-  for (const id of expected) {
-    const check = byId.get(id)
-    if (!check) {
-      missing.push(id)
-      continue
+  const sections = splitSections(block.body)
+  const statusRaw = (sections.status?.[0] ?? '').trim()
+  if (!statusRaw) return { ok: false, report: null, error: '证据块缺少 status', nonce: block.nonce }
+  const status = parseStatus(statusRaw)
+  const summary = (sections.summary?.[0] ?? '').trim()
+  if (!summary) return { ok: false, report: null, error: '证据块缺少 summary', nonce: block.nonce }
+
+  const acceptance = parseAcceptanceLines(sections.acceptance ?? [])
+  const artifacts = parseArtifacts(sections.artifacts ?? [])
+  const commands = parseCommands(sections.commands ?? [])
+  const criteria = options.subtask?.acceptance ?? []
+  const checks: Check[] = criteria.map((criterion) => {
+    const hit = acceptance.get(criterion.id)
+    if (!hit) return { id: criterion.id, criterion: criterion.text, result: 'unverified', evidence: '未回应此项' }
+    return { id: criterion.id, criterion: criterion.text, result: hit.result, evidence: hit.evidence }
+  })
+  if (criteria.length === 0) {
+    for (const [id, hit] of acceptance) {
+      checks.push({ id, criterion: '', result: hit.result, evidence: hit.evidence })
     }
-    if (check.result === 'fail') failed.push(id)
-    if (check.result === 'pass' && check.evidence.trim().length === 0) unsupported.push(id)
   }
-  return { missing, unsupported, failed }
+
+  // 占位/回显检测：pass 但证据是空话 → 判不合规
+  for (const check of checks) {
+    if (check.result !== 'pass') continue
+    const evidence = check.evidence.trim()
+    if (!evidence || PLACEHOLDER.test(evidence)) {
+      return { ok: false, report: null, error: `验收 ${check.id} 的通过证据是空话（"${evidence || '空'}"）`, nonce: block.nonce }
+    }
+    if (TEMPLATE_ECHO.test(evidence)) {
+      return { ok: false, report: null, error: `验收 ${check.id} 的证据像是抄任务书示例`, nonce: block.nonce }
+    }
+  }
+
+  const report: SubtaskReport = {
+    status,
+    summary,
+    acceptance: checks,
+    artifacts,
+    commands,
+    question: null,
+    options: [],
+  }
+  return { ok: true, report, error: '', nonce: block.nonce }
 }
 
-/** 把报告序列化回证据块（用于存档与看板导出） */
-export function toEvidenceBlock(report: SubtaskReport): string {
-  const payload = {
-    status: report.status,
-    summary: report.summary,
-    acceptance: report.acceptance.map((item) => ({ id: item.id, result: item.result, evidence: item.evidence })),
-    artifacts: report.artifacts.map((item) => ({ kind: item.kind, ref: item.ref })),
-    commands: report.commands,
-    question: report.question ?? '',
-    options: report.options,
+/** 把验收项与报告对齐（缺的补 unverified） */
+export function coverAcceptance(subtask: Subtask, report: SubtaskReport): Check[] {
+  const present = new Map(report.acceptance.map((check) => [check.id.toUpperCase(), check]))
+  return subtask.acceptance.map((criterion) => {
+    const hit = present.get(criterion.id.toUpperCase())
+    if (!hit) return { id: criterion.id, criterion: criterion.text, result: 'unverified' as const, evidence: '未回应此项' }
+    return { id: criterion.id, criterion: criterion.text, result: hit.result, evidence: hit.evidence }
+  })
+}
+
+/** 提取原始证据块文本（给界面/日志用） */
+export function extractEvidenceBlock(text: string): string | null {
+  const block = lastBlock(text)
+  if (!block) return null
+  return `${EVIDENCE_START} nonce=${block.nonce ?? ''}>>>\n${block.body.trim()}\n${EVIDENCE_END}`
+}
+
+/** 生成一份证据块（用于测试与提示词示例；示例里用占位符，不含真暗号） */
+export function toEvidenceBlock(report: SubtaskReport, nonce = 'PLACEHOLDER'): string {
+  const lines = [EVIDENCE_START + ` nonce=${nonce}>>>`, `status: ${report.status}`, `summary: ${report.summary}`, 'acceptance:']
+  for (const check of report.acceptance) lines.push(`${check.id}: ${check.result} | ${check.evidence}`)
+  if (report.artifacts.length > 0) {
+    lines.push('artifacts:')
+    for (const artifact of report.artifacts) {
+      lines.push(`- path: ${artifact.ref} | bytes: ${artifact.bytes ?? ''} | sha256: ${artifact.sha256 ?? ''}`)
+    }
   }
-  return `${EVIDENCE_START}\n${JSON.stringify(payload)}\n${EVIDENCE_END}`
+  if (report.commands.length > 0) {
+    lines.push('commands:')
+    for (const command of report.commands) lines.push(`- cmd: ${command.cmd} | exit: ${command.exit ?? ''}`)
+  }
+  lines.push(EVIDENCE_END)
+  return lines.join('\n')
 }

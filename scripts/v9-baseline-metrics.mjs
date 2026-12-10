@@ -15,12 +15,21 @@ const stub = new Proxy(
   },
 )
 
+function walk(dir, acc) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) walk(full, acc)
+    else if (entry.isFile() && (entry.name.endsWith('.js') || entry.name.endsWith('.ts'))) acc.push(full)
+  }
+  return acc
+}
+
 function countLines(dir) {
   if (!existsSync(dir)) return { files: 0, lines: 0 }
-  const files = readdirSync(dir).filter((n) => n.endsWith('.js') || n.endsWith('.ts'))
+  const files = walk(dir, [])
   let lines = 0
-  for (const name of files) {
-    const text = readFileSync(join(dir, name), 'utf8')
+  for (const file of files) {
+    const text = readFileSync(file, 'utf8')
     lines += text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
   }
   return { files: files.length, lines }

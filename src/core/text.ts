@@ -1,5 +1,10 @@
-// 纯文本工具：长度估算、截断、JSON 提取、空白归一。
+// 纯文本工具（9.1.0 重写）：长度估算、截断、JSON 提取、空白归一。
 // 这些函数被适配层/任务书/解析器共用，必须零依赖、可单测。
+//
+// 与 9.0.0 的差别：
+//   1. extractJson 现在真的"取最后一个合法 JSON"（旧实现注释这么写、代码却取第一个，
+//      遇到正文里的 [1] 引用标记就会抓错）。
+//   2. 所有截断都显式标注，不静默丢内容。
 
 const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/
 
@@ -33,15 +38,10 @@ export function stripCodeFence(text: string): string {
   return fence?.[1]?.trim() ?? trimmed
 }
 
-/**
- * 从任意文本里抓第一个"括号配平"的 JSON 对象/数组。
- * 处理字符串内的括号与转义，避免模型前后多说一句话就解析失败。
- */
-export function extractJson(text: string): string | null {
-  const source = stripCodeFence(text)
-  const start = source.search(/[[{]/)
-  if (start < 0) return null
+/** 从 start 处的开括号找到配平的闭括号下标；字符串内的括号与转义不计数 */
+function matchBalanced(source: string, start: number): number | null {
   const opener = source[start]
+  if (opener !== '{' && opener !== '[') return null
   const closer = opener === '{' ? '}' : ']'
   let depth = 0
   let inString = false
@@ -61,13 +61,43 @@ export function extractJson(text: string): string | null {
     if (char === opener) depth += 1
     else if (char === closer) {
       depth -= 1
-      if (depth === 0) return source.slice(start, index + 1)
+      if (depth === 0) return index
     }
   }
   return null
 }
 
-/** 安全解析：先抓 JSON，再 JSON.parse；失败返回 null，不抛异常 */
+/**
+ * 从任意文本里抓"最后一个能解析的 JSON"对象/数组。
+ * 为什么取最后一个：模型常把示例放在前面、真正答案放在最后；
+ * 而正文里的 `[1]` 引用标记会被"取第一个"的实现误抓。
+ */
+export function extractJson(text: string): string | null {
+  const source = stripCodeFence(text)
+  let found: string | null = null
+  let foundStart = -1
+  let foundEnd = -1
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index]
+    if (char !== '{' && char !== '[') continue
+    const end = matchBalanced(source, index)
+    if (end === null) continue
+    // 已经被上一个更大的合法 JSON 包住：不是"另一个答案"，跳过
+    if (found !== null && index > foundStart && end <= foundEnd) continue
+    const candidate = source.slice(index, end + 1)
+    try {
+      JSON.parse(candidate)
+      found = candidate
+      foundStart = index
+      foundEnd = end
+    } catch {
+      // 这个候选不是合法 JSON：继续往后找，不整段放弃
+    }
+  }
+  return found
+}
+
+/** 安全解析：先抓最后一个合法 JSON，再 JSON.parse；失败返回 null，不抛异常 */
 export function safeJsonParse<T = unknown>(text: string): T | null {
   const raw = extractJson(text)
   if (!raw) return null
@@ -100,4 +130,18 @@ export function sentences(lines: readonly string[]): string[] {
     result.push(value)
   }
   return result
+}
+
+/** 从文本里读出 JSON 字符串字段；只在类型正确时返回值，避免把数字/对象当字符串 */
+export function readString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+/** 把任意值安全转成可读字符串（用于日志与错误信息） */
+export function stringifySafe(value: unknown): string {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
 }

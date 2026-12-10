@@ -1,7 +1,8 @@
-// DSH 宿主接口的最小类型声明。
-// 依据：本机安装的 @deepseek-ai/dsh 0.2.3-alpha.4（dsh-tools / dsh-system-prompt /
-// dsh-subagents / dsh-llm）以及 8.0.0 运行时代码的实际调用形状。
-// 只声明本插件真正使用的成员；新增依赖前先核对宿主源码，不猜。
+// DSH 宿主接口声明（9.1.0 重写）。
+// 依据：本机运行的 @deepseek-ai/dsh 0.2.3-alpha.4 的公开 .d.ts 与实现，
+// 逐项核对过（agent/pre-step、tools.register、subagents、llm、userQuestions、
+// systemPrompt、workingDirectory、webServer）。不猜、不"宽松兜底"：
+// 类型写错会让代码在运行时静默失效（9.0.0 就吃过这个亏）。
 
 export type JsonSchema = {
   type?: string
@@ -14,45 +15,46 @@ export type JsonSchema = {
   [key: string]: unknown
 }
 
-export type ToolRenderPart = { type: 'text'; text: string }
+/** 模型可见的渲染块：模型只看到 render 的输出，execute 的返回值不进上下文 */
+export type ContentBlock = { type: 'text'; text: string } | { type: string; [key: string]: unknown }
 
-export interface ToolExec {
-  agent?: Agent
+export interface ToolRunContext {
+  /** 宿主必填：用户停止 / turn 取消时触发 */
   signal?: AbortSignal
+  agent?: Agent
+  callId?: string
   [key: string]: unknown
+}
+
+export interface ToolOutputDefinition {
+  schema: JsonSchema
+  /** 模型实际看到的文本（省 token 的关键：这里只放结论，不放整个对象） */
+  render: (args: Record<string, unknown>, value: unknown) => ContentBlock[]
 }
 
 export interface ToolDefinition {
   name: string
   description: string
-  parameters: JsonSchema
-  output?: {
-    schema: JsonSchema
-    render: (args: Record<string, unknown>, value: unknown) => ToolRenderPart[]
-  }
-  execute: (args: Record<string, unknown>, exec: ToolExec) => unknown
-  deferLoading?: boolean
+  parameters: Record<string, unknown>
+  /** 宿主必填；缺了会在注册时直接 TypeError */
+  output: ToolOutputDefinition
+  execute: (args: unknown, exec: ToolRunContext) => Promise<unknown>
+  deferLoading?: true
+  timeoutMs?: number
+  when?: (activation: { agent?: Agent }) => boolean
+  [key: string]: unknown
 }
 
 export interface SessionHeader {
   parentSession?: string
-  origin?: string
+  origin?: 'subagent' | 'side' | string
+  cwd?: string
   [key: string]: unknown
 }
 
 export interface Session {
   id: string
   header?: SessionHeader
-  cwd?: string
-  [key: string]: unknown
-}
-
-export interface Agent {
-  id: string
-  session?: Session
-  model?: {
-    current?: () => ModelSelection | undefined
-  }
   [key: string]: unknown
 }
 
@@ -62,117 +64,156 @@ export interface ModelSelection {
   reasoningEffort?: string
 }
 
-export type MessageContent = { type: 'text'; text: string } | { type: string; [key: string]: unknown }
+export interface Agent {
+  id: string
+  session?: Session
+  model?: {
+    current(): Readonly<ModelSelection> | undefined
+  }
+  cancel?(cause: unknown): void
+  [key: string]: unknown
+}
+
+/** 宿主消息来源：真人只有 kind === 'user'；goal / agent-message / runtime-context 都不是 */
+export interface MessageSource {
+  kind: string
+  [key: string]: unknown
+}
+
+export interface UserMessage {
+  id?: string
+  role: 'user'
+  content: readonly ContentBlock[]
+  source?: MessageSource
+  [key: string]: unknown
+}
 
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant'
-  content: MessageContent[]
+  content: ContentBlock[]
 }
+
+export interface TokenUsage {
+  inputTokens?: number
+  outputTokens?: number
+  totalTokens?: number
+  /** 缓存命中/写入的输入：inputTokens 不含这两项，计费要三者相加 */
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number
+  [key: string]: unknown
+}
+
+export type LlmFinishReason =
+  | { kind: 'stop' }
+  | { kind: 'tool-calls' }
+  | { kind: 'max-tokens' }
+  | { kind: 'aborted'; failure?: { message?: string; code?: string } }
+  | { kind: 'error'; failure?: { message?: string; code?: string; status?: number } }
+
+export type LlmChunk =
+  | { type: 'block-start'; index: number; blockType: string }
+  | { type: 'text-delta'; index: number; text: string }
+  | { type: 'reasoning-delta'; index: number; text: string }
+  | { type: 'tool-call-delta'; index: number; id?: string; name?: string; argumentsDelta: string }
+  | { type: 'block-end'; index: number; block: ContentBlock }
+  | { type: 'usage'; usage: TokenUsage }
+  | { type: 'finish'; reason: LlmFinishReason }
+  | { type: string; [key: string]: unknown }
 
 export interface LlmStreamOptions {
   provider: string
   model: string
-  system?: string
   messages: LlmMessage[]
+  system?: string
   maxTokens?: number
   reasoningEffort?: string
   temperature?: number
-  tools?: unknown[]
-  toolHistory?: unknown[]
-  toolChoice?: unknown
   signal?: AbortSignal
+  purpose?: string
+  sessionId?: string
   [key: string]: unknown
 }
-
-export interface LlmUsage {
-  inputTokens?: number
-  outputTokens?: number
-  totalTokens?: number
-  [key: string]: unknown
-}
-
-export type LlmChunk =
-  | { type: 'text-delta'; text?: string }
-  | { type: 'reasoning-delta'; text?: string }
-  | { type: 'block-end'; block?: { type: string; text?: string } }
-  | { type: 'usage'; usage?: LlmUsage }
-  | { type: 'finish'; reason?: { kind?: string; failure?: unknown } }
-  | { type: string; [key: string]: unknown }
 
 export interface LlmService {
   stream(options: LlmStreamOptions): AsyncIterable<LlmChunk>
-  isModelInCatalog?(provider: string, model: string): Promise<boolean> | boolean
-  resolveModelInfo?(provider: string, model: string): Promise<unknown>
-  listModels?(provider: string): Promise<unknown>
+  resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<unknown>
 }
 
-export interface ActivationOptions {
-  provider: 'spawn' | string
-  label?: string
-  prompt: string | PromptBlock[]
-  parent?: Agent
-  cwd?: string
+/** 子代理最终结果：宿主只给 output 与 stopReason，不给 usage */
+export type SubagentStopReason = 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal'
+
+export interface SubagentResult {
+  output: readonly ContentBlock[]
+  structured?: unknown
+  diagnostic?: string
+  stopReason: SubagentStopReason
+}
+
+export interface SubagentActivation {
+  childId: string
+  name?: string
+  messageId?: string
+  result: Promise<SubagentResult>
+  dispose(): Promise<void>
+}
+
+export interface SubagentStartRequest {
+  provider?: string
+  label: string
+  name?: string
   childId?: string
+  delivery: 'parent' | 'caller'
+  prompt: ContentBlock[]
+  parent: Agent
+  cwd?: string
   agentOptions?: Record<string, unknown>
   maxDepth?: number
-  signal?: AbortSignal
-  delivery?: 'caller' | string
+  signal: AbortSignal
 }
 
-export type PromptBlock = { type: 'text'; text: string } | { type: string; [key: string]: unknown }
-
-export interface ActivationResult {
-  childId?: string
-  status?: string
-  text?: string
-  stopReason?: string
-  usage?: LlmUsage
-  /** 宿主契约：最终答复在 output 的 ContentBlock 里 */
-  output?: ReadonlyArray<{ type?: string; text?: string }>
-  /** 子代理完成时兑现的结果（含最终答复） */
-  result?: Promise<ActivationResult>
-  /** 停止并释放这次子代理执行（取消/超时必须调用，否则子代理会继续跑） */
-  dispose?(): Promise<void>
-  [key: string]: unknown
+export interface SubagentInterruptAuthority {
+  kind: 'user' | 'ancestor'
+  agent?: Agent
 }
 
 export interface SubagentsService {
-  startActivation(options: ActivationOptions): Promise<ActivationResult>
-  sendMessage(agentId: string, message: unknown): Promise<unknown>
-  interrupt(agentId: string, reason: unknown): Promise<unknown>
-}
-
-export interface ToolRegistrationOptions {
-  when?: (activation: unknown) => boolean
-}
-
-export interface ToolsService {
-  register(definition: ToolDefinition, options?: ToolRegistrationOptions): () => void
-}
-
-export interface PromptSectionInput {
-  name: string
-  order: number
-  text: string
-  interpolate?: boolean
+  startActivation(request: SubagentStartRequest): Promise<SubagentActivation>
+  interrupt(targetSessionId: string, authority: SubagentInterruptAuthority): void
+  [key: string]: unknown
 }
 
 export interface SystemPromptService {
-  section(input: PromptSectionInput): () => void
-  /** 动态上下文：文本可以是函数，按当前会话计算；返回空字符串时不占 token */
-  context?(input: { name: string; order: number; text: string | ((context: AssembleContext) => string) }): () => void
+  section(input: {
+    name: string
+    order: number
+    text: string | ((context: AssembleContext) => string)
+    interpolate?: boolean
+  }): () => void
+  context(input: {
+    name: string
+    order: number
+    text: string | ((context: AssembleContext) => string)
+    interpolate?: boolean
+  }): () => void
 }
 
 export interface AssembleContext {
   session?: Session
+  agent?: Agent
+  signal?: AbortSignal
   [key: string]: unknown
+}
+
+export interface ToolsService {
+  register(tool: ToolDefinition): () => void
+  restrict?(policy: { allow?: readonly string[]; deny?: readonly string[] }): () => void
 }
 
 export interface HttpRequest {
   method?: string
   url?: string
   headers?: Record<string, string | string[] | undefined>
-  signal?: AbortSignal
   [key: string]: unknown
 }
 
@@ -186,13 +227,58 @@ export interface HttpResponse {
 export interface WebRoute {
   kind: 'exact' | 'prefix'
   path: string
-  auth: 'required' | 'anonymous'
+  auth?: 'required' | 'anonymous' | 'deny'
   handler: (req: HttpRequest, res: HttpResponse) => void | Promise<void>
 }
 
 export interface WebServerService {
   register(route: WebRoute): () => void
 }
+
+export interface WorkingDirectoryService {
+  get(session: Session): string
+  environment?(session: Session): { id: string; cwd: string } | undefined
+}
+
+export interface QuestionOption {
+  label: string
+  description?: string
+}
+
+export interface QuestionItem {
+  id: string
+  question: string
+  header?: string
+  detail?: string
+  options?: QuestionOption[]
+  multiSelect?: boolean
+}
+
+export interface QuestionRequest {
+  agent?: Agent
+  signal?: AbortSignal
+  questions: QuestionItem[]
+}
+
+export interface QuestionAnswer {
+  answers: Array<{ id: string; selected?: string[]; custom?: string }>
+}
+
+export interface UserQuestionsService {
+  ask(request: QuestionRequest): Promise<QuestionAnswer>
+  askTimed?(request: QuestionRequest, callId: string, timeoutMs: number): Promise<QuestionAnswer | { pending: true; callId: string }>
+}
+
+export interface PreStepPayload {
+  agent: Agent
+  messages: readonly UserMessage[]
+  turn?: number
+  step?: number
+  signal?: AbortSignal
+  modelSelection?: Readonly<ModelSelection>
+}
+
+export type PreStepDecision = { kind: 'reject' } | { kind: 'enter'; messages: readonly UserMessage[] }
 
 export interface DshLogger {
   debug?(...args: unknown[]): void
@@ -201,19 +287,34 @@ export interface DshLogger {
   error?(...args: unknown[]): void
 }
 
-// Cordis 上下文：只声明本插件使用的成员。
+/** Cordis 上下文：只声明本插件使用的成员 */
 export interface DshContext {
-  /** Cordis service lookup (workingDirectory / sessionProjections 等) */
-  get?(key: string): unknown
+  get(key: 'workingDirectory'): WorkingDirectoryService | undefined
+  get(key: 'userQuestions'): UserQuestionsService | undefined
+  get(key: 'subagents'): SubagentsService | undefined
+  get(key: string): unknown
   effect(fn: () => void | (() => void)): () => void
   inject(deps: readonly string[], callback: (scope: DshContext) => void): void
-  // 事件签名由宿主按事件名决定；这里保持宽松，由各监听器自己收窄参数。
-  on(event: string, handler: (...args: any[]) => void): () => void
+  on(event: 'agent/pre-step', handler: (payload: PreStepPayload, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): () => void
+  on(event: string, handler: (...args: any[]) => unknown): () => void
   systemPrompt: SystemPromptService
   tools: ToolsService
   llm: LlmService
-  subagents: SubagentsService
-  agents?: { get(id: string): Agent | undefined }
+  subagents?: SubagentsService
   webServer?: WebServerService
   logger?: DshLogger
+}
+
+/** 从任意消息内容里抽取纯文本（ContentBlock[] → string） */
+export function extractTextContent(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (block && typeof block === 'object') {
+      const record = block as { type?: unknown; text?: unknown }
+      if (record.type === 'text' && typeof record.text === 'string') parts.push(record.text)
+    }
+  }
+  return parts.join('\n')
 }
