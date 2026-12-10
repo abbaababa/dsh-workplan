@@ -1026,3 +1026,29 @@ test('产物段里的说明/note 散文不是产物（真机缺陷回归）', ()
   const outcome = verifyReport(item, { report: parsed.report, evidenceOk: true }, { cwd, runCommands: false })
   assert.equal(outcome.passed, true, JSON.stringify(outcome.gaps))
 })
+
+test('只读任务：插件自身数据目录的 mtime 变化不算改写（真机缺陷回归）', () => {
+  const storeDir = join(cwd, 'store-data')
+  mkdirSync(storeDir, { recursive: true })
+  const planFile = join(storeDir, 'plan.json')
+  writeFileSync(planFile, '{}')
+  const item = subtask({ kind: 'doc', readOnly: true, deliverable: '交付物' })
+  const startedAt = Date.now() - 5_000
+  const planArtifact = { kind: 'file', ref: planFile, bytes: 2, sha256: null }
+  const ignored = verifyReport(
+    item,
+    { report: report({ artifacts: [planArtifact] }), evidenceOk: true },
+    { cwd, runCommands: false, startedAt, ignorePaths: [storeDir] },
+  )
+  assert.equal(ignored.passed, true, JSON.stringify(ignored.gaps))
+
+  const userFile = join(cwd, 'user-file.md')
+  writeFileSync(userFile, 'x')
+  const flagged = verifyReport(
+    item,
+    { report: report({ artifacts: [{ kind: 'file', ref: userFile, bytes: 1, sha256: null }] }), evidenceOk: true },
+    { cwd, runCommands: false, startedAt, ignorePaths: [storeDir] },
+  )
+  assert.equal(flagged.passed, false)
+  assert.match(flagged.gaps.join(' '), /只读任务改写了文件/)
+})

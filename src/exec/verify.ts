@@ -16,7 +16,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { Check, CommandProof, Subtask, SubtaskReport, VerifyOutcome } from '../core/types.js'
 import { cleanPathRef, coverAcceptance } from '../plan/evidence.js'
 
@@ -27,6 +27,8 @@ export interface VerifyContext {
   startedAt?: number
   /** 是否允许真实执行命令（默认允许；测试/离线场景可关） */
   runCommands?: boolean
+  /** 插件自身的数据目录：这些路径的 mtime 变化是插件写的，不算"只读任务改写文件" */
+  ignorePaths?: readonly string[]
   /** 单条命令超时（默认 60s，最多 60s） */
   timeoutMs?: number
   signal?: AbortSignal
@@ -336,13 +338,27 @@ function verifyArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyCon
         else if (actual !== artifact.sha256.toLowerCase()) gaps.push(`产物指纹不一致：${ref}`)
       }
     }
-    if (subtask.readOnly && ctx.startedAt !== undefined && info.mtimeMs > ctx.startedAt + MTIME_TOLERANCE_MS) {
+    if (
+      subtask.readOnly &&
+      ctx.startedAt !== undefined &&
+      info.mtimeMs > ctx.startedAt + MTIME_TOLERANCE_MS &&
+      !isIgnoredPath(path, ctx.ignorePaths)
+    ) {
       gaps.push(`只读任务改写了文件：${ref}`)
     }
   }
 }
 
 /** 命令证据：代码类必须有命令；任何命令的真实退出码非 0 都是缺口 */
+function isIgnoredPath(path: string, ignorePaths: readonly string[] | undefined): boolean {
+  if (!ignorePaths || ignorePaths.length === 0) return false
+  const target = resolve(path)
+  return ignorePaths.some((entry) => {
+    const base = resolve(entry)
+    return target === base || target.startsWith(`${base}${sep}`)
+  })
+}
+
 /** 探测类命令：非 0 退出可能正是结论（文件不存在/无匹配），不能当失败 */
 function isProbeCommand(cmd: string): boolean {
   return /^(?:test|if|find|grep|ls|stat|wc|shasum|sha256sum|git\s+(?:status|diff|log)|python3?\s+-c)\b/i.test(cmd.trim())

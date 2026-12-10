@@ -740,7 +740,7 @@ export class WorkplanService {
         {
           executor,
           judge: this.buildJudge(plan, input.agent, selection),
-          verifyContext: { cwd: plan.cwd ?? this.resolveCwd(input.agent), signal: controller.signal },
+          verifyContext: { cwd: plan.cwd ?? this.resolveCwd(input.agent), signal: controller.signal, ignorePaths: [this.store.dir] },
           persist: (item) => {
             this.store.save(item)
           },
