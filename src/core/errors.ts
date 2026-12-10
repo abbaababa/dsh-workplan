@@ -24,6 +24,7 @@ export type FailureCode =
   | 'PLAN_NOT_READY'
   | 'SUBTASK_FAILED'
   | 'SUBTASK_BLOCKED'
+  | 'SUBTASK_WAITING'
   | 'SUBTASK_TIMEOUT'
   | 'SUBTASK_PARTIAL'
   | 'VERIFY_FAILED'
@@ -79,6 +80,7 @@ const PUBLIC: Record<FailureCode, string> = {
   PLAN_NOT_READY: '计划还没准备好执行（可能在等待你的确认）',
   SUBTASK_FAILED: '子任务没有完成',
   SUBTASK_BLOCKED: '子任务卡住了，需要你决定',
+  SUBTASK_WAITING: '等待上游完成，不是自身失败',
   SUBTASK_TIMEOUT: '子任务超时',
   SUBTASK_PARTIAL: '子任务只交了一部分，按未完成处理',
   VERIFY_FAILED: '机器核验没通过',

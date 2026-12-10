@@ -187,8 +187,8 @@ export function blockDownstream(
     if (!record) continue
     if (record.state !== 'pending' && record.state !== 'ready' && record.state !== 'waiting') continue
     record.state = 'waiting'
-    // 统一用"上游未完成"的失败码：等待不是自己的错，调度器据此区分 blocked 与 waiting
-    record.failure = failure('SUBTASK_BLOCKED', text)
+    // 等待不是自己的错：用独立失败码，界面/日志不再显示成"卡住了"
+    record.failure = failure('SUBTASK_WAITING', text)
     waiting.push(id)
   }
   return waiting

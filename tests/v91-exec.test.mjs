@@ -1004,3 +1004,25 @@ test('产物占位词（none/无）不算产物，不再报"产物不存在：no
   assert.equal(parsed.ok, true)
   assert.equal(parsed.report.artifacts.length, 0)
 })
+
+test('产物段里的说明/note 散文不是产物（真机缺陷回归）', () => {
+  const item = subtask({ kind: 'doc', readOnly: true, deliverable: '交付物' })
+  const parsed = parseEvidence(
+    [
+      '<<<WP-EVIDENCE nonce=NONCE1>>>',
+      'status: done',
+      'summary: 只读扫描完成，未创建任何文件',
+      'acceptance:',
+      'A1: pass | 读到了目录清单，共 2 个文件',
+      'artifacts:',
+      '- 说明：本任务受"不许创建/修改/删除任何文件"纪律约束',
+      '- note: 只读纪律禁止创建任何文件',
+      '<<<END-WP-EVIDENCE>>>',
+    ].join('\n'),
+    { nonce: 'NONCE1', subtask: item },
+  )
+  assert.equal(parsed.ok, true, parsed.error ?? '')
+  assert.equal(parsed.report.artifacts.length, 0)
+  const outcome = verifyReport(item, { report: parsed.report, evidenceOk: true }, { cwd, runCommands: false })
+  assert.equal(outcome.passed, true, JSON.stringify(outcome.gaps))
+})

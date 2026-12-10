@@ -111,10 +111,20 @@ function isPlaceholderRef(ref: string): boolean {
   return PLACEHOLDER_REF.test(ref.trim())
 }
 
+const PROSE_LABEL = /^(?:说明|备注|注|理由|依据|注意|结论|note|notes|remark|reason)\s*[:：]/i
+
+function looksLikeArtifactRef(ref: string): boolean {
+  const value = ref.trim()
+  if (!value) return false
+  if (PROSE_LABEL.test(value)) return false
+  if (isPlaceholderRef(value)) return false
+  return /[\\/]/.test(value) || /\.[a-z0-9]{1,8}$/i.test(value) || /^~/.test(value) || /\/$/.test(value)
+}
+
 function isPlaceholderArtifactLine(line: string): boolean {
   const body = line.replace(/^[-*•]\s*/, '').split('|')[0]?.trim() ?? ''
   const ref = (/^path\s*[:：]\s*([\s\S]*)$/i.exec(body)?.[1] ?? body).trim()
-  return isPlaceholderRef(ref)
+  return isPlaceholderRef(ref) || PROSE_LABEL.test(ref) || !looksLikeArtifactRef(ref)
 }
 
 export function cleanPathRef(raw: string): string {
@@ -205,6 +215,8 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
     else if (!/(?:bytes|sha256|size)\s*[:：]/i.test(first)) ref = cleanPathRef(first)
     if (!ref) continue
     if (isPlaceholderRef(ref)) continue
+    // 散文行（如“说明：本任务受只读纪律约束”“note: 不许创建文件”）不是产物
+    if (PROSE_LABEL.test(ref) || !looksLikeArtifactRef(ref)) continue
     let bytes: number | null = null
     let sha256: string | null = null
     for (const field of fields.slice(1)) {
