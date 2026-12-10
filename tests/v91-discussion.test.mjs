@@ -143,3 +143,10 @@ test('服务层：真任务仍然建计划（闸门没有误杀）', async () =>
   assert.equal(plans.length, 1)
   assert.ok(calls.length >= 1)
 })
+test('英文提问不误触发，英文任务不误杀', () => {
+  assert.equal(isDiscussionOnly('How does the effort component work?'), true)
+  assert.equal(isDiscussionOnly('Why did the plugin create a plan?'), true)
+  assert.equal(isDiscussionOnly('Can you fix the false trigger?'), false)
+  assert.equal(isDiscussionOnly('Please write a short report about this directory'), false)
+  assert.equal(isDiscussionOnly('Fix the bug and run tests'), false)
+})
