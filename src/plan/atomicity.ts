@@ -1,4 +1,4 @@
-// 原子性检查（9.1.0 第五次全量重写）。
+// 原子性检查（9.1.0 第六次全量重写）。
 //
 // 本文件只回答一件事：这个子任务是不是"拆到位"了？
 // 拆到位 = 下面四条同时成立：
@@ -12,9 +12,10 @@
 //     否则"统计同时在线人数"这种正常标题会被误杀，整份拆解跟着作废。
 //   - 阈值一律用原始值判定。先截断再判长度，规则就永远触发不了。
 //
-// 第五次重写只换内部组织方式：每个检查项各自产出一组 issue，再按固定顺序汇总。
-// 判定规则、提示文案、阈值与 issue 顺序与上一版逐字一致——调用方（拆解自纠、
-// 任务书提醒、核验缺口）依赖的正是这些可读文案与原顺序。
+// 第六次重写的组织方式：每个检查项各自是一个纯函数、自己产出一组 issue，
+// 再由 checkAtomic 按**固定顺序**汇总。判定规则、提示文案、阈值与 issue 顺序
+// 与上一版逐字一致——调用方（拆解自纠、任务书提醒、核验缺口）依赖的正是
+// 这些可读文案与原顺序，任何顺序变化都会改变"第一个报出来的原因"。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -65,6 +66,8 @@ const ACTION_VERB =
 const CONJUNCTION = /(并且|同时|另外|还要|以及|分别|然后再|接着再|之后|顺便)/
 /** 分句符：中文分号天然表示两件事的分界 */
 const SEPARATOR = /[；;]|(?:并且|同时|另外|还要|以及|分别|然后再|接着再|之后|顺便)/
+/** 硬分号：只有分号两侧都是"完整动作句"时才升级成 error */
+const HARD_SEPARATOR = /[；;]/
 
 /**
  * 能被当成"主产物"的名词。
@@ -96,7 +99,7 @@ function splitClauses(text: string): string[] {
 
 /** 句子里是否出现并列词或分号（这是"可能是两件事"的第一道门） */
 function hasConjunction(text: string): boolean {
-  return CONJUNCTION.test(text) || /[；;]/.test(text)
+  return CONJUNCTION.test(text) || HARD_SEPARATOR.test(text)
 }
 
 /**
@@ -114,13 +117,13 @@ function looksLikeTwoJobs(text: string): boolean {
   if (clauses.filter((clause) => DELIVERABLE_NOUN.test(clause)).length >= 2) return true
   // 没有产物名词时，只有"分号两侧都是完整动作句"才算真拆开（分号是人的明确分界）
   const halves = text
-    .split(/[；;]/)
+    .split(HARD_SEPARATOR)
     .map((half) => half.trim())
     .filter((half) => half !== '')
   return halves.length >= 2 && halves.every((half) => ACTION_VERB.test(half) && half.length >= 3)
 }
 
-// ————————————————————— 单个检查项 —————————————————————
+// ————————————————————— 单个检查项（按 checkAtomic 的固定顺序排列） —————————————————————
 
 function newIssue(code: AtomicityCode, severity: AtomicitySeverity, message: string): AtomicityIssue {
   return { code, severity, message }
@@ -215,6 +218,7 @@ export function checkAtomic(subtask: Subtask, ids?: readonly string[]): Atomicit
   const goal = subtask.goal.trim()
   const deliverable = subtask.deliverable.trim()
 
+  // 顺序固定：缺目标 → 缺产物 → 缺验收 → 标题 → 工作量 → 多目标 → 只读冲突 → 验收形状 → 依赖
   const issues: AtomicityIssue[] = [
     ...goalIssues(goal),
     ...deliverableIssues(deliverable),

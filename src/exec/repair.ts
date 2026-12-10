@@ -1,4 +1,4 @@
-// 返修决策（9.1.0 第五次全量重写；判定口径与第二次至第四次完全一致，仅重新组织实现与注释）。
+// 返修决策（9.1.0 第六次全量重写；判定口径与第二至第五次完全一致，仅重新组织实现与注释）。
 //
 // 要守住的三条老规矩：
 //   1. 返修门槛 = 有具体缺口 + 还有返修额度 + 预算付得起，缺一条就停；
@@ -40,10 +40,12 @@ function gapText(item: unknown): string {
  * 顺序固定为"机器先、评审后"，运行时去空、去重，最多保留前 6 条。
  */
 function mergeGaps(verify: VerifyOutcome, judge: JudgeOutcome | null): string[] {
-  const collected = [...(verify.passed ? [] : verify.gaps), ...(judge && !judge.passed ? judge.gaps : [])]
+  const machineGaps = verify.passed ? [] : verify.gaps
+  const judgeGaps = judge !== null && !judge.passed ? judge.gaps : []
+
   const kept: string[] = []
   const seen = new Set<string>()
-  for (const item of collected) {
+  for (const item of [...machineGaps, ...judgeGaps]) {
     const text = gapText(item)
     if (text.length === 0 || seen.has(text)) continue
     seen.add(text)
@@ -53,7 +55,11 @@ function mergeGaps(verify: VerifyOutcome, judge: JudgeOutcome | null): string[] 
   return kept
 }
 
-/** 返修决策：三道闸门依次过（有缺口 → 未超上限 → 付得起），全过才返修 */
+/**
+ * 返修决策：三道闸门依次过（有缺口 → 未超上限 → 付得起），全过才返修。
+ * 顺序固定：先判断"有没有可修的东西"，再判断"还让不让修"，最后判断"修得起吗"，
+ * 这样任何一个分支都能给出最贴近当前局面的原因。
+ */
 export function decideRepair(input: RepairInput): RepairDecision {
   const gaps = mergeGaps(input.verify, input.judge)
   if (gaps.length === 0) {
@@ -71,6 +77,14 @@ export function decideRepair(input: RepairInput): RepairDecision {
     reason: `有 ${gaps.length} 处具体缺口，返修第 ${input.repairs + 1} 次（上限 ${input.maxRepairs} 次）`,
   }
 }
+
+/** 返修任务书末尾的纪律：只补缺口、证据要真、暗号照旧 */
+const REPAIR_DISCIPLINE = [
+  '1) 只补正上面列出的缺口，不要重做已经通过的部分，不要扩大范围；',
+  '2) 如果缺口是"证据不足"，把真实证据补进证据块（真实路径 + 关键数字/命令输出）；',
+  '3) 如果缺口是"产物不合格"，就修产物，并重新给出真实字节数与指纹；',
+  '4) 修完仍要附完整证据块，暗号必须与原任务书一致；不许编造。',
+]
 
 /**
  * 返修任务书：原任务书原样保留（验收、纪律、证据协议都在），只在末尾追加"上一轮没通过的原因"。
@@ -92,9 +106,6 @@ export function buildRepairBrief(brief: string, gaps: readonly string[]): string
     '【上一轮没通过的原因（必须先修这些）】',
     numbered,
     '【返修纪律】',
-    '1) 只补正上面列出的缺口，不要重做已经通过的部分，不要扩大范围；',
-    '2) 如果缺口是"证据不足"，把真实证据补进证据块（真实路径 + 关键数字/命令输出）；',
-    '3) 如果缺口是"产物不合格"，就修产物，并重新给出真实字节数与指纹；',
-    '4) 修完仍要附完整证据块，暗号必须与原任务书一致；不许编造。',
+    ...REPAIR_DISCIPLINE,
   ].join('\n')
 }

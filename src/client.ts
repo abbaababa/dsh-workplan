@@ -1,12 +1,14 @@
-// dsh-workplan 9.1.0 · 看板（浏览器端，单文件经典脚本；第五次全量重写）
+// dsh-workplan 9.1.0 · 看板（浏览器端，单文件经典脚本；第六次全量重写）
 //
 // 这一版整份重写，但对外一切照旧：同样的标题栏 / 状态卡 / 三个数字 / 计划列表 /
 // 子任务卡 / 证据折叠，同样的配色、间距、字体与文案，同样的 `window.__ModuleLoader__.load`
-// 单文件结构与 `{ id, factory }` 接口。界面上的"成本信息"仍然只有两条，且只在数据真的
+// 单文件结构与 `{ id, factory }` 接口。界面上的"成本信息"仍然只有三条，且只在数据真的
 // 带了新字段时才出现（旧数据一个像素都不变）：
 //   1. 子任务档位标签后面追加"把握 90% · 约 4100 tokens"（有 effortConfidence / effortCost 时）；
 //      定档理由 effortReason 仍然只做悬停提示，不占版面。
 //   2. 计划头部追加"质量模式：质量优先 / 平衡 / 省钱"（有 qualityMode 时）。
+//   3. 子任务带起跑档（effortStartTier）且与计划档不同时，档位标签前面加"起跑 轻 · low → "
+//      （第六次重写新增：让人一眼看出"这一跑从哪档起跑、目标哪档"）；缺失或相同都不显示。
 //
 // 仍然必须守住的既有修复（任何一条退化都算事故）：
 //   · skipped 不算完成：只有 done 计入完成数；skipped 显示"已跳过"，绝不显示成"已通过"；
@@ -22,7 +24,7 @@
 // 控制：POST /dsh-workplan/v9/control?planId=&action=hold|cancel|budget。
 // 不引入任何新依赖：React 由宿主通过 require('react') 提供。
 //
-// 本版内部按"常量 → 文案 → 样式 → 字典 → 展示辅助 → 数据收窄 → 选择判断 → 接口 → 界面"
+// 本版内部仍按"常量 → 文案 → 样式 → 字典 → 展示辅助 → 数据收窄 → 选择判断 → 接口 → 界面"
 // 九段重排；所有对外的 HTML 结构、类名、属性顺序与文案保持逐字节一致。
 
 interface Window {
@@ -86,10 +88,12 @@ interface SubtaskView {
   acceptance: Array<{ id: string; text: string }>
   kind: string
   readOnly: boolean
-  /** 难度档：旧数据没有这个字段，界面就不显示档位标签 */
+  /** 难度档（计划档）：旧数据没有这个字段，界面就不显示档位标签 */
   effortTier?: string
   /** 定档理由：只用于标签的悬停提示（title），不占版面 */
   effortReason?: string
+  /** 起跑档：与计划档不同时在标签前显示"起跑 X → "；旧数据没有这个字段就不显示 */
+  effortStartTier?: string
   /** 期望值给出的成功率（0-1）：有值时在档位标签后追加"把握 N%" */
   effortConfidence?: number
   /** 期望值给出的预估 token 花费：有值时在档位标签后追加"约 N tokens" */
@@ -303,6 +307,8 @@ const MESSAGES: readonly MessageSpec[] = [
   // 期望值选档：档位标签后的成功率 / 预计花费，以及计划质量模式
   ['effort_confidence', '把握', 'confidence'],
   ['effort_about', '约', '~'],
+  // 阶梯执行：起跑档与计划档不同时，标签前加"起跑 X → "
+  ['effort_start', '起跑', 'start'],
   ['quality_mode', '质量模式', 'Quality mode'],
   ['quality_priority', '质量优先', 'Quality first'],
   ['quality_balanced', '平衡', 'Balanced'],
@@ -678,24 +684,28 @@ function qualityModeOf(plan: PlanDetail): string {
   return normalizeQualityMode(plan.qualityMode)
 }
 
-/** 档位标签的全部展示信息：档位、理由、成功率、花费；理由只进 title */
+/** 档位标签的全部展示信息：档位、理由、起跑档、成功率、花费；理由只进 title */
 interface EffortMeta {
   tier: string
   reason: string
+  /** 起跑档：合法时才有；与计划档相同表示"没有阶梯"，界面上不显示箭头 */
+  startTier?: string
   confidence?: number
   cost?: number
 }
 
 /**
- * 只有档位合法才谈得上"档位标签"；成功率 / 花费与档位绑定，档位不合法时一并丢弃，
- * 绝不出现"半截标签"或孤立的"把握 NaN%"。
- * 成功率只认 0..1 的有限数字（0 也是合法值，字符串 / 越界一律丢弃）；
+ * 只有计划档合法才谈得上"档位标签"；起跑档 / 成功率 / 花费都与档位绑定，档位不合法时
+ * 一并丢弃，绝不出现"半截标签"或孤立的"把握 NaN%"。
+ * 起跑档只认三档（旧档 / 脏值当作没给）；成功率只认 0..1 的有限数字（0 也是合法值）；
  * 花费只认非负的有限数字并按 tokens 取整。
  */
 function effortMetaOf(subtask: SubtaskView): EffortMeta | null {
   const tier = normalizeEffortTier(subtask.effortTier)
   if (!tier) return null
   const meta: EffortMeta = { tier, reason: (subtask.effortReason ?? '').trim() }
+  const startTier = normalizeEffortTier(subtask.effortStartTier)
+  if (startTier) meta.startTier = startTier
   const confidence = confidenceOf(subtask.effortConfidence)
   if (confidence !== null) meta.confidence = confidence
   const cost = costOf(subtask.effortCost)
@@ -703,13 +713,29 @@ function effortMetaOf(subtask: SubtaskView): EffortMeta | null {
   return meta
 }
 
+/** 档位的展示文字：`轻 · low`（档位名 · 推理等级）；等级缺失时只显示档位名 */
+function tierLabelText(tier: string, t: Translate): string {
+  const level = effortLevelOf(tier)
+  return level ? `${t(effortLabelKey(tier))} · ${level}` : t(effortLabelKey(tier))
+}
+
+/**
+ * "起跑档 → 计划档"的前缀：只有起跑档存在、且与计划档不同才有；
+ * 缺失或两档相同都返回空串（不显示），所以旧数据与"没有阶梯"的计划外观完全不变。
+ */
+function effortLadderText(meta: EffortMeta, t: Translate): string {
+  const startTier = meta.startTier
+  if (!startTier || startTier === meta.tier) return ''
+  return `${t('effort_start')} ${tierLabelText(startTier, t)} → `
+}
+
 /**
  * 标签文字：基础部分永远是"轻 · low"这种格式（与上一版逐字节一致），
+ * 有起跑档时变成"起跑 轻 · low → 重 · high"，
  * 只有带新字段时才在后面追加"把握 90% · 约 4100 tokens"。
  */
 function effortBadgeText(meta: EffortMeta, t: Translate): string {
-  const level = effortLevelOf(meta.tier)
-  const head = level ? `${t(effortLabelKey(meta.tier))} · ${level}` : t(effortLabelKey(meta.tier))
+  const head = `${effortLadderText(meta, t)}${tierLabelText(meta.tier, t)}`
   const extra: string[] = []
   if (meta.confidence !== undefined) {
     extra.push(`${t('effort_confidence')} ${Math.round(meta.confidence * 100)}%`)
@@ -941,13 +967,15 @@ function normalizeSubtasks(input: unknown): SubtaskView[] {
       kind: asText(record['kind']),
       readOnly: asFlag(record['readOnly']),
     }
-    // 档位是"附加信息"的入口：没有合法档位就整组字段都不带，界面保持旧样子；
-    // 理由只解释档位，档位不合法时理由一并丢弃（不展示孤立理由）
+    // 档位是"附加信息"的入口：没有合法计划档就整组字段都不带，界面保持旧样子；
+    // 理由只解释档位、起跑档只与计划档成组解释，计划档不合法时一并丢弃（不展示孤立信息）
     const tier = normalizeEffortTier(record['effortTier'])
     if (tier) {
       view.effortTier = tier
       const reason = asText(record['effortReason']).trim()
       if (reason) view.effortReason = reason
+      const startTier = normalizeEffortTier(record['effortStartTier'])
+      if (startTier) view.effortStartTier = startTier
       const confidence = confidenceOf(record['effortConfidence'])
       if (confidence !== null) view.effortConfidence = confidence
       const cost = costOf(record['effortCost'])
@@ -1341,18 +1369,22 @@ window.__ModuleLoader__?.load({
 
     /**
      * 档位标签：中性小字，紧挨状态标签。
-     * 没有合法档位（旧数据）时返回 null，DOM 里根本不出现；
+     * 没有合法计划档（旧数据）时返回 null，DOM 里根本不出现；
+     * 起跑档存在且与计划档不同时，文字前面加"起跑 轻 · low → "，并带 data-start-tier 便于核对；
      * 有 effortConfidence / effortCost 时文字后面追加"把握 90% · 约 4100 tokens"；
      * effortReason 只做 title 悬停提示，没有理由就不渲染空 title。
      */
     function EffortBadge(props: { subtask: SubtaskView; t: Translate }): unknown {
       const meta = effortMetaOf(props.subtask)
       if (!meta) return null
+      const ladder = effortLadderText(meta, props.t)
       return h(
         'span',
         {
           className: 'wp9-effort',
           'data-tier': meta.tier,
+          // 只有真的显示了"起跑档 → 计划档"才带这个属性；缺失或两档相同都不带
+          'data-start-tier': ladder ? meta.startTier : undefined,
           title: meta.reason ? meta.reason : undefined,
         },
         effortBadgeText(meta, props.t),
@@ -1903,6 +1935,8 @@ window.__ModuleLoader__?.load({
         effortLevelOf,
         effortMetaOf,
         effortBadgeText,
+        effortLadderText,
+        tierLabelText,
         confidenceOf,
         costOf,
         normalizeEffortTier,

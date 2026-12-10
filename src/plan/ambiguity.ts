@@ -1,4 +1,4 @@
-// 歧义评估（9.1.0 第五次全量重写）。
+// 歧义评估（9.1.0 第六次全量重写）。
 //
 // 分工（非常关键）：
 //   这个文件只做**确定性判断**：用户有没有明确要求"不清楚先问"、任务里有哪些可记录的口径缺口。
@@ -10,11 +10,11 @@
 // 模型只能补充问题，不能把"要问"改成"不用问"。反过来，"不用问，直接做"不算要求提问——
 // 除非同一句里又出现明确的"先问我"，此时以"先问"为准（宁可多问一次，不可跑偏）。
 //
-// 第五次的组织方式：判断被拆成三条互不相干的流水线，与上一版一一对应：
+// 第六次的组织方式：判断被拆成三条互不相干的流水线，与第五次一一对应：
 //   ① 提问闸门：剔除"不用问" → 按句读切句 → 排除描述句 → 逐句跑提问指令探测器；
 //   ② 备注表：事实只读一次，NOTE_RULES 的"条件 + 固定文案"按既定顺序过滤；
 //   ③ 兜底题库：常量只读，每次返回深拷贝。
-// 探测器正则与文字理由逐字保持，结论与上一版完全一致。
+// 探测器正则与文字理由逐字保持，结论与第五次完全一致。
 
 import type { AskQuestion } from './ask.js'
 
@@ -55,7 +55,7 @@ const ACCEPTANCE = /(要求|验收|必须|不超过|至少|格式|字数|长度|
 const ANALYSIS = /(分析|预测|研究|评估|判断|推演|测算|走势|趋势|复盘)/
 const DATA_SOURCE = /(数据|来源|口径|基于|依据|财报|行情|k线|K线|历史|样本|材料)/
 
-/** 句读：这些字符都视为一句的边界（与上一版完全一致） */
+/** 句读：这些字符都视为一句的边界（与第五次完全一致） */
 const SENTENCE_BREAK = /[。；;！!\n]/
 
 /* ── 二、兜底问题库（每个都必须能点选） ────────────────────────────── */
@@ -94,7 +94,7 @@ export function fallbackQuestions(): AskQuestion[] {
 
 /**
  * 单条"先问我"写法：任何一条命中，这句话就是在要求先提问。
- * 全部保留上一版的正则，顺序不影响结论（任一命中即为 true）。
+ * 全部保留第五次的正则，顺序不影响结论（任一命中即为 true）。
  */
 const ASK_FIRST_PATTERNS: readonly RegExp[] = [
   // 英文写法：ask me first / ask the user before ...
@@ -126,6 +126,11 @@ function lineRequestsAsking(line: string): boolean {
   return false
 }
 
+/** 整句是否属于"描述规则/举例"，不属于本次指令 */
+function isDescriptiveLine(line: string): boolean {
+  return NON_DIRECTIVE_LINES.some((pattern) => pattern.test(line))
+}
+
 /**
  * 用户明确要求"不清楚就先问、确认后再开始"。
  * 这是硬闸门：只要为 true，上层就必须提问（模型无权否决）。
@@ -139,7 +144,7 @@ export function hasClarifyDirective(text: string): boolean {
   for (const chunk of masked.split(SENTENCE_BREAK)) {
     const line = chunk.trim()
     if (!line) continue
-    if (NON_DIRECTIVE_LINES.some((pattern) => pattern.test(line))) continue
+    if (isDescriptiveLine(line)) continue
     if (lineRequestsAsking(line)) return true
   }
   return false
@@ -222,7 +227,8 @@ export function assessAmbiguity(task: string): AmbiguityAssessment {
 
   // ① 唯一会真正提问的情况：用户明确要求先问（硬闸门，不受"直接做"覆盖）
   const askQuestions = hasClarifyDirective(text) ? fallbackQuestions() : []
-  const reasons = askQuestions.length > 0 ? ['任务里明确要求"不清楚先问、确认后再开始"（硬闸门：必须问，模型只能补充）'] : []
+  const reasons =
+    askQuestions.length > 0 ? ['任务里明确要求"不清楚先问、确认后再开始"（硬闸门：必须问，模型只能补充）'] : []
 
   // ② 以下只记录备注，不提问、不拦截（顺序由 NOTE_RULES 固定）
   const facts = readFacts(text)

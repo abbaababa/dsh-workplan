@@ -1,4 +1,4 @@
-// 结果类型（9.1.0 第五次全量重写）。
+// 结果类型（9.1.0 第六次全量重写）。
 // 用返回值表达"可预期的失败"：限流、超时、核验不过都是日常事件，
 // 不让它们以异常形式冒到宿主主流程；调度器才能按失败码决定重试、暂停还是升级。
 // 约定：成功分支必有 value，失败分支必有 error，两个分支绝不互相携带对方字段。
@@ -9,13 +9,11 @@ import type { Failure } from './errors.js'
 export type Result<T, E = Failure> = { ok: true; value: T } | { ok: false; error: E }
 
 export function ok<T>(value: T): { ok: true; value: T } {
-  const wrapped: { ok: true; value: T } = { ok: true, value }
-  return wrapped
+  return { ok: true, value }
 }
 
 export function fail<E>(error: E): { ok: false; error: E } {
-  const wrapped: { ok: false; error: E } = { ok: false, error }
-  return wrapped
+  return { ok: false, error }
 }
 
 /** 成功判定：同时把类型收窄成"有 value" */
@@ -31,8 +29,7 @@ export function unwrapOr<T, E>(result: Result<T, E>, fallback: T): T {
 /** 只变换成功值；失败原样透传，错误类型保持不变 */
 export function mapResult<T, U, E>(result: Result<T, E>, map: (value: T) => U): Result<U, E> {
   if (!result.ok) return result
-  const mapped: { ok: true; value: U } = { ok: true, value: map(result.value) }
-  return mapped
+  return { ok: true, value: map(result.value) }
 }
 
 /** 取失败对象；成功返回 null，便于日志与界面统一处理 */

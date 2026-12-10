@@ -1,4 +1,4 @@
-// 证据协议（9.1.0 第五次全量重写）：容错解析 + 严格核验。
+// 证据协议（9.1.0 第六次全量重写）：容错解析 + 严格核验。
 //
 // 这个模块只做两件事：**把交卷文本解析成结构化报告**、**判断这份交卷合不合规**。
 // 真执行命令、真核文件是 exec/verify.ts 的事；这里绝不采信"我跑过了"这种自述。
@@ -17,7 +17,8 @@
 //   - 命令支持单行 `cmd | exit | output` 与多行 `cmd` / `exit` / `output`；
 //   - 产物支持目录、中文路径、空字节、可空指纹；散文行绝不当产物。
 //
-// 第五次重写保持对外行为与上一版完全一致：解析结果、错误文案、判定顺序都不动，
+// 第六次重写把解析拆成六段固定的流水线（定位块 → 清洗 → 分节 → 逐段解析 → 合规判定 → 出口），
+// 对外行为与上一版完全一致：解析结果、错误文案、判定顺序都不动，
 // 因为 exec 层、界面与测试都按这些可读原因展示"为什么不算交卷"。
 
 import type { Artifact, Check, CommandProof, Subtask, SubtaskReport } from '../core/types.js'
@@ -68,7 +69,23 @@ const SECTION_TITLES: Readonly<Record<string, SectionName>> = {
   命令: 'commands',
 }
 
+/** 段头行：`名字: 值`；名字只能是纯英文/下划线，或 2-4 个汉字 */
 const HEADER_LINE = /^([A-Za-z_]+|[\u4e00-\u9fff]{2,4})\s*[:：]\s*(.*)$/
+
+/** 验收行：`A1: pass | 证据`（容忍项目符号、中文结果词、漏写冒号） */
+const ACCEPTANCE_LINE = /^[-*•]?\s*(A\d+)\s*[:：]?\s*(pass|fail|unverified|通过|不通过|未验证|未回应)\s*(?:\|?\s*([\s\S]*))?$/i
+/** 单行命令：`cmd: … | exit: 0 | output: …` */
+const CMD_LINE = /^[-*•]?\s*cmd\s*[:：]\s*([\s\S]*)$/i
+const EXIT_LINE = /^[-*•]?\s*exit\s*[:：]\s*(-?\d+)?/i
+const OUTPUT_LINE = /^[-*•]?\s*output\s*[:：]\s*([\s\S]*)$/i
+const EXIT_FIELD = /^exit\s*[:：]\s*(-?\d+)/i
+const OUTPUT_FIELD = /^output\s*[:：]\s*([\s\S]*)$/i
+/** 产物行：`- path: …` 或直接给路径 */
+const PATH_FIELD = /^path\s*[:：]\s*([\s\S]*)$/i
+const BYTES_FIELD = /^(?:bytes|size|字节)\s*[:：]\s*([\s\S]*)$/i
+const SHA_FIELD = /^sha256\s*[:：]\s*([\s\S]*)$/i
+/** 一行里出现这些字段名，说明它不是"路径"而是字段行 */
+const META_FIELD = /(?:bytes|sha256|size)\s*[:：]/i
 
 export interface EvidenceParseResult {
   ok: boolean
@@ -112,6 +129,7 @@ function locateBlock(text: string): LocatedBlock | null {
 
 // ————————————————————— 二、文本与路径清洗 —————————————————————
 
+/** 压成一行并硬截断（用于错误文案里的短引用） */
 function oneLine(text: string, maxChars: number): string {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
   return flat.length <= maxChars ? flat : `${flat.slice(0, Math.max(0, maxChars - 1))}…`
@@ -133,7 +151,7 @@ function looksLikeArtifactRef(ref: string): boolean {
 /** 整行是不是"写不出真实路径的占位/散文行"（用于"产物段整体为空"时的宽容判定） */
 function isPlaceholderArtifactLine(line: string): boolean {
   const body = line.replace(/^[-*•]\s*/, '').split('|')[0]?.trim() ?? ''
-  const ref = (/^path\s*[:：]\s*([\s\S]*)$/i.exec(body)?.[1] ?? body).trim()
+  const ref = (PATH_FIELD.exec(body)?.[1] ?? body).trim()
   return isPlaceholderRef(ref) || PROSE_LABEL.test(ref) || !looksLikeArtifactRef(ref)
 }
 
@@ -228,9 +246,8 @@ interface AcceptanceHit {
  */
 function parseAcceptanceLines(lines: readonly string[]): Map<string, AcceptanceHit> {
   const hits = new Map<string, AcceptanceHit>()
-  const pattern = /^[-*•]?\s*(A\d+)\s*[:：]?\s*(pass|fail|unverified|通过|不通过|未验证|未回应)\s*(?:\|?\s*([\s\S]*))?$/i
   for (const rawLine of lines) {
-    const match = pattern.exec(rawLine.trim())
+    const match = ACCEPTANCE_LINE.exec(rawLine.trim())
     if (!match?.[1]) continue
     const raw = (match[2] ?? '').toLowerCase()
     const result: Check['result'] =
@@ -255,10 +272,10 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
     const fields = body.split('|')
     const first = (fields[0] ?? '').trim()
 
-    const pathField = /^path\s*[:：]\s*([\s\S]*)$/i.exec(first)
+    const pathField = PATH_FIELD.exec(first)
     let ref = ''
     if (pathField) ref = cleanPathRef(pathField[1] ?? '')
-    else if (!/(?:bytes|sha256|size)\s*[:：]/i.test(first)) ref = cleanPathRef(first)
+    else if (!META_FIELD.test(first)) ref = cleanPathRef(first)
     if (!ref) continue
     if (isPlaceholderRef(ref)) continue
     if (PROSE_LABEL.test(ref) || !looksLikeArtifactRef(ref)) continue
@@ -267,14 +284,14 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
     let sha256: string | null = null
     for (const field of fields.slice(1)) {
       const value = field.trim()
-      const bytesField = /^(?:bytes|size|字节)\s*[:：]\s*([\s\S]*)$/i.exec(value)
+      const bytesField = BYTES_FIELD.exec(value)
       if (bytesField) {
         const digits = (bytesField[1] ?? '').replace(/[^\d]/g, '')
         const parsed = digits ? Number(digits) : Number.NaN
         bytes = Number.isFinite(parsed) && parsed > 0 ? parsed : null
         continue
       }
-      const shaField = /^sha256\s*[:：]\s*([\s\S]*)$/i.exec(value)
+      const shaField = SHA_FIELD.exec(value)
       if (shaField) {
         const digest = (shaField[1] ?? '').trim().toLowerCase()
         sha256 = /^[a-f0-9]{64}$/.test(digest) ? digest : null
@@ -309,7 +326,7 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
     const line = rawLine.trim()
     if (!line) continue
 
-    const cmdMatch = /^[-*•]?\s*cmd\s*[:：]\s*([\s\S]*)$/i.exec(line)
+    const cmdMatch = CMD_LINE.exec(line)
     if (cmdMatch) {
       current = { head: (cmdMatch[1] ?? '').trim(), exit: null, output: null, sawOutput: false }
       chunks.push(current)
@@ -317,12 +334,12 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
     }
     if (!current) continue
 
-    const exitMatch = /^[-*•]?\s*exit\s*[:：]\s*(-?\d+)?/i.exec(line)
+    const exitMatch = EXIT_LINE.exec(line)
     if (exitMatch) {
       if (exitMatch[1] !== undefined) current.exit = Number(exitMatch[1])
       continue
     }
-    const outputMatch = /^[-*•]?\s*output\s*[:：]\s*([\s\S]*)$/i.exec(line)
+    const outputMatch = OUTPUT_LINE.exec(line)
     if (outputMatch) {
       current.output = outputMatch[1] ?? ''
       current.sawOutput = true
@@ -343,12 +360,12 @@ function parseCommands(lines: readonly string[]): CommandProof[] {
     let sawOutput = chunk.sawOutput
 
     for (const part of parts.slice(1)) {
-      const exitPart = /^exit\s*[:：]\s*(-?\d+)/i.exec(part)
+      const exitPart = EXIT_FIELD.exec(part)
       if (exitPart?.[1] !== undefined) {
         exit = Number(exitPart[1])
         continue
       }
-      const outputPart = /^output\s*[:：]\s*([\s\S]*)$/i.exec(part)
+      const outputPart = OUTPUT_FIELD.exec(part)
       if (outputPart) {
         output = outputPart[1] ?? ''
         sawOutput = true

@@ -1,4 +1,4 @@
-// 六个对外工具（9.1.0 第五次全量重写：期望值选档；对外行为与上一版完全一致）。
+// 六个对外工具（9.1.0 第六次全量重写：阶梯执行；对外行为与上一版完全一致）。
 // plan / run / status / control / subtask / learn。
 //
 // 三条原则：
@@ -10,6 +10,7 @@
 //   - plan 可选 qualityMode（quality/balanced/economy），只在显式给值时透传 service；
 //     effortMode / economyMode 保留，缺省仍不伪造字段；
 //   - 子任务返回值在字段存在时带上 effortConfidence / effortCost / effortConsensus；
+//   - 本版新增 effortStartTier：起跑档存在就带上（缺失不造字段），让模型知道"这一跑实际用哪档"；
 //     effortTier / effortReason 的裁剪口径与上一版完全一致（脏值丢弃、不凭空造字段）。
 
 import type { Agent, ToolDefinition, ToolRunContext } from '../core/dsh-types.js'
@@ -112,11 +113,14 @@ function costOf(value: unknown): number | null {
 
 /**
  * 子任务 → 模型能看的最小字段集。
- * 期望值字段独立裁剪：只保留类型正确的值，旧档/测试构造不凭空造字段。
+ * 档位类字段各自独立裁剪：只保留类型正确的值，旧档/测试构造不凭空造字段。
+ * 起跑档（effortStartTier）是"这一跑实际用哪档"，与计划档（effortTier）分开给：
+ * 两者都有时模型才知道是"从起跑档爬到计划档"，只有一个时也如实只给那一个。
  */
 function subtaskForModel(item: Subtask): ToolValue {
   const tier = effortTierOf(item.effortTier)
   const reason = typeof item.effortReason === 'string' ? item.effortReason.trim() : ''
+  const startTier = effortTierOf(item.effortStartTier)
   const consensus = effortTierOf(item.effortConsensus)
   const confidence = confidenceOf(item.effortConfidence)
   const cost = costOf(item.effortCost)
@@ -127,6 +131,8 @@ function subtaskForModel(item: Subtask): ToolValue {
     dependsOn: item.dependsOn,
     // 旧档/测试构造没有档位字段：不凭空造字段
     ...(tier ? { effortTier: tier } : {}),
+    // 起跑档与计划档成组解释：存在就给，缺失不显示（界面展示要两档配对，模型上下文照给）
+    ...(startTier ? { effortStartTier: startTier } : {}),
     // 理由只解释档位：档位不合法时理由没有意义，一并丢弃
     ...(tier && reason ? { effortReason: brief(reason, 120) } : {}),
     ...(consensus ? { effortConsensus: consensus } : {}),

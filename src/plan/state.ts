@@ -1,9 +1,12 @@
-// 状态机（9.1.0 第五次全量重写）。
+// 状态机（9.1.0 第六次全量重写）。
 // 迁移表是唯一裁判：表里没有的迁移一律拒绝，且拒绝时不许改动任何字段。
 // 三个易混口径在这里钉死：
 //   1) waiting = 上游失败、自己在等，不是自己的错；上游恢复自动放回 pending；
 //   2) blocked 只代表自身失败，但允许"旧证据重放核验通过"后直接 done；
 //   3) 只有 done 算完成，skipped / blocked / waiting 都不算。
+//
+// 第六次重写新增：复位时把"失败分型/补救动作"随失败一起清空。
+// 否则界面会出现"失败原因还挂着、计划却已重新排队"的自相矛盾状态。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -11,7 +14,9 @@ import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import type { Plan, PlanState, SubtaskRecord, SubtaskState } from '../core/types.js'
 
-/** 计划状态迁移表：表外迁移一律非法 */
+/* ── 一、迁移表：表外迁移一律非法 ───────────────────────────────────── */
+
+/** 计划状态迁移表 */
 export const PLAN_TRANSITIONS: Readonly<Record<PlanState, readonly PlanState[]>> = {
   draft: ['awaiting-confirm', 'ready', 'cancelled'],
   'awaiting-confirm': ['ready', 'cancelled'],
@@ -37,6 +42,8 @@ export const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly Subtask
   blocked: ['pending', 'ready', 'running', 'done', 'skipped'],
   skipped: ['pending', 'ready'],
 }
+
+/* ── 二、判定口径 ───────────────────────────────────────────────────── */
 
 /** 计划终态：到了这里就没有下一步，只能留在原地 */
 const TERMINAL_PLAN_STATES: ReadonlySet<PlanState> = new Set(['done', 'cancelled'])
@@ -69,6 +76,8 @@ export function countsAsComplete(state: SubtaskState): boolean {
   return state === 'done'
 }
 
+/* ── 三、拒绝原因：带定位信息的失败对象 ─────────────────────────────── */
+
 /** 计划迁移被拒时的失败对象：带计划号与起止状态，界面与日志都能定位 */
 function invalidPlanTransition(plan: Plan, from: PlanState, to: PlanState): Failure {
   return failure('PLAN_STATE_INVALID', `非法状态迁移 ${from} → ${to}（计划 ${plan.planId}）`, {
@@ -82,6 +91,8 @@ function invalidSubtaskTransition(plan: Plan, subtaskId: string, from: SubtaskSt
     detail: { planId: plan.planId, subtaskId, from, to },
   })
 }
+
+/* ── 四、写入口 ─────────────────────────────────────────────────────── */
 
 /**
  * 设置计划状态：
@@ -137,6 +148,7 @@ export function setSubtaskState(
 /**
  * 恢复时复位：skipped、blocked、waiting 都回到 pending（用户明确要求重试）。
  * 旧证据重放由调度器在复位之前完成，已通过的直接 done，不会被这里重置。
+ * 失败记录与失败分型一并清空：它们描述的是"上一次为什么没成"，复位后已不再适用。
  */
 export function resetRetryableSubtasks(plan: Plan): number {
   let resetCount = 0
@@ -147,6 +159,8 @@ export function resetRetryableSubtasks(plan: Plan): number {
     record.state = 'pending'
     record.finishedAt = null
     record.failure = null
+    delete record.failureClass
+    delete record.remedy
     resetCount += 1
   }
   if (resetCount > 0) plan.updatedAt = Date.now()
@@ -179,6 +193,8 @@ export function pushNote(plan: Plan, note: string): void {
   plan.notes.push(text)
   if (plan.notes.length > MAX_PLAN_NOTES) plan.notes.splice(0, plan.notes.length - MAX_PLAN_NOTES)
 }
+
+/* ── 五、补丁应用 ───────────────────────────────────────────────────── */
 
 /** 应用补丁：用 in 判断"是否提供"，null 与 undefined 都归为清空 */
 function applyPatch(record: SubtaskRecord, patch: SubtaskPatch): void {

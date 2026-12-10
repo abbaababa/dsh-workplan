@@ -1,24 +1,29 @@
-// 调度核心（9.1.0 第五次全量重写）：把计划真正跑完，并保证"没做完的绝不算完成"。
+// 调度核心（9.1.0 第六次全量重写）：把计划真正跑完，并保证"没做完的绝不算完成"。
 //
-// 本版行为与第四次完全一致，核心升级仍是"失败升级"的触发口径
-// （docs/rewrite4-contract.md §1.6）：
-//   - 触发信号：机器核验没过（有具体缺口） 或 评审只给了不到 80 分；
-//   - 同时满足：从未升过档（escalations<1）、档位来源属于显式定档
-//     （rule/model/manual/escalated/economy）、还能再升一档（critical 封顶）、自适应开着；
-//   - 动作：升一档、额外重试一次，仍不过再走返修；返修后仍不过才 blocked；
-//   - 旧档兜底（effortSource='fallback'）不升档：旧计划的执行次数与基线行为保持不变。
+// 第六次重写的全部新增（docs/rewrite6-contract.md §5）都围绕一条纪律：
+// "只有推理不足才升档；工具坏了换工具；证据坏了重放；钱/取消/歧义只停手问人。"
+//   1. 派活前先 preflight（exec/canary.ts）：工作目录/输入文件/产物目录不对，
+//      直接 blocked + failureClass 'tool'，一次模型调用都不花；
+//   2. 首次尝试用"起跑档"（effortStartTier，旧计划缺省时按难度账单临时算），
+//      起跑档永远不高于计划档，省 token 但不赌；
+//   3. 失败后 classifyFailure（exec/remedy.ts）分型，再按分型行动：
+//        reasoning → 升一档，额外重试一次（最多 1 次，既有规则保留）；
+//        tool      → 同档重试一次，任务书追加"换工具/换数据源"提示，绝不升档；
+//        evidence  → 先重放已交证据（不重跑子代理），恢复不了再进原有返修；
+//        budget    → 只暂停问用户（"预算不足（未降档）"），绝不降档、绝不超支；
+//        ambiguity → blocked 并写清要用户澄清什么；
+//        unknown   → 安全默认停手（不自动升档）。
+//   4. failureClass / remedy 写进子任务记录，界面与日志都能解释"为什么这么处置"。
 //
-// 其余口径一律沿用（第二次/第三次重写确立）：
-//   1. 派活按难度档位给推理等级：tierOf(subtask) → effortForTier(policy)，写
-//      record.effortUsed 并透传给 executor；uniform（自适应关闭）时统一 critical/max。
-//   2. 预算不足只暂停、不降档：备注固定写明"预算不足（未降档）：请加预算、跳过或取消"；
-//      绝不自动降档、绝不超支。
-//   3. 终检只认 done，且必须"机器核验 + 独立评审"都通过；skipped/waiting 绝不算完成。
-//   4. 恢复时先重放旧证据（evidenceText + parseEvidence + verifyReport），通过就直接 done。
-//   5. 失败隔离：自身失败标 blocked；只把依赖失败上游的下游标 waiting，上游恢复后自动放回。
-//   6. 派活前同一个同步片段里 canAfford + reserve，结束后 settle（并发下不越过预算闸门）。
-//   7. 每个 await 之后检查取消；取消 → 在途标 skipped、计划 paused。
-//   8. 返修一次（repairs < maxRepairs），还不过就如实 blocked 并写清缺口。
+// 其余口径一律沿用（第二次至第五次重写确立，逐条保持不变）：
+//   - 派活按难度档位给推理等级；uniform（自适应关闭）时统一 critical/max；
+//   - 预算不足只暂停、不降档；派活前 canAfford + reserve 在同一同步片段完成；
+//   - 终检只认 done，且必须"机器核验 + 独立评审"都通过；skipped/waiting 绝不算完成；
+//   - 恢复时先重放旧证据（runPlan 开头），通过就直接 done；
+//   - 失败隔离：自身失败标 blocked，只有依赖失败上游的下游标 waiting，上游恢复后放回；
+//   - 每个 await 之后检查取消；取消 → 在途标 skipped、计划 paused；
+//   - 返修一次（repairs < maxRepairs），仍不过就如实 blocked 并写清缺口；
+//   - 任何异常路径都不能让占额泄漏，也不能让整批派活崩掉。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -26,10 +31,13 @@ import { fail, ok } from '../core/result.js'
 import type { Result } from '../core/result.js'
 import type {
   EffortSource,
+  EffortTier,
+  FailureClass,
   JudgeOutcome,
   Plan,
   PlanState,
   PlanUsage,
+  Remedy,
   Subtask,
   SubtaskReport,
   VerifyOutcome,
@@ -40,8 +48,20 @@ import { downstreamOf, readySubtasks } from '../plan/graph.js'
 import { parseEvidence } from '../plan/evidence.js'
 import { planProgress, refreshReady, setSubtaskState, summarizePlan } from '../plan/plan.js'
 import { markWaiting, pushNote, resetRetryableSubtasks, setPlanState } from '../plan/state.js'
-import { DEFAULT_EFFORT_POLICY, effortForTier, escalateTier, tierOf } from '../plan/effort.js'
-import type { EffortPolicy, ReasoningEffort } from '../plan/effort.js'
+import {
+  DEFAULT_EFFORT_POLICY,
+  TIERS,
+  effortForTier,
+  escalateTier,
+  startTierFor,
+  tierIndex,
+  tierOf,
+} from '../plan/effort.js'
+import type { EffortPolicy, EffortStats, ReasoningEffort } from '../plan/effort.js'
+import { preflight } from './canary.js'
+import type { PreflightResult } from './canary.js'
+import { classifyFailure } from './remedy.js'
+import type { FailureClassification } from './remedy.js'
 import { buildRepairBrief, decideRepair } from './repair.js'
 import { verifyReport } from './verify.js'
 import type { VerifyContext } from './verify.js'
@@ -74,6 +94,8 @@ export interface SchedulerDeps {
   effortPolicy?: EffortPolicy
   /** false = 统一最高档（复现旧行为，用于 A/B）；缺省按 true（自适应） */
   adaptiveEffort?: boolean
+  /** 难度历史账单：旧计划没有 effortStartTier 时，调度侧据此临时算起跑档 */
+  effortStats?: EffortStats
   signal?: AbortSignal
 }
 
@@ -87,10 +109,10 @@ export interface FinalizeResult {
   reasons: string[]
 }
 
-/** 一次尝试的三种结局：取消 / 派活本身失败 / 真的交卷了（交卷不等于通过） */
+/** 一次尝试的三种结局：取消 / 派活本身失败（可能带分型）/ 真的交卷了（交卷不等于通过） */
 type AttemptResult =
   | { kind: 'cancelled' }
-  | { kind: 'failed'; failure: Failure }
+  | { kind: 'failed'; failure: Failure; directive?: FailureDirective }
   | {
       kind: 'submitted'
       report: SubtaskReport
@@ -104,8 +126,8 @@ type SubmittedAttempt = Extract<AttemptResult, { kind: 'submitted' }>
 /** 评审阶段归一口径：取消，或带着（可能为空的）评审结论继续 */
 type JudgePhase = { cancelled: true } | { cancelled: false; judge: JudgeOutcome | null; judgeError: Failure | null }
 
-/** 升档重试的结局：没升 / 已收口（done|blocked|paused|skipped）/ 升了但还是没过 */
-type EscalationOutcome =
+/** 额外重试（升档/同档换工具）的结局：没做 / 已收口（done|blocked|paused|skipped）/ 做了还是没过 */
+type RetryOutcome =
   | { kind: 'skipped' }
   | { kind: 'closed' }
   | { kind: 'failed'; verify: VerifyOutcome; judge: JudgeOutcome | null; judgeError: Failure | null; gaps: string[] }
@@ -118,14 +140,28 @@ interface VerdictEvidence {
   gaps: readonly string[]
 }
 
+/** 落进记录的分型结论 */
+interface FailureDirective {
+  failureClass: FailureClass
+  remedy: Remedy
+  reason: string
+}
+
 const CONCURRENCY_CAP = 8
 /** 预算不足时唯一允许的动作：暂停问用户（绝不降档、绝不超支） */
 const BUDGET_PAUSE_NOTE = '预算不足（未降档）：请加预算、跳过或取消'
 const BUDGET_NOTE_MARK = '预算不足（未降档）'
-/** 评审分低于这个数，就算"质量真的不够"（升档的第二个触发信号） */
+/** 评审分低于这个数，就算"质量真的不够"（升档的第二个触发信号，与 remedy.ts 同口径） */
 const SCORE_FLOOR = 80
 /** 允许"失败后升档"的档位来源：显式定过档的才算；fallback（旧档兜底）不升 */
 const ESCALATION_SOURCES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy']
+/** 工具类失败同档重试时追加的提示：只换手段，不重做需求 */
+const TOOL_RETRY_HINT = [
+  '【本次是同档重试（工具/环境类失败，不是推理不足，不升档）】',
+  '1) 换工具、换数据源或换命令：上一轮失败点在于命令/网络/权限/程序不存在，不是结论不够聪明；',
+  '2) 只修失败的那一步，已经拿到的结论与证据可以沿用；',
+  '3) 不要靠猜或编造绕过工具问题；确实绕不过去就在交卷里如实写 blocked 并说明卡点。',
+].join('\n')
 const EMPTY_USAGE = {
   requests: 0,
   inputTokens: 0,
@@ -134,6 +170,23 @@ const EMPTY_USAGE = {
   cacheWriteTokens: 0,
   estimatedTokens: 0,
 } as const
+/** 分型/补救的中文标签：备注与界面说人话，不把枚举名直接丢给用户 */
+const FAILURE_LABEL: Readonly<Record<FailureClass, string>> = {
+  reasoning: '推理不足',
+  tool: '工具/环境问题',
+  evidence: '证据块问题',
+  ambiguity: '需求歧义',
+  budget: '预算/取消/超时',
+  unknown: '未归类',
+}
+const REMEDY_LABEL: Readonly<Record<Remedy, string>> = {
+  escalate: '升一档重试',
+  'retry-tool': '同档换工具重试',
+  replay: '重放已交证据',
+  ask: '请用户澄清',
+  pause: '暂停等用户决定',
+  stop: '停手',
+}
 
 // ——————————————————————— 小工具 ———————————————————————
 
@@ -162,15 +215,42 @@ function effortPolicy(deps: SchedulerDeps): EffortPolicy {
   return deps.effortPolicy ?? DEFAULT_EFFORT_POLICY
 }
 
-/**
- * 本次派活用哪个推理等级：
- *   - adaptiveEffort === false 或 policy.enabled === false → critical/max（复现旧行为）；
- *   - 否则按子任务档位映射（light→low、heavy→high、critical→max）。
- */
-function effortFor(subtask: Subtask, deps: SchedulerDeps): ReasoningEffort {
+/** 自适应是否真的开着：显式 false、或策略关闭，都按"统一最高档"处理 */
+function adaptiveOn(deps: SchedulerDeps): boolean {
+  return deps.adaptiveEffort !== false && effortPolicy(deps).enabled !== false
+}
+
+/** 某一档位这次派活要用的推理等级：adaptive 关掉时统一 critical/max（复现旧行为） */
+function effortForTierAt(tier: EffortTier, deps: SchedulerDeps): ReasoningEffort {
   const policy = effortPolicy(deps)
-  if (deps.adaptiveEffort === false || policy.enabled === false) return effortForTier('critical', policy)
-  return effortForTier(tierOf(subtask), policy)
+  if (!adaptiveOn(deps)) return effortForTier('critical', policy)
+  return effortForTier(tier, policy)
+}
+
+/** 计划档：子任务最终允许的最高档（旧档缺省 heavy，与 tierOf 同口径） */
+function plannedTier(subtask: Subtask): EffortTier {
+  return tierOf(subtask)
+}
+
+/** 起跑档不允许高于计划档：写坏的数据也不能让第一枪比计划还贵 */
+function clampStart(start: EffortTier, planned: EffortTier): EffortTier {
+  const index = Math.min(tierIndex(start), tierIndex(planned))
+  return TIERS[Math.max(0, index)] ?? planned
+}
+
+/**
+ * 首次尝试用哪一档：
+ *   1. 计划/服务已经写好 effortStartTier → 用它（再夹一次，绝不超过计划档）；
+ *   2. 旧计划没有起跑档，但调度侧拿到了难度账单 → 用 startTierFor 临时算；
+ *   3. 什么都没有 → 直接用计划档（绝不为省 token 赌一把）。
+ */
+function startTierOf(subtask: Subtask, deps: SchedulerDeps): EffortTier {
+  const planned = plannedTier(subtask)
+  if (subtask.effortStartTier) return clampStart(subtask.effortStartTier, planned)
+  if (deps.effortStats) {
+    return clampStart(startTierFor(subtask, effortPolicy(deps), deps.effortStats, planned), planned)
+  }
+  return planned
 }
 
 /**
@@ -243,6 +323,49 @@ function distinctGaps(raw: readonly string[]): string[] {
     unique.push(text)
   }
   return unique
+}
+
+function directiveOf(classification: FailureClassification): FailureDirective {
+  return { failureClass: classification.kind, remedy: classification.remedy, reason: classification.reason }
+}
+
+function budgetDirective(reason: string): FailureDirective {
+  return { failureClass: 'budget', remedy: 'pause', reason }
+}
+
+/**
+ * 把分型写进记录：失败原因不只说"没过"，还说清是哪一类、建议怎么处置。
+ * 走 plan.ts 的记录补丁（同状态也能写内容字段），枚举合法性由它兜底。
+ */
+function writeDirective(plan: Plan, subtask: Subtask, directive: FailureDirective): void {
+  const record = plan.records[subtask.id]
+  if (!record) return
+  const moved = setSubtaskState(plan, subtask.id, record.state, {
+    failureClass: directive.failureClass,
+    remedy: directive.remedy,
+  })
+  if (moved.ok) return
+  // 防御兜底：补丁被拒也不能把"为什么 blocked"弄丢（内存里仍要有分型）
+  record.failureClass = directive.failureClass
+  record.remedy = directive.remedy
+}
+
+/** 标记记录"已分型"并留一句人话备注（同一次失败只写一条，避免刷屏） */
+function noteDirective(plan: Plan, subtask: Subtask, directive: FailureDirective): void {
+  pushNote(
+    plan,
+    `${subtask.id} 失败分型：${FAILURE_LABEL[directive.failureClass]}（建议：${REMEDY_LABEL[directive.remedy]}）—— ${directive.reason.slice(0, 160)}`,
+  )
+}
+
+/** 进入新尝试/完成/重放成功时清掉上一轮的分型痕迹：界面只看"当前这一轮"的病因 */
+function clearDirective(plan: Plan, subtask: Subtask): void {
+  const record = plan.records[subtask.id]
+  if (!record) return
+  const moved = setSubtaskState(plan, subtask.id, record.state, { failureClass: null, remedy: null })
+  if (moved.ok) return
+  delete record.failureClass
+  delete record.remedy
 }
 
 // ——————————————————————— 失败隔离：waiting 不连坐 ———————————————————————
@@ -403,7 +526,7 @@ function finishAsCancelled(plan: Plan, deps: SchedulerDeps): Result<RunSummary, 
   return ok(buildSummary(plan))
 }
 
-// ——————————————————————— 旧证据重放 ———————————————————————
+// ——————————————————————— 旧证据重放（计划开头，整批） ———————————————————————
 
 /**
  * 旧证据重放：只对"卡住（blocked）且留有交卷原文"的子任务，用当前解析器重新解析 + 核验。
@@ -462,6 +585,7 @@ async function replayEvidence(
       failure: null,
     })
     if (moved.ok) {
+      clearDirective(plan, subtask)
       recovered.push(subtask.id)
       resumeWaiting(plan)
     }
@@ -470,7 +594,41 @@ async function replayEvidence(
   return { recovered, cancelled: isAborted(signal) }
 }
 
-// ——————————————————————— 一次尝试：派活 → 结算 → 核验 → 评审 ———————————————————————
+/**
+ * 单个子任务的"已交证据重放"（本次尝试内，不重跑子代理、不重调评审）：
+ * 只重新解析 evidenceText 并核验；已有通过的评审结论才算恢复。
+ * 正常情况下这是幂等的（同样的证据、同样的解析器），真正能翻案的是 runPlan 开头的整批重放；
+ * 这里保留它是为了契约口径统一：证据类失败先走重放，而不是立刻重跑模型。
+ */
+function replayCurrentEvidence(plan: Plan, subtask: Subtask, deps: SchedulerDeps): boolean {
+  const record = plan.records[subtask.id]
+  if (!record) return false
+  const text = record.evidenceText
+  if (!text || !text.trim()) return false
+  const parsed = parseEvidence(text, { nonce: subtask.nonce, subtask })
+  if (!parsed.ok || !parsed.report) return false
+  const verify = verifyReport(subtask, { report: parsed.report, evidenceOk: true }, verificationContext(deps, record.startedAt))
+  if (!verify.passed) return false
+  const judge = record.judge
+  if (!judge?.passed) return false
+
+  const moved = setSubtaskState(plan, subtask.id, 'done', {
+    finishedAt: Date.now(),
+    childId: null,
+    report: parsed.report,
+    verify,
+    judge,
+    failure: null,
+  })
+  if (!moved.ok) return false
+  clearDirective(plan, subtask)
+  resumeWaiting(plan)
+  refreshReady(plan)
+  savePlan(plan, deps)
+  return true
+}
+
+// ——————————————————————— 一次尝试：体检 → 派活 → 结算 → 核验 → 评审 ———————————————————————
 
 /** 进入一次尝试：刷新 startedAt（只读核验靠它），并推进到 running */
 function enterAttempt(plan: Plan, subtask: Subtask, deps: SchedulerDeps): Result<void, Failure> {
@@ -492,6 +650,7 @@ function enterAttempt(plan: Plan, subtask: Subtask, deps: SchedulerDeps): Result
     })
     if (!moved.ok) return fail(moved.error)
   }
+  clearDirective(plan, subtask)
   savePlan(plan, deps)
   return ok(undefined)
 }
@@ -547,8 +706,17 @@ async function judgeIfVerified(
   }
 }
 
+/** 体检失败 → 直接 blocked 用的分型：工具问题停手，需求歧义请用户澄清 */
+function preflightDirective(result: Extract<PreflightResult, { ok: false }>): FailureDirective {
+  return {
+    failureClass: result.kind,
+    remedy: result.kind === 'ambiguity' ? 'ask' : 'stop',
+    reason: `开工前体检未通过：${result.reason}`,
+  }
+}
+
 /**
- * 一次尝试：派活 → 结算账本 → 收交卷 → 机器核验 →（核验通过才）独立评审。
+ * 一次尝试：体检 → 派活 → 结算账本 → 收交卷 → 机器核验 →（核验通过才）独立评审。
  * 无论成功/失败/取消/异常，所占额度一定会结算（finally 兜底），不会把预算卡死。
  */
 async function runAttempt(
@@ -558,6 +726,7 @@ async function runAttempt(
   signal: AbortSignal | undefined,
   reserved: number,
   brief: string,
+  tier: EffortTier,
 ): Promise<AttemptResult> {
   let settled = false
   const release = (estimatedTokens: number): void => {
@@ -567,6 +736,17 @@ async function runAttempt(
   }
 
   try {
+    // 1) 派活前体检：环境/输入/产物目录不对，一次模型调用都不花
+    const check = preflight(subtask, deps.verifyContext.cwd)
+    if (!check.ok) {
+      const directive = preflightDirective(check)
+      return {
+        kind: 'failed',
+        failure: failure('SUBTASK_BLOCKED', directive.reason, { retryable: false }),
+        directive,
+      }
+    }
+
     const begun = enterAttempt(plan, subtask, deps)
     if (!begun.ok) return { kind: 'failed', failure: begun.error }
     if (isAborted(signal)) return { kind: 'cancelled' }
@@ -575,8 +755,8 @@ async function runAttempt(
     const startedAt = record?.startedAt ?? null
     const attemptNo = record?.attempts ?? 1
 
-    // 本轮的实际推理等级：写进记录（界面可见），并透传给 executor
-    const effort = effortFor(subtask, deps)
+    // 本轮的实际推理等级：按传入的档位算（起跑档/升档档/返修档），写进记录并透传给 executor
+    const effort = effortForTierAt(tier, deps)
     if (record) {
       record.effortUsed = effort
       record.effortFallback = false
@@ -655,7 +835,7 @@ async function runAttempt(
   }
 }
 
-// ——————————————————————— 失败升级（本版升级的是触发条件） ———————————————————————
+// ——————————————————————— 失败分型：决定"这次该怎么救" ———————————————————————
 
 /**
  * 这次失败有没有"质量缺口"证据。两个信号满足任意一个即可：
@@ -676,7 +856,39 @@ function gapSignals(verify: VerifyOutcome, judge: JudgeOutcome | null): string[]
 }
 
 /**
- * 是否允许升档（本版口径）：
+ * 分型的"可执行化"：
+ *   - evidence 只有在"确实有可重放的旧证据（能解析出报告）"时才按证据类处理；
+ *     交上来的东西根本解析不出证据块（例如一句"我做完了，没有证据块"），那不是格式问题，
+ *     而是子代理没交出可核验的成果——按推理/交卷质量不足处理，允许升档。
+ *   - 其它分型原样返回。
+ */
+function effectiveClassification(
+  subtask: Subtask,
+  plan: Plan,
+  signals: { failure?: Failure | null; verify?: VerifyOutcome | null; judge?: JudgeOutcome | null },
+): FailureDirective {
+  const classified = directiveOf(
+    classifyFailure({
+      ...(signals.failure ? { failure: signals.failure } : {}),
+      ...(signals.verify ? { verify: signals.verify } : {}),
+      ...(signals.judge ? { judge: signals.judge } : {}),
+    }),
+  )
+  if (classified.failureClass !== 'evidence') return classified
+
+  const text = plan.records[subtask.id]?.evidenceText
+  const parsed = text && text.trim() ? parseEvidence(text, { nonce: subtask.nonce, subtask }) : null
+  if (parsed?.ok && parsed.report) return classified
+
+  return {
+    failureClass: 'reasoning',
+    remedy: 'escalate',
+    reason: `证据块无法重放（没有可解析的旧证据），按推理/交卷质量不足处理：${classified.reason}`,
+  }
+}
+
+/**
+ * 是否允许升档（口径沿用第五次重写，只多了"分型必须是 reasoning"这一道闸）：
  *   - 这次失败必须有质量缺口（核验缺口 或 评审 <80），没有就不升；
  *   - 从未升过档（escalations<1）；
  *   - 档位来源必须是显式定档（rule/model/manual/escalated/economy）；
@@ -684,7 +896,13 @@ function gapSignals(verify: VerifyOutcome, judge: JudgeOutcome | null): string[]
  *   - 还能再升一档（light→heavy、heavy→critical，critical 封顶）；
  *   - uniform（adaptiveEffort=false）或自适应关闭时不升档（本来就统一最高档）。
  */
-function escalationAllowed(plan: Plan, subtask: Subtask, deps: SchedulerDeps, signals: readonly string[]): boolean {
+function escalationAllowed(
+  plan: Plan,
+  subtask: Subtask,
+  deps: SchedulerDeps,
+  signals: readonly string[],
+  fromTier: EffortTier,
+): boolean {
   if (signals.length === 0) return false
   const record = plan.records[subtask.id]
   if (!record) return false
@@ -694,11 +912,11 @@ function escalationAllowed(plan: Plan, subtask: Subtask, deps: SchedulerDeps, si
   if (source === undefined || !ESCALATION_SOURCES.includes(source)) return false
   if (deps.adaptiveEffort === false) return false
   if (effortPolicy(deps).enabled === false) return false
-  return escalateTier(tierOf(subtask)) !== null
+  return escalateTier(fromTier) !== null
 }
 
 /**
- * 升一档并额外重试一次。
+ * 升一档并额外重试一次（只在 reasoning 分型下调用）。
  *   - skipped：本次不满足升档条件，调用方继续走返修/blocked 原流程；
  *   - closed：已经收口（done/blocked/paused/skipped），调用方直接返回；
  *   - failed：升档重试也没过，返回它的核验/评审结论，调用方可以继续返修。
@@ -710,12 +928,13 @@ async function escalateOnce(
   deps: SchedulerDeps,
   signal: AbortSignal | undefined,
   evidence: VerdictEvidence,
-): Promise<EscalationOutcome> {
+  fromTier: EffortTier,
+): Promise<RetryOutcome> {
   const signals = gapSignals(evidence.verify, evidence.judge)
-  if (!escalationAllowed(plan, subtask, deps, signals)) return { kind: 'skipped' }
+  if (!escalationAllowed(plan, subtask, deps, signals, fromTier)) return { kind: 'skipped' }
   const record = plan.records[subtask.id]
   if (!record) return { kind: 'skipped' }
-  const from = tierOf(subtask)
+  const from = fromTier
   const next = escalateTier(from)
   if (!next) return { kind: 'skipped' }
 
@@ -728,6 +947,8 @@ async function escalateOnce(
       deps,
       failure('PLAN_BUDGET_EXCEEDED', '预算不足（未降档）：升档重试需要额外预算，已暂停等用户决定', { retryable: false }),
       evidence.gaps,
+      '',
+      budgetDirective('升档重试需要额外预算，只能暂停等用户'),
     )
     suspendForBudget(plan, deps)
     return { kind: 'closed' }
@@ -762,13 +983,22 @@ async function escalateOnce(
   }
   deps.ledger.reserve(estimate)
 
-  const retried = await runAttempt(plan, subtask, deps, signal, estimate, briefForAttempt(plan, deps, subtask, evidence.gaps))
+  const retried = await runAttempt(
+    plan,
+    subtask,
+    deps,
+    signal,
+    estimate,
+    briefForAttempt(plan, deps, subtask, evidence.gaps),
+    next,
+  )
   if (retried.kind === 'cancelled' || isAborted(signal)) {
     recordSkipped(plan, subtask, deps)
     return { kind: 'closed' }
   }
   if (retried.kind === 'failed') {
-    recordBlocked(plan, subtask, deps, retried.failure, evidence.gaps, '升档重试没有完成')
+    const directive = retried.directive ?? directiveOf(classifyFailure({ failure: retried.failure }))
+    recordBlocked(plan, subtask, deps, retried.failure, evidence.gaps, '升档重试没有完成', directive)
     return { kind: 'closed' }
   }
   if (retried.verify.passed && retried.judge?.passed) {
@@ -776,6 +1006,78 @@ async function escalateOnce(
     return { kind: 'closed' }
   }
   // 升档重试也没过：把结论交回调用方，让返修（如果还有额度）继续
+  return {
+    kind: 'failed',
+    verify: retried.verify,
+    judge: retried.judge,
+    judgeError: retried.judgeError,
+    gaps: distinctGaps([...evidence.gaps, ...attemptGaps(retried)]),
+  }
+}
+
+/**
+ * 工具/环境类失败：同档重试一次（绝不升档）。
+ * 任务书追加"换工具/换数据源"提示；状态机同样借 repairing→running 承载，不占返修额度。
+ * 预算不足只暂停（与升档重试同一口径），绝不偷偷降档。
+ */
+async function retryToolOnce(
+  plan: Plan,
+  subtask: Subtask,
+  deps: SchedulerDeps,
+  signal: AbortSignal | undefined,
+  evidence: VerdictEvidence,
+  tier: EffortTier,
+): Promise<RetryOutcome> {
+  const record = plan.records[subtask.id]
+  if (!record) return { kind: 'skipped' }
+  const estimate = estimateRunTokens(subtask)
+  if (!deps.ledger.canAfford(estimate)) {
+    recordBlocked(
+      plan,
+      subtask,
+      deps,
+      failure('PLAN_BUDGET_EXCEEDED', '预算不足（未降档）：同档重试需要额外预算，已暂停等用户决定', { retryable: false }),
+      evidence.gaps,
+      '',
+      budgetDirective('同档重试需要额外预算，只能暂停等用户'),
+    )
+    suspendForBudget(plan, deps)
+    return { kind: 'closed' }
+  }
+
+  if (record.state !== 'repairing') {
+    const moved = setSubtaskState(plan, subtask.id, 'repairing', { finishedAt: null, failure: null })
+    if (!moved.ok) {
+      recordBlocked(plan, subtask, deps, moved.error, evidence.gaps)
+      return { kind: 'closed' }
+    }
+  }
+  pushNote(
+    plan,
+    `${subtask.id} 工具/环境类失败：同档重试一次（不升档，推理等级仍是 ${effortForTierAt(tier, deps)}），任务书要求换工具/换数据源`,
+  )
+  savePlan(plan, deps)
+  if (isAborted(signal)) {
+    recordSkipped(plan, subtask, deps)
+    return { kind: 'closed' }
+  }
+  deps.ledger.reserve(estimate)
+
+  const brief = `${briefForAttempt(plan, deps, subtask, evidence.gaps)}\n\n${TOOL_RETRY_HINT}`
+  const retried = await runAttempt(plan, subtask, deps, signal, estimate, brief, tier)
+  if (retried.kind === 'cancelled' || isAborted(signal)) {
+    recordSkipped(plan, subtask, deps)
+    return { kind: 'closed' }
+  }
+  if (retried.kind === 'failed') {
+    const directive = retried.directive ?? directiveOf(classifyFailure({ failure: retried.failure }))
+    recordBlocked(plan, subtask, deps, retried.failure, evidence.gaps, '同档重试没有完成', directive)
+    return { kind: 'closed' }
+  }
+  if (retried.verify.passed && retried.judge?.passed) {
+    recordDone(plan, subtask, retried.report, retried.verify, retried.judge, deps)
+    return { kind: 'closed' }
+  }
   return {
     kind: 'failed',
     verify: retried.verify,
@@ -830,6 +1132,7 @@ function recordDone(
     savePlan(plan, deps)
     return
   }
+  clearDirective(plan, subtask)
   // 上游完成：把等它的下游放回 pending，再重算就绪
   resumeWaiting(plan)
   refreshReady(plan)
@@ -854,6 +1157,7 @@ function recordBlocked(
   reason: Failure,
   gaps: readonly string[],
   prefix = '',
+  directive?: FailureDirective,
 ): void {
   const record = plan.records[subtask.id]
   if (!record) {
@@ -872,6 +1176,11 @@ function recordBlocked(
     failure: payload,
   })
   if (!moved.ok) pushNote(plan, `${subtask.id} 未能标记为 blocked：${moved.error.message}`)
+  // 失败分型与补救：只有真的被标成 blocked 才写入（done 绝不挂失败痕迹）
+  if (moved.ok && directive) {
+    writeDirective(plan, subtask, directive)
+    noteDirective(plan, subtask, directive)
+  }
   // 失败隔离：下游等待，不连坐成"自己的错"
   markDownstreamWaiting(plan, unfinishedIds(plan))
   savePlan(plan, deps)
@@ -935,7 +1244,8 @@ function briefForAttempt(plan: Plan, deps: SchedulerDeps, subtask: Subtask, gaps
 // ——————————————————————— 单个子任务的完整处理 ———————————————————————
 
 /**
- * 初次尝试之后仍没过：先看能不能升档重试，再走返修；两条路都走不通就如实 blocked。
+ * 初次尝试之后仍没过：先按分型决定第一步（升档 / 同档换工具 / 重放证据 / 停手），
+ * 再走原有返修；两条路都走不通就如实 blocked。
  * （调用方的 try/catch 仍然兜住这里的异常，口径与"整段流程包在 try 里"一致。）
  */
 async function continueAfterFailure(
@@ -947,19 +1257,101 @@ async function continueAfterFailure(
 ): Promise<void> {
   let gaps = attemptGaps(first)
   let verdict: VerdictEvidence = { verify: first.verify, judge: first.judge, judgeError: first.judgeError, gaps }
+  // 首次尝试的档位：起跑档（可能低于计划档）。升档从这里往上走一档。
+  const firstTier = startTierOf(subtask, deps)
 
-  // 失败升级（本版口径）：核验有真缺口 或 评审 <80 → 升一档、额外重试一次（只升一次）
-  const escalated = await escalateOnce(plan, subtask, deps, signal, verdict)
-  if (escalated.kind === 'closed') return
-  if (escalated.kind === 'failed') {
-    // 升档重试也没过：结论与缺口换成这一次的，继续走返修
-    verdict = {
-      verify: escalated.verify,
-      judge: escalated.judge,
-      judgeError: escalated.judgeError,
-      gaps: escalated.gaps,
+  let directive = effectiveClassification(subtask, plan, {
+    failure: first.judgeError,
+    verify: first.verify,
+    judge: first.judge,
+  })
+  writeDirective(plan, subtask, directive)
+  noteDirective(plan, subtask, directive)
+  savePlan(plan, deps)
+
+  // 预算/取消/超时：只暂停问用户（绝不降档）
+  if (directive.failureClass === 'budget') {
+    recordBlocked(
+      plan,
+      subtask,
+      deps,
+      failure('PLAN_BUDGET_EXCEEDED', `预算/取消/超时类失败：${directive.reason}`, { retryable: false }),
+      gaps,
+      '',
+      directive,
+    )
+    suspendForBudget(plan, deps)
+    return
+  }
+  // 需求歧义：停手请用户澄清，不猜着做、也不升档
+  if (directive.failureClass === 'ambiguity') {
+    pushNote(plan, `${subtask.id} 需要用户澄清后才能继续：${directive.reason}`)
+    recordBlocked(plan, subtask, deps, failureOfVerdict(subtask, first.verify, first.judge, first.judgeError, '需求歧义'), gaps, '', directive)
+    return
+  }
+  // 拿不准：安全默认停手（不自动升档，也不额外烧钱）
+  if (directive.failureClass === 'unknown') {
+    recordBlocked(
+      plan,
+      subtask,
+      deps,
+      failureOfVerdict(subtask, first.verify, first.judge, first.judgeError, directive.reason),
+      gaps,
+      '',
+      directive,
+    )
+    return
+  }
+
+  let allowEscalate = directive.failureClass === 'reasoning'
+
+  // 工具/环境类：同档重试一次（任务书追加换工具提示），绝不升档
+  if (directive.failureClass === 'tool') {
+    const retried = await retryToolOnce(plan, subtask, deps, signal, verdict, firstTier)
+    if (retried.kind === 'closed') return
+    if (isAborted(signal)) {
+      recordSkipped(plan, subtask, deps)
+      return
     }
-    gaps = escalated.gaps
+    if (retried.kind === 'failed') {
+      verdict = { verify: retried.verify, judge: retried.judge, judgeError: retried.judgeError, gaps: retried.gaps }
+      gaps = retried.gaps
+      const again = effectiveClassification(subtask, plan, {
+        failure: retried.judgeError,
+        verify: retried.verify,
+        judge: retried.judge,
+      })
+      directive = again.failureClass === 'tool' ? { ...again, remedy: 'retry-tool' } : again
+      writeDirective(plan, subtask, directive)
+      savePlan(plan, deps)
+    }
+    allowEscalate = false
+  }
+
+  // 证据类：先重放已交证据（不重跑子代理）；恢复不了再进原有返修，但不升档
+  if (directive.failureClass === 'evidence') {
+    if (replayCurrentEvidence(plan, subtask, deps)) {
+      pushNote(plan, `${subtask.id} 已交证据重放核验通过（没有重跑子代理）`)
+      return
+    }
+    pushNote(plan, `${subtask.id} 证据类失败：已尝试重放旧证据（未恢复），转返修且不升档（${REMEDY_LABEL.replay}）`)
+    allowEscalate = false
+  }
+
+  // 推理不足：升一档，额外重试一次（最多 1 次，既有规则保留）
+  if (allowEscalate) {
+    const escalated = await escalateOnce(plan, subtask, deps, signal, verdict, firstTier)
+    if (escalated.kind === 'closed') return
+    if (escalated.kind === 'failed') {
+      // 升档重试也没过：结论与缺口换成这一次的，继续走返修
+      verdict = {
+        verify: escalated.verify,
+        judge: escalated.judge,
+        judgeError: escalated.judgeError,
+        gaps: escalated.gaps,
+      }
+      gaps = escalated.gaps
+    }
   }
   if (isAborted(signal)) {
     recordSkipped(plan, subtask, deps)
@@ -988,6 +1380,8 @@ async function continueAfterFailure(
         deps,
         failure('PLAN_BUDGET_EXCEEDED', '预算不足（未降档）：返修需要额外预算，已暂停等用户决定', { retryable: false }),
         gaps,
+        '',
+        budgetDirective('返修需要额外预算，只能暂停等用户'),
       )
       suspendForBudget(plan, deps)
       return
@@ -998,6 +1392,8 @@ async function continueAfterFailure(
       deps,
       failureOfVerdict(subtask, verdict.verify, verdict.judge, verdict.judgeError, decision.reason),
       gaps,
+      '',
+      directive,
     )
     return
   }
@@ -1008,7 +1404,7 @@ async function continueAfterFailure(
     failure: null,
   })
   if (!moved.ok) {
-    recordBlocked(plan, subtask, deps, moved.error, gaps)
+    recordBlocked(plan, subtask, deps, moved.error, gaps, '', directive)
     return
   }
   pushNote(plan, `${subtask.id} 未通过核验/评审，开始第 ${repairs + 1} 次返修：${decision.gaps.slice(0, 2).join('；')}`)
@@ -1025,12 +1421,15 @@ async function continueAfterFailure(
       deps,
       failure('PLAN_BUDGET_EXCEEDED', '预算不足（未降档）：无法返修，已暂停等用户决定', { retryable: false }),
       gaps,
+      '',
+      budgetDirective('返修需要额外预算，只能暂停等用户'),
     )
     suspendForBudget(plan, deps)
     return
   }
   deps.ledger.reserve(estimate)
 
+  // 返修用计划档（不是起跑档）：已经把便宜档试过了，返修要拿出计划的完整实力
   const repaired = await runAttempt(
     plan,
     subtask,
@@ -1038,13 +1437,15 @@ async function continueAfterFailure(
     signal,
     estimate,
     briefForAttempt(plan, deps, subtask, decision.gaps),
+    plannedTier(subtask),
   )
   if (repaired.kind === 'cancelled' || isAborted(signal)) {
     recordSkipped(plan, subtask, deps)
     return
   }
   if (repaired.kind === 'failed') {
-    recordBlocked(plan, subtask, deps, repaired.failure, gaps, '返修没有完成')
+    const failedDirective = repaired.directive ?? directiveOf(classifyFailure({ failure: repaired.failure }))
+    recordBlocked(plan, subtask, deps, repaired.failure, gaps, '返修没有完成', failedDirective)
     return
   }
   if (repaired.verify.passed && repaired.judge?.passed) {
@@ -1053,29 +1454,46 @@ async function continueAfterFailure(
   }
 
   const repairGaps = distinctGaps([...decision.gaps, ...attemptGaps(repaired)])
-
-  // 返修也没过：如果前面还没升过档、而这次有质量缺口，再给一次升档重试
-  const afterRepair = await escalateOnce(plan, subtask, deps, signal, {
+  const afterDirective = effectiveClassification(subtask, plan, {
+    failure: repaired.judgeError,
     verify: repaired.verify,
     judge: repaired.judge,
-    judgeError: repaired.judgeError,
-    gaps: repairGaps,
   })
-  if (afterRepair.kind === 'closed') return
-  if (isAborted(signal)) {
-    recordSkipped(plan, subtask, deps)
-    return
-  }
-  if (afterRepair.kind === 'failed') {
-    recordBlocked(
+  writeDirective(plan, subtask, afterDirective)
+  savePlan(plan, deps)
+
+  // 返修也没过：只有"推理不足"才允许再给一次升档重试；工具/证据类到此为止
+  if (afterDirective.failureClass === 'reasoning') {
+    const afterRepair = await escalateOnce(
       plan,
       subtask,
       deps,
-      failureOfVerdict(subtask, afterRepair.verify, afterRepair.judge, afterRepair.judgeError, '升档重试后仍未通过'),
-      distinctGaps([...repairGaps, ...afterRepair.gaps]),
-      '升档重试后仍未通过',
+      signal,
+      {
+        verify: repaired.verify,
+        judge: repaired.judge,
+        judgeError: repaired.judgeError,
+        gaps: repairGaps,
+      },
+      plannedTier(subtask),
     )
-    return
+    if (afterRepair.kind === 'closed') return
+    if (isAborted(signal)) {
+      recordSkipped(plan, subtask, deps)
+      return
+    }
+    if (afterRepair.kind === 'failed') {
+      recordBlocked(
+        plan,
+        subtask,
+        deps,
+        failureOfVerdict(subtask, afterRepair.verify, afterRepair.judge, afterRepair.judgeError, '升档重试后仍未通过'),
+        distinctGaps([...repairGaps, ...afterRepair.gaps]),
+        '升档重试后仍未通过',
+        afterDirective,
+      )
+      return
+    }
   }
 
   recordBlocked(
@@ -1085,7 +1503,20 @@ async function continueAfterFailure(
     failureOfVerdict(subtask, repaired.verify, repaired.judge, repaired.judgeError, '返修后仍未通过'),
     repairGaps,
     '返修后仍未通过',
+    afterDirective,
   )
+}
+
+/** 首次尝试失败（没交卷 / 体检没过）的落账：分型、blocked、预算类再暂停 */
+function recordFailedAttempt(
+  plan: Plan,
+  subtask: Subtask,
+  deps: SchedulerDeps,
+  result: Extract<AttemptResult, { kind: 'failed' }>,
+): void {
+  const directive = result.directive ?? directiveOf(classifyFailure({ failure: result.failure }))
+  recordBlocked(plan, subtask, deps, result.failure, [], '', directive)
+  if (directive.failureClass === 'budget') suspendForBudget(plan, deps)
 }
 
 async function runOneSubtask(
@@ -1096,17 +1527,24 @@ async function runOneSubtask(
   reserved: number,
 ): Promise<void> {
   try {
-    const first = await runAttempt(plan, subtask, deps, signal, reserved, briefForAttempt(plan, deps, subtask, []))
+    const first = await runAttempt(
+      plan,
+      subtask,
+      deps,
+      signal,
+      reserved,
+      briefForAttempt(plan, deps, subtask, []),
+      startTierOf(subtask, deps),
+    )
     if (first.kind === 'cancelled' || isAborted(signal)) {
       recordSkipped(plan, subtask, deps)
       return
     }
-    // 派活本身失败（超时/取消/宿主拒绝）：没有交卷可返修，直接如实 blocked
+    // 派活本身失败（体检不过/超时/取消/宿主拒绝）：没有交卷可返修，按分型如实 blocked
     if (first.kind === 'failed') {
-      recordBlocked(plan, subtask, deps, first.failure, [])
+      recordFailedAttempt(plan, subtask, deps, first)
       return
     }
-    if (first.kind !== 'submitted') return
     if (first.verify.passed && first.judge?.passed) {
       recordDone(plan, subtask, first.report, first.verify, first.judge, deps)
       return

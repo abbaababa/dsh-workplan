@@ -1,12 +1,16 @@
-// 领域模型（9.1.0 第五次全量重写）。
-// 纯数据类型，可安全 JSON 序列化；所有行为放在各自模块里，便于状态机与单测。
-// 字段只增不减：旧档缺字段由 planFromFile 补默认，运行期不依赖"字段一定存在"。
+// 领域模型（9.1.0 第六次全量重写）。
+// 纯数据类型：可安全 JSON 序列化，不含任何行为；逻辑一律放各自模块，状态机与单测才好写。
+// 两条铁律贯穿本文件：
+//   1) 字段只增不减：旧档缺字段由 planFromFile 补默认，运行期绝不假设"字段一定存在"；
+//   2) 新增一律可选：必填字段会扩散到每个构造函数与测试夹具，还会让旧档读不出来。
+// 第六次重写新增的是"失败分型 + 补救动作 + 起跑档"三样可选字段（契约 §1），
+// 它们都只在运行期由调度器按需写入，旧计划文件（v10）照样能读。
 
 import type { Failure } from './errors.js'
 
 export const SCHEMA_VERSION = 10 as const
 
-// ───────────────────────── 枚举与档位 ─────────────────────────
+// ───────────────────────── 档位与口径 ─────────────────────────
 
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type TaskKind = 'analysis' | 'code' | 'data' | 'doc' | 'mixed'
@@ -20,6 +24,22 @@ export type EffortSource = 'rule' | 'model' | 'manual' | 'escalated' | 'economy'
 export type QualityMode = 'quality' | 'balanced' | 'economy'
 /** adaptive=按难度分配；uniform=全部 critical（复现旧行为，供 A/B） */
 export type EffortMode = 'adaptive' | 'uniform'
+
+// ───────────────────────── 失败分型与补救 ─────────────────────────
+
+/**
+ * 失败分型回答"这次为什么没成"，而不是"错误码是什么"：
+ * reasoning=模型脑子不够；tool=工具/网络/权限；evidence=证据块不合规；
+ * ambiguity=需求没说清；budget=预算/取消/超时；unknown=拿不准（安全默认）。
+ * 分型直接决定下一步动作，所以它必须是封闭枚举，不能写自由文本。
+ */
+export type FailureClass = 'reasoning' | 'tool' | 'evidence' | 'ambiguity' | 'budget' | 'unknown'
+
+/**
+ * 补救动作：升档 / 同档换工具重试 / 旧证据重放 / 追问用户 / 暂停等钱 / 停手。
+ * 只有 reasoning 才允许升档：其余情况升档既烧钱又不解决问题。
+ */
+export type Remedy = 'escalate' | 'retry-tool' | 'replay' | 'ask' | 'pause' | 'stop'
 
 // ───────────────────────── 子任务 ─────────────────────────
 
@@ -55,6 +75,8 @@ export interface Subtask {
   effortCost?: number
   /** 拆解模型顺手给的难度建议（同一次调用，不额外收费） */
   effortHint?: { tier: EffortTier; confidence: number }
+  /** 起跑档：派活时真正用的档，永不高过计划档；缺省=直接用计划档 */
+  effortStartTier?: EffortTier
 }
 
 // ───────────────────────── 交卷与核验 ─────────────────────────
@@ -152,6 +174,10 @@ export interface SubtaskRecord {
   effortFallback: boolean
   /** 因连续失败升档的次数（最多 1） */
   escalations: number
+  /** 失败分型：由 classifyFailure 写入；缺省表示"没分过类"（不是 unknown） */
+  failureClass?: FailureClass
+  /** 补救动作：与 failureClass 同时写入，说明下一步该怎么走 */
+  remedy?: Remedy
 }
 
 // ───────────────────────── 计划 ─────────────────────────

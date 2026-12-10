@@ -1,4 +1,4 @@
-// 独立评审（9.1.0 第五次全量重写；输入口径与第二次至第四次完全一致，只重排实现与措辞）。
+// 独立评审（9.1.0 第六次全量重写；输入口径与第二次至第五次完全一致，只重排实现与措辞）。
 //
 // 病根：把子代理自己的话当评审依据，等于让被评审者自己写证词；子代理越会写，评审越容易过。
 //
@@ -54,6 +54,7 @@ export interface ParsedJudge {
   reason: string
 }
 
+/** 评审缺口最多 5 条：太多会淹没"最该先补的那一条" */
 const MAX_JUDGE_GAPS = 5
 const MAX_GAP_CHARS = 200
 const MAX_REASON_CHARS = 120
@@ -63,6 +64,10 @@ const DEFAULT_SCORE_FAILED = 30
 /** 机器核验没过却判"通过"时，评审分被压到这个上限 */
 const CEILING_WHEN_MACHINE_FAILED = 40
 
+/** 任务原文进提示词前的截断长度：够看懂目标，不把整段长文塞进评审 */
+const MAX_TASK_CHARS = 240
+
+/** 分数归一：四舍五入后夹到 0-100，外面再传脏值也只会在合法区间里 */
 function clampScore(raw: number): number {
   return Math.max(0, Math.min(100, Math.round(raw)))
 }
@@ -75,25 +80,31 @@ export function parseJudgePayload(text: string): ParsedJudge | null {
   const fallback = record.pass ? DEFAULT_SCORE_PASSED : DEFAULT_SCORE_FAILED
   const score = clampScore(readNumber(record.score, fallback))
   const gaps = readStringArray(pickArray(record, ['gaps', 'issues', 'problems']), MAX_JUDGE_GAPS, MAX_GAP_CHARS)
-  const reason = (pickString(record, ['reason', 'why', 'conclusion'], MAX_REASON_CHARS) ?? '').slice(0, MAX_REASON_CHARS)
+  const reason = (pickString(record, ['reason', 'why', 'conclusion'], MAX_REASON_CHARS) ?? '').slice(
+    0,
+    MAX_REASON_CHARS,
+  )
   return { passed: record.pass, score, gaps, reason }
 }
 
 // ——————————————————————— 提示词素材：每一行都来自机器事实 ———————————————————————
 
-function acceptanceBlock(subtask: Subtask): string {
+/** 验收标准：来自计划原文（子代理改写的一律不采信） */
+function acceptanceLines(subtask: Subtask): string {
   const lines = subtask.acceptance.map((item) => `${item.id} ${item.text}`)
   return lines.length > 0 ? lines.join('\n') : '（没有验收项）'
 }
 
-function checkBlock(verify: VerifyOutcome): string {
+/** 机器逐条核验：结果 + 证据原文 */
+function checkLines(verify: VerifyOutcome): string {
   const lines = verify.checks.map(
     (check) => `${check.id} ${check.result}｜${check.evidence.trim() || '（没有给出证据文字）'}`,
   )
   return lines.length > 0 ? lines.join('\n') : '（没有逐条核验记录）'
 }
 
-function artifactBlock(report: SubtaskReport): string {
+/** 产物清单：只列"子代理声明了什么"，真假由机器核验结论负责 */
+function artifactLines(report: SubtaskReport): string {
   if (report.artifacts.length === 0) return '（子代理没有声明产物）'
   return report.artifacts
     .map((item) => {
@@ -105,7 +116,8 @@ function artifactBlock(report: SubtaskReport): string {
     .join('\n')
 }
 
-function commandBlock(report: SubtaskReport): string {
+/** 命令证据：真跑与自报必须分开标注，绝不让自报显得像实测 */
+function commandLines(report: SubtaskReport): string {
   if (report.commands.length === 0) return '（没有命令证据）'
   return report.commands
     .map((item) => {
@@ -115,9 +127,28 @@ function commandBlock(report: SubtaskReport): string {
     .join('\n')
 }
 
-function gapBlock(verify: VerifyOutcome): string {
+/** 机器缺口：编号列出，顺序即核验发现顺序 */
+function gapLines(verify: VerifyOutcome): string {
   if (verify.gaps.length === 0) return '（机器没有发现缺口）'
   return verify.gaps.map((gap, index) => `${index + 1}. ${gap}`).join('\n')
+}
+
+/** 机器核验这一段：结论 + 逐条 + 缺口，全部是插件自己检查出来的事实 */
+function machineFactsBlock(subtask: Subtask, verify: VerifyOutcome): string[] {
+  return [
+    `【验收标准（计划原文）】\n${acceptanceLines(subtask)}`,
+    `【机器核验结论】${verify.passed ? '通过' : '未通过'}｜证据块合规：${verify.evidenceOk ? '是' : '否'}`,
+    `【逐条核验（机器）】\n${checkLines(verify)}`,
+    `【机器发现的缺口】\n${gapLines(verify)}`,
+  ]
+}
+
+/** 声明那一段：子代理说的东西，只能当"声明"，不能当证据 */
+function declarationBlock(report: SubtaskReport): string[] {
+  return [
+    `【产物清单（子代理声明）】\n${artifactLines(report)}`,
+    `【命令与退出码（真跑/自报已标注）】\n${commandLines(report)}`,
+  ]
 }
 
 /**
@@ -131,29 +162,31 @@ export function buildJudgePrompt(input: JudgeInput): string {
     JUDGE_INSTRUCTION,
     '',
     '【机器核验事实】下面每一行都来自插件对磁盘与命令的真实检查，不是子代理的叙述。',
-    `【计划任务】${clampText(input.task, 240, '已截断')}`,
+    `【计划任务】${clampText(input.task, MAX_TASK_CHARS, '已截断')}`,
     `【子任务】${subtask.id} ${subtask.title}`,
     `【主产物】${subtask.deliverable}`,
-  ]
-  const machineFacts = [
-    `【验收标准（计划原文）】\n${acceptanceBlock(subtask)}`,
-    `【机器核验结论】${verify.passed ? '通过' : '未通过'}｜证据块合规：${verify.evidenceOk ? '是' : '否'}`,
-    `【逐条核验（机器）】\n${checkBlock(verify)}`,
-    `【机器发现的缺口】\n${gapBlock(verify)}`,
-  ]
-  const declarations = [
-    `【产物清单（子代理声明）】\n${artifactBlock(report)}`,
-    `【命令与退出码（真跑/自报已标注）】\n${commandBlock(report)}`,
   ]
   const footer = [
     '',
     '注意：「产物清单」与「命令」只说明子代理声明了什么；是否真实存在、退出码是否可信，一律以「机器核验结论」为准。',
     '现在只输出一个 JSON 对象。',
   ]
-  return [...header, ...machineFacts, ...declarations, ...footer].join('\n')
+  return [...header, ...machineFactsBlock(subtask, verify), ...declarationBlock(report), ...footer].join('\n')
 }
 
 // ——————————————————————— 判定：机器事实优先 ———————————————————————
+
+/** 机器核验没通过时，评审声称的"通过"一律作废，缺口用机器缺口顶上 */
+function overridePassing(parsed: ParsedJudge, verify: VerifyOutcome): JudgeOutcome {
+  const gaps =
+    verify.gaps.length > 0 ? verify.gaps.slice(0, MAX_JUDGE_GAPS) : ['机器核验未通过，评审不能判通过']
+  return {
+    passed: false,
+    score: Math.min(parsed.score, CEILING_WHEN_MACHINE_FAILED),
+    gaps,
+    reason: '机器核验未通过，评审不能判通过',
+  }
+}
 
 /**
  * 调一次评审模型并解析结论。
@@ -179,18 +212,7 @@ export async function judgeReport(
   }
 
   const machinePassed = input.verify.passed && input.verify.evidenceOk
-  if (!machinePassed && parsed.passed) {
-    const gaps =
-      input.verify.gaps.length > 0
-        ? input.verify.gaps.slice(0, MAX_JUDGE_GAPS)
-        : ['机器核验未通过，评审不能判通过']
-    return ok({
-      passed: false,
-      score: Math.min(parsed.score, CEILING_WHEN_MACHINE_FAILED),
-      gaps,
-      reason: '机器核验未通过，评审不能判通过',
-    })
-  }
+  if (!machinePassed && parsed.passed) return ok(overridePassing(parsed, input.verify))
 
   if (!parsed.passed) {
     const gaps = parsed.gaps.length > 0 ? parsed.gaps : [parsed.reason || '评审没有给出具体缺口']

@@ -1,8 +1,13 @@
-// 失败分类（9.1.0 第五次全量重写）。
+// 失败分类（9.1.0 第六次全量重写）。
 // 一条失败记录要同时回答四件事：是哪一类、能不能重试、日志里写什么、给用户看什么。
 // 对外话术（publicMessage）与内部诊断（message）严格分开：界面绝不出现英文栈信息。
 // 本版仍用"一张总表"同时承载"默认可重试性 + 用户话术"，构造与归类都从表里取，
 // 杜绝"码表"和"话术表"两处口径漂移；归类顺序按固定流水线执行，顺序即规则。
+//
+// 为什么顺序不能动：同一段文本可能同时像超时又像网络抖动、既带状态码又带系统码，
+// 先命中的规则决定用户看到什么、要不要自动重试，所以顺序是与行为绑定的契约。
+
+/* ── 一、失败码与总表 ───────────────────────────────────────────────── */
 
 /** 失败码：模型、拆解、状态机、核验、存储、配置六类全覆盖 */
 export type FailureCode =
@@ -97,6 +102,8 @@ const FAILURE_SPECS: Readonly<Record<FailureCode, FailureSpec>> = {
   UNEXPECTED: { retryable: false, publicMessage: '发生了未预期的错误' },
 }
 
+/* ── 二、归类素材：码集与关键词 ─────────────────────────────────────── */
+
 /** 网络层错误码：可重试 */
 const NETWORK_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE'])
 /** 文件层错误码：归为存储读写失败；重试通常无意义 */
@@ -110,35 +117,28 @@ const NETWORK_MARKERS = ['econnreset', 'socket hang up', 'fetch failed'] as cons
 /** 取消原因在文本里的常见说法 */
 const CANCEL_MARKERS = ['aborted by', 'cancelled by', 'canceled by'] as const
 
-/** 构造一条失败：默认重试性来自总表，可被调用方显式覆盖 */
-export function failure(
-  code: FailureCode,
-  message: string,
-  extra: { retryable?: boolean; retryAfterMs?: number; detail?: unknown } = {},
-): Failure {
-  const spec = FAILURE_SPECS[code]
-  return {
-    code,
-    message,
-    publicMessage: spec.publicMessage,
-    retryable: extra.retryable ?? spec.retryable,
-    ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
-    ...(extra.detail !== undefined ? { detail: extra.detail } : {}),
+/* ── 三、取值小工具（全部对未知输入安全） ───────────────────────────── */
+
+function includesAny(haystack: string, needles: readonly string[]): boolean {
+  return needles.some((needle) => haystack.includes(needle))
+}
+
+/** 任何形态的异常都取出一段可读文本：字符串原样、Error 取 message、其余尽量 JSON */
+function messageOf(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string') return error
+  try {
+    return JSON.stringify(error)
+  } catch {
+    return String(error)
   }
 }
 
-export function isRetryable(value: Failure): boolean {
-  return value.retryable
-}
-
-/** 取消判定：AbortSignal / AbortError / 宿主取消原因都算取消，绝不当成超时（9.0.0 的病根） */
-export function isAbortLike(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const record = error as Record<string, unknown>
-  if (record.name === 'AbortError' || record.code === 'ABORT_ERR' || record.code === 'CANCELLED') return true
-  if (typeof record.message !== 'string') return false
-  const message = record.message.toLowerCase()
-  return CANCEL_MARKERS.some((marker) => message.includes(marker))
+/** 系统错误码（ECONNRESET、ENOENT 之类），没有就返回 null */
+function systemCodeOf(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null
+  const code = (error as Record<string, unknown>).code
+  return typeof code === 'string' ? code : null
 }
 
 /** 错误对象上的 HTTP 状态码：只认 100-599 的数值，字段名 status 或 statusCode */
@@ -166,29 +166,12 @@ function retryAfterMsOf(error: unknown): number | undefined {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined
 }
 
-/** 任何形态的异常都取出一段可读文本：字符串原样、Error 取 message、其余尽量 JSON */
-function messageOf(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (typeof error === 'string') return error
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
-  }
-}
+/* ── 四、归类流水线：顺序即规则 ─────────────────────────────────────── */
 
-/** 系统错误码（ECONNRESET、ENOENT 之类），没有就返回 null */
-function systemCodeOf(error: unknown): string | null {
-  if (!error || typeof error !== 'object') return null
-  const code = (error as Record<string, unknown>).code
-  return typeof code === 'string' ? code : null
-}
-
-function includesAny(haystack: string, needles: readonly string[]): boolean {
-  return needles.some((needle) => haystack.includes(needle))
-}
-
-/** HTTP 状态这一层的归类：429/402/401/403/400（内容或参数）/5xx；其它 4xx 交给后续规则 */
+/**
+ * HTTP 状态这一层的归类：429/402/401/403/400（内容或参数）/5xx；
+ * 其它状态（含 400 但文本对不上）返回 null，交给后续规则继续判断。
+ */
 function classifyStatus(status: number, message: string, lower: string, retryAfter: number | undefined): Failure | null {
   if (status === 429) {
     return retryAfter === undefined
@@ -245,6 +228,39 @@ export function classifyError(error: unknown): Failure {
 
   // 6) 兜底
   return failure('UNEXPECTED', message)
+}
+
+/* ── 五、对外构造与判定 ─────────────────────────────────────────────── */
+
+/** 构造一条失败：默认重试性来自总表，可被调用方显式覆盖 */
+export function failure(
+  code: FailureCode,
+  message: string,
+  extra: { retryable?: boolean; retryAfterMs?: number; detail?: unknown } = {},
+): Failure {
+  const spec = FAILURE_SPECS[code]
+  return {
+    code,
+    message,
+    publicMessage: spec.publicMessage,
+    retryable: extra.retryable ?? spec.retryable,
+    ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
+    ...(extra.detail !== undefined ? { detail: extra.detail } : {}),
+  }
+}
+
+export function isRetryable(value: Failure): boolean {
+  return value.retryable
+}
+
+/** 取消判定：AbortSignal / AbortError / 宿主取消原因都算取消，绝不当成超时（9.0.0 的病根） */
+export function isAbortLike(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const record = error as Record<string, unknown>
+  if (record.name === 'AbortError' || record.code === 'ABORT_ERR' || record.code === 'CANCELLED') return true
+  if (typeof record.message !== 'string') return false
+  const message = record.message.toLowerCase()
+  return CANCEL_MARKERS.some((marker) => message.includes(marker))
 }
 
 /** 界面上只显示这一句；日志里用 failure.message */

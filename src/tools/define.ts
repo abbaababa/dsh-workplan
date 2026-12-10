@@ -1,4 +1,4 @@
-// 工具层基座（9.1.0 第五次全量重写，行为与上一版逐字节一致）。
+// 工具层基座（9.1.0 第六次全量重写，行为与上一版逐字节一致）。
 //
 // 宿主只负责把工具暴露给模型：参数校验、结果渲染、异常兜底、身份判定都在这一层完成。
 // 五件事各归其位：
@@ -11,7 +11,7 @@
 // 宿主契约（@deepseek-ai/dsh 0.2.3-alpha.4）：register 只有一个参数；output 必填；
 // 模型只看 output.render() 的文本；参数不由宿主校验，必须自己做完。
 //
-// 实现上把"值 → 人话"拆成三个互不干扰的小函数（类型/枚举/范围），
+// 结构固定为「值 → 人话」三个互不干扰的小函数（类型 / 枚举 / 范围），
 // 校验顺序固定为「类型 → 数组元素 → 枚举 → 范围」，错误信息只有一处来源。
 
 import type {
@@ -82,29 +82,29 @@ function declaredTypeOf(schema: JsonSchema): string | null {
 
 /** 只做"类型"这一关：通过返回 null，不通过返回一句中文原因 */
 function typeProblem(key: string, declared: string, value: unknown): string | null {
-  if (declared === 'string') {
-    return typeof value === 'string' ? null : `参数 ${key} 必须是字符串，收到 ${describeValue(value)}`
-  }
-  if (declared === 'number' || declared === 'integer') {
-    if (typeof value !== 'number' || !Number.isFinite(value)) {
-      return `参数 ${key} 必须是数字，收到 ${describeValue(value)}`
+  switch (declared) {
+    case 'string':
+      return typeof value === 'string' ? null : `参数 ${key} 必须是字符串，收到 ${describeValue(value)}`
+    case 'number':
+    case 'integer': {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return `参数 ${key} 必须是数字，收到 ${describeValue(value)}`
+      }
+      if (declared === 'integer' && !Number.isInteger(value)) {
+        return `参数 ${key} 必须是整数，收到 ${describeValue(value)}`
+      }
+      return null
     }
-    if (declared === 'integer' && !Number.isInteger(value)) {
-      return `参数 ${key} 必须是整数，收到 ${describeValue(value)}`
-    }
-    return null
+    case 'boolean':
+      return typeof value === 'boolean' ? null : `参数 ${key} 必须是 true/false，收到 ${describeValue(value)}`
+    case 'array':
+      return Array.isArray(value) ? null : `参数 ${key} 必须是数组，收到 ${describeValue(value)}`
+    case 'object':
+      return isPlainObject(value) ? null : `参数 ${key} 必须是对象，收到 ${describeValue(value)}`
+    default:
+      // 没声明类型（或声明了本层不认识的关键字）：不做类型判断
+      return null
   }
-  if (declared === 'boolean') {
-    return typeof value === 'boolean' ? null : `参数 ${key} 必须是 true/false，收到 ${describeValue(value)}`
-  }
-  if (declared === 'array') {
-    return Array.isArray(value) ? null : `参数 ${key} 必须是数组，收到 ${describeValue(value)}`
-  }
-  if (declared === 'object') {
-    return isPlainObject(value) ? null : `参数 ${key} 必须是对象，收到 ${describeValue(value)}`
-  }
-  // 没声明类型（或声明了本层不认识的关键字）：不做类型判断
-  return null
 }
 
 /** 数组元素逐个校验：报错时带上下标，模型一眼能看出是哪一项坏了 */
@@ -150,8 +150,6 @@ function checkValue(key: string, schema: JsonSchema, value: unknown): string | n
   return rangeProblem(key, schema, value)
 }
 
-type Normalized = { ok: true; value: ToolValue } | { ok: false; message: string }
-
 /** 原始入参 → 普通对象：允许模型把参数写成 JSON 字符串，坏 JSON 如实拒收、绝不猜 */
 function asArgumentObject(raw: unknown): { ok: true; value: Record<string, unknown> } | { ok: false; message: string } {
   let input: unknown = raw
@@ -184,6 +182,8 @@ function requiredProblem(spec: ToolSpec, record: Record<string, unknown>): strin
   }
   return null
 }
+
+type Normalized = { ok: true; value: ToolValue } | { ok: false; message: string }
 
 /**
  * 参数归一化：

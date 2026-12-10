@@ -1,10 +1,13 @@
-// 子任务依赖图（9.1.0 第五次全量重写）：先后顺序的唯一算法来源。
+// 子任务依赖图（9.1.0 第六次全量重写）：先后顺序的唯一算法来源。
 //
 // 三条硬约束，任何一条都不放松：
 //   1. 依赖只认 `done`。pending/ready/waiting/running/blocked/skipped 都不算完成。
-//   2. 上游失败时下游标 `waiting`（在等上游，不是自己的错），绝不标 `blocked`。
+//   2. 上游失败时下游标 `waiting`（在等上游，不是自己的错），绝不标 `blocked`；
 //      blocked 只表示"自己失败、需要返修或人工处理"，界面与恢复逻辑才分得清。
 //   3. 上游恢复后，等待它的下游由调度器（或 plan.refreshReady）放回 pending 自动继续。
+//
+// 对外只暴露"问图"的函数：校验、拓扑序、就绪集合、下游闭包、失败传播。
+// 所有函数都不改入参，唯一的写操作在 markWaitingDownstream（经状态机写记录）。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -20,7 +23,7 @@ export interface GraphProblem {
 }
 
 /** 重复 id：每个重复出现的子任务各报一次（第一次出现算合法） */
-function findDuplicates(subtasks: readonly Subtask[]): GraphProblem[] {
+function duplicateProblems(subtasks: readonly Subtask[]): GraphProblem[] {
   const problems: GraphProblem[] = []
   const known = new Set<string>()
   for (const subtask of subtasks) {
@@ -33,7 +36,7 @@ function findDuplicates(subtasks: readonly Subtask[]): GraphProblem[] {
 }
 
 /** 自依赖与指向不存在节点的依赖；同一子任务重复写同一未知依赖只报一次 */
-function findBadReferences(subtasks: readonly Subtask[]): GraphProblem[] {
+function referenceProblems(subtasks: readonly Subtask[]): GraphProblem[] {
   const problems: GraphProblem[] = []
   const allIds = new Set(subtasks.map((item) => item.id))
   for (const subtask of subtasks) {
@@ -59,41 +62,42 @@ function findBadReferences(subtasks: readonly Subtask[]): GraphProblem[] {
 
 /** 静态校验依赖图：重复 id、自依赖、未知依赖、成环。空数组 = 图合法 */
 export function validateDependencies(subtasks: readonly Subtask[]): GraphProblem[] {
-  const problems = [...findDuplicates(subtasks), ...findBadReferences(subtasks)]
+  const structural = [...duplicateProblems(subtasks), ...referenceProblems(subtasks)]
   // 已有结构性问题时先不报环：让调用方先修最直接的一条，避免一次报一堆互相掩盖
-  if (problems.length === 0 && detectsCycle(subtasks)) {
-    problems.push({ code: 'CYCLE', subtaskId: subtasks[0]?.id ?? 'T1', message: '依赖关系成环，永远无法开始' })
+  if (structural.length > 0) return structural
+  if (detectsCycle(subtasks)) {
+    structural.push({ code: 'CYCLE', subtaskId: subtasks[0]?.id ?? 'T1', message: '依赖关系成环，永远无法开始' })
   }
-  return problems
+  return structural
 }
 
 /** 三色标记找环：访问中=1，已完成=2；回到"访问中"的节点即成环 */
 export function detectsCycle(subtasks: readonly Subtask[]): boolean {
   const nodes = new Map(subtasks.map((item) => [item.id, item]))
-  const colors = new Map<string, 0 | 1 | 2>()
-  const walking = (id: string): boolean => {
-    const color = colors.get(id) ?? 0
-    if (color === 1) return true
-    if (color === 2) return false
-    colors.set(id, 1)
-    const node = nodes.get(id)
-    for (const dependency of node?.dependsOn ?? []) {
-      if (nodes.has(dependency) && walking(dependency)) return true
+  const color = new Map<string, 0 | 1 | 2>()
+  const walk = (id: string): boolean => {
+    const current = color.get(id) ?? 0
+    if (current === 1) return true
+    if (current === 2) return false
+    color.set(id, 1)
+    for (const dependency of nodes.get(id)?.dependsOn ?? []) {
+      if (nodes.has(dependency) && walk(dependency)) return true
     }
-    colors.set(id, 2)
+    color.set(id, 2)
     return false
   }
-  return subtasks.some((item) => walking(item.id))
+  return subtasks.some((item) => walk(item.id))
 }
 
 /** T 序号：用于同层稳定排序；其它命名排在后面 */
-function numericId(id: string): number {
+function taskNumber(id: string): number {
   const match = /^T(\d+)$/.exec(id)
   return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER
 }
 
-function compareReady(left: string, right: string): number {
-  return numericId(left) - numericId(right) || left.localeCompare(right)
+/** 同层排序：先按 T 序号，再按字符串，保证展示与调度稳定 */
+function stableCompare(left: string, right: string): number {
+  return taskNumber(left) - taskNumber(right) || left.localeCompare(right)
 }
 
 /** 拓扑序：同层按 T 序号升序，保证展示与调度稳定 */
@@ -102,20 +106,21 @@ export function topologicalOrder(subtasks: readonly Subtask[]): Result<string[],
   if (problems.length > 0) {
     return fail(failure('DECOMPOSE_NOT_ATOMIC', problems.map((item) => item.message).join('；')))
   }
-  const remaining = new Map(subtasks.map((item) => [item.id, new Set(item.dependsOn)]))
+  // 每个节点记录"还剩哪些前置没放出去"；每放一个就把它从别人的待办里删掉
+  const waiting = new Map(subtasks.map((item) => [item.id, new Set(item.dependsOn)]))
   const order: string[] = []
-  while (remaining.size > 0) {
+  while (waiting.size > 0) {
     const ready: string[] = []
-    for (const [id, deps] of remaining) {
-      if (deps.size === 0) ready.push(id)
+    for (const [id, dependencies] of waiting) {
+      if (dependencies.size === 0) ready.push(id)
     }
-    ready.sort(compareReady)
-    // 已经校验无环，这里理论上不会为空；万一为空也如实失败，绝不返回半个顺序
+    ready.sort(stableCompare)
+    // 已校验无环，这里理论上不会为空；万一为空也如实失败，绝不返回半个顺序
     if (ready.length === 0) return fail(failure('DECOMPOSE_NOT_ATOMIC', '依赖关系成环，无法排序'))
     for (const id of ready) {
       order.push(id)
-      remaining.delete(id)
-      for (const deps of remaining.values()) deps.delete(id)
+      waiting.delete(id)
+      for (const dependencies of waiting.values()) dependencies.delete(id)
     }
   }
   return ok(order)
@@ -141,7 +146,7 @@ export function pendingDependencies(
   return subtask.dependsOn.filter((dependency) => records[dependency]?.state !== 'done')
 }
 
-/** 失败传播的计算：某个子任务的下游（传递闭包），不含自己 */
+/** 失败传播的计算：某个子任务的下游（传递闭包），不含自己；按发现顺序返回 */
 export function downstreamOf(subtasks: readonly Subtask[], rootId: string): string[] {
   const found = new Set<string>()
   const queue: string[] = [rootId]
@@ -201,7 +206,8 @@ export function blockDownstream(
   // 旧签名：没有 plan 对象，只能就地把下游记录改成 waiting；迁移规则与 markWaiting 相同：
   // 只有 pending/ready/waiting 可以进入 waiting，其余保持原状
   const records = second as Record<string, SubtaskRecord>
-  const text = (fourth ?? `上游 ${third} 未完成，正在等待`).trim() || `上游 ${third} 未完成，正在等待`
+  const fallback = `上游 ${third} 未完成，正在等待`
+  const text = (fourth ?? fallback).trim() || fallback
   const changed: string[] = []
   for (const id of downstreamOf(first, third)) {
     const record = records[id]

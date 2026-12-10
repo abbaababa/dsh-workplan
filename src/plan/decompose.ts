@@ -1,4 +1,4 @@
-// 任务拆解（9.1.0 第五次全量重写：拆解顺手投"模型票"）。
+// 任务拆解（9.1.0 第六次全量重写：拆解顺手投"模型票"）。
 //
 // 四条路径，按"先省钱、后智能"排：
 //   ① explicit —— 用户自己给了编号清单：零模型调用，直接拆；
@@ -18,7 +18,7 @@
 //   - 合法 → 原样写进 Subtask.effortHint，由 service 的共识档（规则票 + 模型票 + 风险下限）去用。
 // 换句话说：这里**不决定**最终档位，只是把模型的意见如实登记。
 //
-// 9.0.0 的四个病根，这里从设计上根除（第五次重写继续保持）：
+// 9.0.0 的四个病根，这里从设计上根除（第五、六次重写继续保持）：
 //   1) 模型拆解被原子性检查误杀后"静默"退回模板 → 失败把原因交给调用方，
 //      调用方据此让模型自纠一次；模板兜底必须带 degradation，界面看得见。
 //   2) 依赖序号按"过滤前"的原始列表计，过滤后错位 → 先定最终顺序，建好
@@ -26,8 +26,8 @@
 //   3) analysis 一律强制只读、交付物是文件也不许写 → 由"主产物是不是文件"决定读写。
 //   4) 超长清单/大纲静默截断丢内容 → 截断写进 notes，并由覆盖对账（coverageGaps）拦住漏项。
 //
-// 第五次重写只换内部组织与辅助函数名；拆解结果、提示词、失败文案、模板文字
-// 与上一版逐字一致（调用方、界面和测试都按这些文字核对）。
+// 第六次重写把各条路径的"草稿工厂"整理成一组纯函数；拆解结果、提示词、失败文案、
+// 模板文字与上一版逐字一致（调用方、界面和测试都按这些文字核对）。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -112,7 +112,7 @@ function textListOf(value: unknown, limit: number): string[] {
   return result
 }
 
-// ————————————————————— 领域识别与路径压缩 —————————————————————
+// ————————————————————— 领域识别 —————————————————————
 
 /**
  * 领域信号词：命中次数最多、且不并列，才算该领域。
@@ -131,11 +131,10 @@ const KIND_SIGNALS: ReadonlyArray<{ kind: TaskKind; pattern: RegExp }> = [
 
 /** 数命中次数：每次都新建正则，避免 /g 的 lastIndex 在多次调用间串味 */
 function countMatches(text: string, pattern: RegExp): number {
-  let count = 0
   const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
+  let count = 0
   for (const match of text.matchAll(new RegExp(pattern.source, flags))) {
-    void match
-    count += 1
+    if (match) count += 1
   }
   return count
 }
@@ -159,6 +158,8 @@ export function detectTaskKind(text: string): TaskKind {
   }
   return bestScore === 0 || tied ? 'mixed' : best
 }
+
+// ————————————————————— 路径压缩 —————————————————————
 
 /** 把标题/目标里的长路径压成文件名：给人的标题不需要一整条路径 */
 export function shortenPaths(text: string): string {
@@ -232,18 +233,19 @@ export function splitOutline(text: string): OutlineSection[] {
   return sections.filter((section) => section.title.length > 0)
 }
 
-// ————————————————————— 产物路径提取 —————————————————————
+// ————————————————————— 产物路径与交付物 —————————————————————
 
 const FILE_EXT = 'ts|tsx|js|mjs|cjs|json|md|csv|xlsx|docx|pdf|html|py|txt|yml|yaml'
 const ABS_PATH = new RegExp(`(?:^|[\\s「『（(“"'])((?:\\/[\\w.\\-]+){2,}\\/[\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;：:）)」』”"'])`, 'i')
 const REL_PATH = new RegExp(`(?:^|[\\s「『（(“"'])((?:[\\w.\\-]+\\/){1,}[\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;:：）)」』”"'])`, 'i')
 const BARE_FILE = new RegExp(`(?:^|[\\s「『（(“"'])([\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;：:）)」』”"'])`, 'i')
+const PATH_PATTERNS: readonly RegExp[] = [ABS_PATH, REL_PATH, BARE_FILE]
 
 /** 只要句子里有"产出"动作，路径才算产物；否则路径多半是"要读的输入" */
 const WRITE_MARK = /(写入|写到|写进|写一份|存到|保存|输出|导出|生成|创建|制作|落到|放在|改到|补到|补上|追加到|整理成|转成|提取|提交|上传)/
 
 function pathIn(line: string): string | null {
-  for (const pattern of [ABS_PATH, REL_PATH, BARE_FILE]) {
+  for (const pattern of PATH_PATTERNS) {
     const match = pattern.exec(line)
     if (match?.[1]) return match[1]
   }
@@ -273,6 +275,7 @@ const KIND_READONLY_DELIVERABLE: Readonly<Record<TaskKind, string>> = {
   mixed: '材料清单（每条带出处）',
 }
 
+/** 标题：压掉长路径并截断；超过 38 字就用省略号（任务书里还要再压） */
 function titleOf(line: string): string {
   const clean = shortenPaths(line)
   if (!clean) return ''
@@ -291,6 +294,7 @@ function deliverableFor(line: string): { deliverable: string; readOnly: boolean 
   return { deliverable: readOnly ? KIND_READONLY_DELIVERABLE[kind] : KIND_DELIVERABLE[kind], readOnly }
 }
 
+/** 一行文本 → 一份子任务草稿（清单/大纲路径共用） */
 function draftFromLine(line: string): SubtaskDraft {
   const text = flatten(line)
   const kind = detectTaskKind(text)
@@ -361,7 +365,7 @@ function cloneDrafts(drafts: readonly SubtaskDraft[]): SubtaskDraft[] {
 /**
  * 领域模板：**只在模型不可用时**兜底。
  * 每条都必须自己通过原子性检查（有目标、有产物、有验收、不 large），否则兜底本身就是坏计划。
- * 第五次重写保持模板文字不变：兜底计划的质量不能因为"重写"而缩水。
+ * 模板文字保持不变：兜底计划的质量不能因为"重写"而缩水。
  */
 export function templateDrafts(task: string, kind: TaskKind): SubtaskDraft[] {
   const hint = oneLineText(shortenPaths(task), 120)

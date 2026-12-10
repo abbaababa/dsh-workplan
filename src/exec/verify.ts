@@ -1,6 +1,6 @@
-// 机器核验（9.1.0 第五次全量重写；核验口径与第二次至第四次完全一致，只重排实现与注释）。
+// 机器核验（9.1.0 第六次全量重写；核验口径与第二至第五次完全一致，只重排实现与注释）。
 //
-// 一句话口径：只认"可复核的事实"，不认子代理的自述。逐条落地为：
+// 一句话口径：只认"可复核的事实"，不认子代理的自述。逐条落地为八条判据：
 //   1. 证据块不合规（暗号错 / 回显模板 / 缺 status）→ 直接不通过；
 //   2. 交卷状态必须是 done；partial、blocked 一律按未完成处理；
 //   3. 验收必须逐条回应且 pass；判了 pass 却没写证据，同样算缺口；
@@ -42,18 +42,28 @@ export interface VerifyInput {
   evidenceOk: boolean
 }
 
+/** 命令分词结果：显式给 bin 与 args，任何一步都不交给 shell 再解释 */
 export interface CommandTokens {
   bin: string
   args: string[]
 }
 
-const DEFAULT_TIMEOUT_MS = 60_000
-const MAX_TIMEOUT_MS = 60_000
-const MAX_OUTPUT_CHARS = 400
-const MAX_GAPS = 12
-const MTIME_TOLERANCE_MS = 1_000
-const MAX_BUFFER = 2 * 1024 * 1024
+// ——————————————————————— 阈值 ———————————————————————
 
+/** 单条命令默认超时 */
+const DEFAULT_COMMAND_TIMEOUT_MS = 60_000
+/** 单条命令超时上限：再长就没了"卡住"的保护意义 */
+const MAX_COMMAND_TIMEOUT_MS = 60_000
+/** 命令输出只留末尾一小段：够判断"真的跑过"，不把整屏日志塞进计划 */
+const OUTPUT_TAIL_CHARS = 400
+/** 一次核验最多报多少条缺口（再多也没人看，还占预算） */
+const MAX_GAP_COUNT = 12
+/** mtime 容差：文件系统时间精度与"开始时间"之间允许的毫秒级抖动 */
+const MTIME_SLACK_MS = 1_000
+/** spawnSync 的 stdout/stderr 缓冲上限：2MB，防止一条命令把内存吃满 */
+const MAX_OUTPUT_BUFFER = 2 * 1024 * 1024
+
+/** 合法 sha256：64 位十六进制 */
 const SHA256_HEX = /^[a-f0-9]{64}$/i
 /** shell 元字符：本模块自己分词、不经 shell，这些都一律拒绝（引号内也拒绝） */
 const SHELL_META = /[;|&><`${}\[\]()\n\r]/
@@ -65,13 +75,14 @@ const PROBE_COMMAND = /^(?:test|if|find|grep|ls|stat|wc|shasum|sha256sum|git\s+(
 // ——————————————————————— 磁盘事实 ———————————————————————
 
 /** 磁盘上"这一个路径"到底是目录、普通文件、别的东西，还是根本不存在 */
-type PathFact =
+type DiskFact =
   | { kind: 'missing' }
   | { kind: 'dir' }
   | { kind: 'other' }
   | { kind: 'file'; bytes: number; mtimeMs: number }
 
-function statPath(target: string): PathFact {
+/** 一次 stat 只回答一件事：这条路径此刻在磁盘上是什么 */
+function inspectPath(target: string): DiskFact {
   let info: ReturnType<typeof statSync>
   try {
     info = statSync(target)
@@ -98,7 +109,7 @@ function toAbsolute(cwd: string, ref: string): string {
 }
 
 /** 算磁盘指纹；读不到就返回 null——核验按缺口处理，绝不编造一个值 */
-function fileDigest(target: string): string | null {
+function digestOfFile(target: string): string | null {
   try {
     return createHash('sha256').update(readFileSync(target)).digest('hex')
   } catch {
@@ -107,37 +118,41 @@ function fileDigest(target: string): string | null {
 }
 
 /** ignorePaths 里任一条是该路径本身或它的祖先目录 → 属于插件自己的写入，不算只读任务改写 */
-function underIgnoredPath(target: string, ignorePaths: readonly string[] | undefined): boolean {
+function underPluginData(target: string, ignorePaths: readonly string[] | undefined): boolean {
   if (!ignorePaths || ignorePaths.length === 0) return false
   const absolute = resolve(target)
-  return ignorePaths.some((entry) => {
+  for (const entry of ignorePaths) {
     const base = resolve(entry)
-    return absolute === base || absolute.startsWith(`${base}${sep}`)
-  })
+    if (absolute === base || absolute.startsWith(`${base}${sep}`)) return true
+  }
+  return false
 }
 
-// ——————————————————————— 命令分词 / 白名单 / 真实执行 ———————————————————————
-
-function boundedTimeout(timeoutMs: number): number {
-  const value = Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_TIMEOUT_MS
-  return Math.max(1, Math.min(MAX_TIMEOUT_MS, value))
-}
+// ——————————————————————— 命令分词 ———————————————————————
 
 /**
  * 自己分词（不经过 shell）：支持 `"…"`、`'…'` 与反斜杠转义，
  * 拒绝 `; | & > <`、反引号、`$`、`{ } [ ] ( )` 与换行；引号没闭合返回 null。
+ * 返回 null 就是"这条命令不解析、不执行"，绝不猜它的意图。
  */
 export function tokenizeCommand(cmd: string): CommandTokens | null {
   if (typeof cmd !== 'string') return null
   const text = cmd.trim()
   // 空串与换行：换行不是"参数分隔"，而是另一条命令，整体拒绝，绝不拆成两条执行
   if (text.length === 0) return null
-  if (/\n|\r/.test(text)) return null
+  if (/[\n\r]/.test(text)) return null
 
   const tokens: string[] = []
-  let current = ''
-  let started = false
+  let buffer = ''
+  let open = false
   let quote: '"' | "'" | null = null
+
+  /** 把当前缓冲落成一条参数；空参数（例如 ""）也要如实保留 */
+  const flush = (): void => {
+    tokens.push(buffer)
+    buffer = ''
+    open = false
+  }
 
   for (let index = 0; index < text.length; index += 1) {
     const char = text.charAt(index)
@@ -150,50 +165,49 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
       }
       if (char === '\\' && quote === '"' && index + 1 < text.length) {
         index += 1
-        current += text.charAt(index)
-        started = true
+        buffer += text.charAt(index)
+        open = true
         continue
       }
       if (SHELL_META.test(char)) return null
-      current += char
-      started = true
+      buffer += char
+      open = true
       continue
     }
 
     if (char === '"' || char === "'") {
       quote = char
-      started = true
+      open = true
       continue
     }
     if (/\s/.test(char)) {
-      if (started) {
-        tokens.push(current)
-        current = ''
-        started = false
-      }
+      if (open) flush()
       continue
     }
     if (char === '\\' && index + 1 < text.length) {
       index += 1
-      current += text.charAt(index)
-      started = true
+      buffer += text.charAt(index)
+      open = true
       continue
     }
     if (SHELL_META.test(char)) return null
-    current += char
-    started = true
+    buffer += char
+    open = true
   }
 
   if (quote !== null) return null
-  if (started) tokens.push(current)
+  if (open) tokens.push(buffer)
   const bin = tokens[0]
   if (!bin) return null
   return { bin, args: tokens.slice(1) }
 }
 
-const NPM_SCRIPTS = new Set(['test', 'check', 'build', 'lint'])
-const GIT_READONLY = new Set(['status', 'diff', 'log'])
-const READONLY_BINS = new Set(['ls', 'wc', 'head', 'tail', 'cat', 'shasum', 'sha256sum', 'find'])
+// ——————————————————————— 安全允许清单 ———————————————————————
+
+const NPM_SCRIPTS: ReadonlySet<string> = new Set(['test', 'check', 'build', 'lint'])
+const GIT_READONLY: ReadonlySet<string> = new Set(['status', 'diff', 'log'])
+const READONLY_BINS: ReadonlySet<string> = new Set(['ls', 'wc', 'head', 'tail', 'cat', 'shasum', 'sha256sum', 'find'])
+/** npx 后面的参数只允许 `--xxx` 形式的开关 */
 const TSC_FLAG = /^--[A-Za-z][A-Za-z0-9-]*$/
 
 /** npm：只允许 `npm test` 与 `npm run test|check|build|lint`，参数个数必须完全一致 */
@@ -220,6 +234,25 @@ function npxAllowed(args: readonly string[]): boolean {
 }
 
 /**
+ * 允许清单：程序名 → 该程序的参数校验。
+ * 条目只加"只读 / 测试 / 构建"类；表里没有的程序一律不开。
+ */
+const COMMAND_RULES: ReadonlyMap<string, (args: readonly string[]) => boolean> = buildCommandRules()
+
+function buildCommandRules(): Map<string, (args: readonly string[]) => boolean> {
+  const rules = new Map<string, (args: readonly string[]) => boolean>()
+  rules.set('npm', npmAllowed)
+  rules.set('node', nodeAllowed)
+  rules.set('npx', npxAllowed)
+  // pytest 本体只做测试：参数交给 pytest 自己解析
+  rules.set('pytest', () => true)
+  rules.set('python3', (args) => args[0] === '-m' && args[1] === 'pytest')
+  rules.set('git', (args) => args[0] !== undefined && GIT_READONLY.has(args[0]))
+  for (const bin of READONLY_BINS) rules.set(bin, () => true)
+  return rules
+}
+
+/**
  * 安全允许清单：只允许"只读 / 测试 / 构建"类命令。
  *   npm test / npm run test|check|build|lint；node --test / --version；npx tsc；
  *   pytest；python3 -m pytest；git status|diff|log；ls/wc/head/tail/cat/shasum/sha256sum/find。
@@ -227,34 +260,11 @@ function npxAllowed(args: readonly string[]): boolean {
 export function commandAllowed(cmd: string): boolean {
   const parsed = tokenizeCommand(cmd)
   if (!parsed) return false
-  const { bin, args } = parsed
-
-  switch (bin) {
-    case 'npm':
-      return npmAllowed(args)
-    case 'node':
-      return nodeAllowed(args)
-    case 'npx':
-      return npxAllowed(args)
-    case 'pytest':
-      return true
-    case 'python3':
-      return args[0] === '-m' && args[1] === 'pytest'
-    case 'git':
-      return args[0] !== undefined && GIT_READONLY.has(args[0])
-    case 'ls':
-    case 'wc':
-    case 'head':
-    case 'tail':
-    case 'cat':
-    case 'shasum':
-    case 'sha256sum':
-    case 'find':
-      return READONLY_BINS.has(bin)
-    default:
-      return false
-  }
+  const rule = COMMAND_RULES.get(parsed.bin)
+  return rule ? rule(parsed.args) === true : false
 }
+
+// ——————————————————————— 真实执行 ———————————————————————
 
 /** 真实退出码归一：命令不存在 127、无执行权限 126、超时/被信号杀 124、其余异常 1 */
 function exitCodeOf(result: ReturnType<typeof spawnSync>): number {
@@ -271,16 +281,26 @@ function exitCodeOf(result: ReturnType<typeof spawnSync>): number {
   return 1
 }
 
+/** 超时夹到 [1ms, 60s]：地面值兜底，绝不让 NaN/负数传进 spawnSync */
+function boundedTimeout(timeoutMs: number): number {
+  const value = Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_COMMAND_TIMEOUT_MS
+  return Math.max(1, Math.min(MAX_COMMAND_TIMEOUT_MS, value))
+}
+
+/** 输出尾部摘要：stdout 与 stderr 拼起来取最后 400 字（多行也压成一段） */
+function tailOf(stdout: string, stderr: string): string {
+  return `${stdout}${stderr}`.slice(-OUTPUT_TAIL_CHARS)
+}
+
 /**
  * 真实执行允许清单内的命令，返回真实退出码与输出摘要。
  * - 不在清单内 / 工作目录无效 / 已取消 → null（调用方按"自报"处理）；
- * - 超时 → 124；命令不存在 → 127；无执行权限 → 126；
- * - 输出只保留末尾 400 字，够判断"是否真的跑过"，不把整屏日志塞进计划。
+ * - 超时 → 124；命令不存在 → 127；无执行权限 → 126。
  */
 export function runCommand(
   cmd: string,
   cwd: string,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
   signal?: AbortSignal,
 ): CommandProof | null {
   if (signal?.aborted === true) return null
@@ -294,7 +314,7 @@ export function runCommand(
     timeout: boundedTimeout(timeoutMs),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: MAX_BUFFER,
+    maxBuffer: MAX_OUTPUT_BUFFER,
     windowsHide: true,
   })
 
@@ -304,7 +324,7 @@ export function runCommand(
     cmd,
     exit: exitCodeOf(result),
     source: 'executed',
-    output: `${stdout}${stderr}`.slice(-MAX_OUTPUT_CHARS),
+    output: tailOf(stdout, stderr),
   }
 }
 
@@ -317,10 +337,22 @@ export function runCommand(
 function auditDeliverable(subtask: Subtask, ctx: VerifyContext, gaps: string[]): void {
   const mainRef = cleanPathRef(subtask.deliverable)
   if (!mainRef || !PATH_HINT.test(mainRef)) return
-  const fact = statPath(toAbsolute(ctx.cwd, mainRef))
+  const fact = inspectPath(toAbsolute(ctx.cwd, mainRef))
   if (fact.kind === 'missing') gaps.push(`主产物不存在：${mainRef}`)
   else if (fact.kind === 'file' && fact.bytes === 0) gaps.push(`主产物是空文件：${mainRef}`)
   else if (fact.kind === 'other') gaps.push(`主产物不是普通文件：${mainRef}`)
+}
+
+/** 只读任务改动判定：mtime 晚于本次开始时间（含容差）且不在插件数据目录 → 改写 */
+function rewrittenInReadonly(
+  subtask: Subtask,
+  absolute: string,
+  mtimeMs: number,
+  ctx: VerifyContext,
+): boolean {
+  if (!subtask.readOnly || ctx.startedAt === undefined) return false
+  if (mtimeMs <= ctx.startedAt + MTIME_SLACK_MS) return false
+  return !underPluginData(absolute, ctx.ignorePaths)
 }
 
 /** 单个文件产物：非空 → 声明字节 → 声明指纹 → 只读任务的 mtime 改写（fact 由调用方一次 stat 得到） */
@@ -329,7 +361,7 @@ function auditFileArtifact(
   artifact: SubtaskReport['artifacts'][number],
   absolute: string,
   ref: string,
-  fact: Extract<PathFact, { kind: 'file' }>,
+  fact: Extract<DiskFact, { kind: 'file' }>,
   ctx: VerifyContext,
   gaps: string[],
 ): void {
@@ -343,18 +375,13 @@ function auditFileArtifact(
     if (!SHA256_HEX.test(artifact.sha256)) {
       gaps.push(`产物指纹格式不对（应为 64 位十六进制）：${ref}`)
     } else {
-      const actual = fileDigest(absolute)
+      const actual = digestOfFile(absolute)
       if (actual === null) gaps.push(`产物无法读取，算不出指纹：${ref}`)
       else if (actual !== artifact.sha256.toLowerCase()) gaps.push(`产物指纹不一致：${ref}`)
     }
   }
 
-  if (
-    subtask.readOnly &&
-    ctx.startedAt !== undefined &&
-    fact.mtimeMs > ctx.startedAt + MTIME_TOLERANCE_MS &&
-    !underIgnoredPath(absolute, ctx.ignorePaths)
-  ) {
+  if (rewrittenInReadonly(subtask, absolute, fact.mtimeMs, ctx)) {
     gaps.push(`只读任务改写了文件：${ref}`)
   }
 }
@@ -375,7 +402,7 @@ function auditArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyCont
       continue
     }
     const absolute = toAbsolute(ctx.cwd, ref)
-    const fact = statPath(absolute)
+    const fact = inspectPath(absolute)
     if (fact.kind === 'missing') {
       gaps.push(`产物不存在：${ref}`)
       continue
@@ -400,7 +427,9 @@ function executeDeclaredCommands(report: SubtaskReport, ctx: VerifyContext): Com
   for (const command of report.commands) {
     const cmd = typeof command.cmd === 'string' ? command.cmd.trim() : ''
     const executed =
-      canRun && cmd && commandAllowed(cmd) ? runCommand(cmd, ctx.cwd, ctx.timeoutMs ?? DEFAULT_TIMEOUT_MS, ctx.signal) : null
+      canRun && cmd && commandAllowed(cmd)
+        ? runCommand(cmd, ctx.cwd, ctx.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS, ctx.signal)
+        : null
     proofs.push(
       executed ?? {
         ...command,
@@ -418,6 +447,7 @@ function executeDeclaredCommands(report: SubtaskReport, ctx: VerifyContext): Com
   return proofs
 }
 
+/** 探测类命令：非 0 退出本身是证据，不当失败 */
 function looksLikeProbe(cmd: string): boolean {
   return PROBE_COMMAND.test(cmd.trim())
 }
@@ -454,6 +484,26 @@ function normalizeGaps(raw: readonly string[]): string[] {
   return unique
 }
 
+/** 交卷状态缺口：done 之外的每一个状态都按未完成处理，并写清是哪个状态 */
+function statusGaps(status: SubtaskReport['status']): string[] {
+  if (status === 'done') return []
+  if (status === 'partial') return ['交卷状态是 partial（按未完成处理）']
+  return [`交卷状态是 ${status}（按未完成处理）`]
+}
+
+/** 验收缺口：没过 → 记一条；过了却没证据 → 也记一条（"口说无凭"不算通过） */
+function acceptanceGaps(checks: readonly Check[]): string[] {
+  const gaps: string[] = []
+  for (const check of checks) {
+    if (check.result !== 'pass') {
+      gaps.push(`${check.id} 没有通过（${check.result}）`)
+      continue
+    }
+    if (!check.evidence.trim()) gaps.push(`${check.id} 判了通过但没有给出证据`)
+  }
+  return gaps
+}
+
 /**
  * 核验一份子任务交卷：返回结构化结论（是否通过 + 逐条结果 + 缺口）。
  * `evidenceOk=false` 时直接判不通过（证据不合规；后面的产物检查只作为补充说明）。
@@ -465,16 +515,7 @@ export function verifyReport(subtask: Subtask, input: VerifyInput, ctx: VerifyCo
   const gaps: string[] = []
 
   if (!evidenceOk) gaps.push('证据块不合规（缺暗号/格式错误/疑似抄任务书示例）')
-  if (report.status === 'partial') gaps.push('交卷状态是 partial（按未完成处理）')
-  else if (report.status !== 'done') gaps.push(`交卷状态是 ${report.status}（按未完成处理）`)
-
-  for (const check of checks) {
-    if (check.result !== 'pass') {
-      gaps.push(`${check.id} 没有通过（${check.result}）`)
-      continue
-    }
-    if (!check.evidence.trim()) gaps.push(`${check.id} 判了通过但没有给出证据`)
-  }
+  gaps.push(...statusGaps(report.status), ...acceptanceGaps(checks))
 
   auditArtifacts(subtask, report, ctx, gaps)
   const proofs = executeDeclaredCommands(report, ctx)
@@ -484,7 +525,7 @@ export function verifyReport(subtask: Subtask, input: VerifyInput, ctx: VerifyCo
   return {
     passed: evidenceOk && unique.length === 0,
     checks,
-    gaps: unique.slice(0, MAX_GAPS),
+    gaps: unique.slice(0, MAX_GAP_COUNT),
     evidenceOk,
   }
 }

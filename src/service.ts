@@ -1,14 +1,17 @@
-// 总服务（9.1.0 第五次全量重写）：判定 / 拆解 / 定档 / 存储 / 执行 / 评审 / 记账，一条线接起来。
+// 总服务（9.1.0 第六次全量重写）：判定 / 拆解 / 定档 / 起跑档 / 存储 / 执行 / 评审 / 记账，一条线接起来。
 //
-// 本轮只做等价重构：口径与第四次全量重写逐条一致（定档链路见 docs/rewrite4-contract.md §1），
-// 导出名、签名、提示词、备注文案、状态迁移一律不动；改的只是"这段实现怎么组织"。
+// 本轮只做"契约 §6"那三处新变化，其余口径与第五次全量重写逐条一致：
+//   ① 定档后额外写 effortStartTier = startTierFor(...)：从风险下限往上找"成功率 ≥ 85%"的最低档，
+//      且不超过计划档；对照模式（uniform）与全局关自适应时，起跑档必须等于计划档，否则 A/B 就不叫 A/B；
+//   ② SchedulerDeps 透传 effortStats（服务侧读一次账单，调度侧要自行算起跑档时有据可依）；
+//   ③ 计划备注追加一句"起跑档/计划档"，让界面和用户一眼看懂"先按哪档起跑、最多按哪档花钱"。
 //
 // 定档链路（一个字都没改）：
 //   1. 拆解定稿后逐个子任务取共识档 = 规则票 + 模型票（effortHint）+ 风险下限，向上取整；
 //   2. 缺票且落在档位边界带的任务，批量问一次 low 档模型补票；失败只记备注，绝不阻断建计划；
 //   3. 期望值选档：成功率 ≥ 质量目标 qualityMode 且花费最低。预算只决定"跑不跑"，绝不降档；
 //      唯一允许的降档是用户显式省钱模式，且关键档不降；
-//   4. 六件套写回：effortTier / effortConsensus / effortConfidence / effortCost / effortSource / effortReason；
+//   4. 七件套写回：effortTier / effortStartTier / effortConsensus / effortConfidence / effortCost / effortSource / effortReason；
 //   5. estimatedCost = 各子任务 effortCost 之和；超过预算 90% 只在备注里预警；
 //   6. 跑完按 (任务类型, 实际档 − 共识档) 记账，只校准未来计划。
 //
@@ -52,6 +55,7 @@ import {
   normalizeEffortStats,
   recordOutcome,
   refineEfforts,
+  startTierFor,
   tierOf,
 } from './plan/effort.js'
 import type { EffortPolicy, EffortStats, ReasoningEffort } from './plan/effort.js'
@@ -66,7 +70,7 @@ import { assessTask } from './triage/classify.js'
 import { isConfirmationText, isDiscussionOnly } from './triage/rules.js'
 import type { TaskAssessment } from './triage/classify.js'
 
-/* ── 一、对外类型（导出面与第四次重写逐字一致） ─────────────────────── */
+/* ── 一、对外类型（导出面与第五次重写逐字一致） ─────────────────────── */
 
 export interface WorkplanConfig {
   autoTrigger?: boolean
@@ -145,13 +149,14 @@ export function readQualityMode(value: unknown): QualityMode | null {
 }
 
 /**
- * 与调度模块（src/exec/scheduler.ts）的 9.1.0 契约：deps 里带档位策略。
- * scheduler 侧声明为可选字段，缺省退回 DEFAULT_EFFORT_POLICY；
+ * 与调度模块（src/exec/scheduler.ts）的 9.1.0 契约：deps 里带档位策略与难度账单。
+ * scheduler 侧全部声明为可选字段，缺省退回 DEFAULT_EFFORT_POLICY / 空账单；
  * 这里用独立接口收拢，避免两个文件并行落地时互相卡编译。
  */
 interface SchedulerEffortDeps {
   effortPolicy: EffortPolicy
   adaptiveEffort: boolean
+  effortStats: EffortStats
 }
 
 /** 记账口径（契约 §1.5 固定）：record.effortUsed（推理等级）→ 这次实际按哪一档花的钱 */
@@ -184,6 +189,27 @@ function isInFlight(state: string): boolean {
 /** 状态推进：迁移表拒绝时按"直接置位"兜底（老计划 / 异常状态不许挡路） */
 function forcePlanState(plan: Plan, state: PlanState, note: string): void {
   if (!setPlanState(plan, state, note).ok) plan.state = state
+}
+
+/** 档位的中文单字：备注与界面都用这三个字，不再另造一套口径 */
+const TIER_LABEL: Readonly<Record<EffortTier, string>> = { light: '轻', heavy: '重', critical: '关键' }
+
+/**
+ * 备注里那句"起跑档/计划档"：
+ * 起跑档 = 第一次派活用的档（省 token），计划档 = 这次计划允许的最高档（失败可升一档但不超它）。
+ * 同一种组合只报一次个数，子任务再多也不会把备注刷成一行行清单。
+ */
+function startTierLine(subtasks: readonly Subtask[]): string {
+  if (subtasks.length === 0) return ''
+  const pairs = new Map<string, number>()
+  for (const subtask of subtasks) {
+    const planned = subtask.effortTier ?? 'heavy'
+    const start = subtask.effortStartTier ?? planned
+    const key = `${TIER_LABEL[start]}→${TIER_LABEL[planned]}`
+    pairs.set(key, (pairs.get(key) ?? 0) + 1)
+  }
+  const parts = [...pairs.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, count]) => `${key} ${count} 个`)
+  return `起跑档/计划档：${parts.join('；')}`
 }
 
 /** 模型回答的统一适配形态：会诊、提问、拆解、补票、评审都按这一种口子收 */
@@ -435,10 +461,16 @@ export class WorkplanService {
   }
 
   /**
-   * 逐个子任务定档（本版核心，口径未动）：
+   * 逐个子任务定档（本版核心，口径只在"起跑档"这一点上新增）：
    *   hint = 拆解模型顺手给的建议 → 共识档（规则 / 模型 / 风险下限向上取整）
    *   → 期望值选档（成功率 ≥ 质量目标且花费最低）
-   *   → 写回六件套：档位、共识档、把握、花费、来源、理由。
+   *   → 起跑档：从风险下限往上找"成功率 ≥ 85%"的最低档，且不超过计划档（契约 §4）
+   *   → 写回七件套：计划档、起跑档、共识档、把握、花费、来源、理由。
+   *
+   * 起跑档为什么单独算：模型可以"先按便宜档跑"，跑不动再由调度按失败分型升一档；
+   * 计划档仍是这次允许的最高档，升档不会越过它（钱的上限不变，只把首跑变便宜）。
+   * 对照模式（uniform）与全局关自适应时，起跑档必须 = 计划档：A/B 对照组要的就是"每步都按最高档跑"，
+   * 若起跑档被历史账单压低，对照组就退化成实验组，历史样本一多结论就会歪。
    */
   private settleTiers(input: {
     subtasks: readonly Subtask[]
@@ -460,12 +492,16 @@ export class WorkplanService {
         economy: input.economy,
         uniform,
       })
-      subtask.effortTier = decision.tier
+      const planned = decision.tier
+      const startTier = uniform ? planned : startTierFor(subtask, input.policy, input.stats, planned)
+      const reason = !input.policy.enabled && input.mode !== 'uniform' ? '自适应已关闭：统一关键档' : decision.reason
+
+      subtask.effortTier = planned
+      subtask.effortStartTier = startTier
       subtask.effortConsensus = consensus.tier
       subtask.effortConfidence = decision.probability
       subtask.effortCost = decision.cost
       subtask.effortSource = decision.source
-      const reason = !input.policy.enabled && input.mode !== 'uniform' ? '自适应已关闭：统一关键档' : decision.reason
       subtask.effortReason = `${consensus.votes}；${reason}`
     }
   }
@@ -811,7 +847,7 @@ export class WorkplanService {
     const local = decomposeLocal(text)
     const decomposition = await this.decomposeTask(text, local, selection)
 
-    // 拆解定稿 → （可选）边界任务补模型票 → 逐个子任务期望值选档
+    // 拆解定稿 → （可选）边界任务补模型票 → 逐个子任务期望值选档 + 起跑档
     const effortNotes: string[] = []
     if (effortMode !== 'uniform' && effortPolicy.enabled && effortPolicy.smart && selection) {
       effortNotes.push(...(await this.refineBorderline(decomposition.subtasks, effortPolicy, selection)))
@@ -858,6 +894,8 @@ export class WorkplanService {
     }
     addNote(plan, `拆解策略：${decomposition.strategy}；子任务 ${decomposition.subtasks.length} 个`)
     addNote(plan, effortLineForPlan(decomposition.subtasks))
+    const startLine = startTierLine(decomposition.subtasks)
+    if (startLine) addNote(plan, startLine)
     for (const note of effortNotes) addNote(plan, note)
     for (const note of local.notes) addNote(plan, note)
     for (const warning of decomposition.warnings) addNote(plan, warning)
@@ -1130,8 +1168,13 @@ export class WorkplanService {
     if (!selection) return fail(failure('MODEL_UNAVAILABLE', '当前会话没有可用的模型选择，无法执行计划'))
 
     // 执行期档位策略：旧计划没有字段按 adaptive；预算从不改档（只决定跑不跑）
+    // effortStats 透传给调度：调度侧若要自行算"起跑档"（旧计划没有 effortStartTier），用的是这份账单
     const effortPolicy = this.effortPolicyOfPlan(plan)
-    const effortDeps: SchedulerEffortDeps = { effortPolicy, adaptiveEffort: effortPolicy.enabled }
+    const effortDeps: SchedulerEffortDeps = {
+      effortPolicy,
+      adaptiveEffort: effortPolicy.enabled,
+      effortStats: this.readLedger(),
+    }
 
     const ledger = new Ledger(plan)
     const executor = createSubagentExecutor({
@@ -1263,6 +1306,11 @@ export class WorkplanService {
 
   // ————————————————————————— 查询与控制 —————————————————————————
 
+  /** 某个状态的子任务 id（状态一律看记录；没有记录就当"还没开始"） */
+  private idsInState(plan: Plan, state: string): string[] {
+    return plan.subtasks.filter((item) => plan.records[item.id]?.state === state).map((item) => item.id)
+  }
+
   status(sessionId: string, planId?: string): Result<StatusView, Failure> {
     const resolved = this.resolvePlan(sessionId, planId)
     if (!resolved.ok) return fail(resolved.error)
@@ -1283,7 +1331,7 @@ export class WorkplanService {
       usage: plan.usage,
       budget: { maxTokens: plan.budget.maxTokens, reserveTokens: plan.budget.reserveTokens },
       summary: summarizePlan(plan),
-      next: plan.subtasks.filter((item) => plan.records[item.id]?.state === 'ready').map((item) => item.id),
+      next: this.idsInState(plan, 'ready'),
       pendingQuestions: [...plan.pendingQuestions],
       degradation: plan.degradation,
     })
@@ -1408,8 +1456,8 @@ export class WorkplanService {
       return `【工作计划】${plan.planId} 需要先向你确认：${questions}。得到明确答复后再用 dsh_workplan_run 执行。`
     }
     if (plan.state === 'blocked') {
-      const blockedIds = plan.subtasks.filter((item) => plan.records[item.id]?.state === 'blocked').map((item) => item.id)
-      const waitingIds = plan.subtasks.filter((item) => plan.records[item.id]?.state === 'waiting').map((item) => item.id)
+      const blockedIds = this.idsInState(plan, 'blocked')
+      const waitingIds = this.idsInState(plan, 'waiting')
       if (blockedIds.length > 0) {
         return `【工作计划】${plan.planId} 卡住了（${blockedIds.join('、')}${waitingIds.length > 0 ? `，${waitingIds.length} 个在等上游` : ''}）${noAsk}；用 dsh_workplan_status 看原因，用 control resume 重试或 control cancel 取消。`
       }
@@ -1421,7 +1469,7 @@ export class WorkplanService {
     if (plan.state === 'running') {
       return `【工作计划】${plan.planId} 正在执行，进度 ${progress.done}/${progress.total}${noAsk}；用 dsh_workplan_run(mode:"wait") 等结果，不要重复做同样的活。`
     }
-    const next = plan.subtasks.filter((item) => plan.records[item.id]?.state === 'ready').map((item) => item.id)
+    const next = this.idsInState(plan, 'ready')
     return (
       buildSessionNotice({
         planId: plan.planId,
@@ -1429,7 +1477,7 @@ export class WorkplanService {
         next,
         done: progress.done,
         total: progress.total,
-        ...(progress.blocked > 0 ? { blocked: plan.subtasks.filter((item) => plan.records[item.id]?.state === 'blocked').map((item) => item.id) } : {}),
+        ...(progress.blocked > 0 ? { blocked: this.idsInState(plan, 'blocked') } : {}),
       }) + noAsk
     )
   }

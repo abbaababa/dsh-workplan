@@ -1,4 +1,4 @@
-// 任务书（9.1.0 第五次全量重写）：给子代理的"一次说清"的施工单。
+// 任务书（9.1.0 第六次全量重写）：给子代理的"一次说清"的施工单。
 //
 // 目标不变：不重复、不遗漏、不注水。任务书里每句话都必须是子代理做决定时真正需要的。
 //
@@ -11,7 +11,9 @@
 //      → 纪律、验收、暗号、证据格式是**不可压缩块**，只压缩背景/输入/上游细节，
 //        且先"缩短"再"删块"，尽量把原文锚点保留下来。
 //
-// 第五次重写保持渲染结果与上一版完全一致（同一份子任务 → 同一份任务书文本）：
+// 第六次重写的组织方式：把"不可压缩块"与"可压缩块"彻底分开渲染，
+// 再按压缩阶梯（COMPRESSION_STEPS）逐档重试，直到估算 token 落进预算。
+// 渲染结果与上一版完全一致（同一份子任务 → 同一份任务书文本）：
 // 架构契约要求任务书的 token 预算与证据协议稳定，调用方与测试都按这些文本核对。
 // 任务书里写一行"本任务预期深度"（effortBriefLine），让子代理知道该写多深；
 // 档位由 service 统一分配，这里只读不判。
@@ -84,6 +86,7 @@ function section(title: string, body: string): string {
   return body.trim() ? `【${title}】\n${body}` : ''
 }
 
+/** 一行一条；每行按字数上限压缩（0 表示不压缩） */
 function bulletList(items: readonly string[], clampChars: number): string {
   return items.map((item) => `- ${clampText(item, clampChars, '已截断')}`).join('\n')
 }
@@ -104,6 +107,7 @@ function acceptanceBlock(subtask: Subtask, texts: readonly string[]): string {
   return subtask.acceptance.map((item, index) => `${item.id} ${texts[index] ?? item.text}`).join('\n')
 }
 
+/** 质量块：没写就补一条兜底纪律，绝不留空 */
 function qualityBlock(subtask: Subtask, clampChars: number): string {
   if (subtask.quality.length === 0) return '- 结论必须可复核，不编造'
   return subtask.quality.map((item) => `- ${clampChars > 0 ? clampText(item, clampChars, '已压缩') : item}`).join('\n')

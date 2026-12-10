@@ -1,16 +1,18 @@
-// 计划模型（9.1.0 第五次全量重写）：创建、状态推进、进度、摘要、序列化。
+// 计划模型（9.1.0 第六次全量重写）：创建、状态推进、进度、摘要、序列化。
 //
-// 唯一事实来源原则：计划对象就是账本，状态只经 state.ts 迁移表变更，用量只经
+// 唯一事实来源原则没变：计划对象就是账本，状态只经 state.ts 迁移表变更，用量只经
 // economy/usage.ts 入账；这里负责把它们拼成一份可保存、可校验、可展示的数据。
 //
-// 与旧实现的关键差别：
-//   1. 子任务多出 waiting（在等上游失败恢复），进度里单独一项，绝不并进 blocked。
-//   2. setSubtaskState 支持 RecordPatch：状态与记录字段一起改，迁移失败则字段一个都不动。
-//   3. 读档严格校验：非法状态/重复 id/没有子任务都报 STORE_CORRUPT，绝不静默改成 paused。
-//   4. v9 旧档只读升级：填默认值并写清"旧计划"，不冒充 9.1.0 计划。
-//   5. 9.1.0 新增难度分级：计划带 effortMode/economyMode/estimatedCost/qualityMode，记录带
-//      effortUsed/effortFallback/escalations；子任务还有可选的共识档、把握、花费与模型建议。
-//      旧档缺这些字段一律补默认，绝不因此拒载。
+// 本版相对上一版只多"白名单"三个可选字段（契约 §1）：
+//   - Subtask.effortStartTier：起跑档，缺省表示"直接按计划档"；
+//   - SubtaskRecord.failureClass / remedy：失败分型与补救动作，缺省表示"还没分过类"。
+// 三者在读档时必须原样保留，否则"定档省钱 + 失败分型"落盘一次就丢，且不会报错。
+//
+// 与旧实现一致的四条底线：
+//   1. waiting（在等上游）在进度里单独一项，绝不并进 blocked；
+//   2. setSubtaskState 支持 RecordPatch：状态与记录字段一起改，迁移失败则字段一个都不动；
+//   3. 读档严格校验：非法状态/重复 id/没有子任务都报 STORE_CORRUPT，绝不静默改成 paused；
+//   4. v9 旧档只读升级：填默认值并写明"旧计划"，不冒充 9.1.0 计划。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -22,12 +24,14 @@ import type {
   EffortMode,
   EffortSource,
   EffortTier,
+  FailureClass,
   Plan,
   PlanBudget,
   PlanFile,
   PlanState,
   PlanUsage,
   QualityMode,
+  Remedy,
   Subtask,
   SubtaskRecord,
   SubtaskState,
@@ -36,7 +40,12 @@ import type {
   Workload,
 } from '../core/types.js'
 import { readySubtasks } from './graph.js'
-import { canTransitionSubtask, pushNote, setPlanState as transitionPlan, setSubtaskState as transitionSubtask } from './state.js'
+import {
+  canTransitionSubtask,
+  pushNote,
+  setPlanState as transitionPlan,
+  setSubtaskState as transitionSubtask,
+} from './state.js'
 import type { SubtaskPatch } from './state.js'
 
 /** 默认预算：够跑一个中等复杂任务，同时把"必须留住的额度"留出来给评审与返修 */
@@ -68,6 +77,11 @@ const TIER_VALUES: readonly EffortTier[] = ['light', 'heavy', 'critical']
 const SOURCE_VALUES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy', 'fallback']
 const MODE_VALUES: readonly EffortMode[] = ['adaptive', 'uniform']
 const QUALITY_VALUES: readonly QualityMode[] = ['quality', 'balanced', 'economy']
+/** 失败分型与补救动作的合法值（契约 §1，与 core/types.ts 的封闭枚举一一对应） */
+const FAILURE_CLASSES: readonly FailureClass[] = ['reasoning', 'tool', 'evidence', 'ambiguity', 'budget', 'unknown']
+const REMEDY_VALUES: readonly Remedy[] = ['escalate', 'retry-tool', 'replay', 'ask', 'pause', 'stop']
+/** 档位高低次序：起跑档只允许 ≤ 计划档 */
+const TIER_ORDER: Readonly<Record<EffortTier, number>> = { light: 0, heavy: 1, critical: 2 }
 
 /** 旧档/未定档计划缺档位时用的默认值：一句人话，界面直接能显示 */
 export const DEFAULT_EFFORT_TIER: EffortTier = 'heavy'
@@ -106,6 +120,7 @@ export function createRecord(subtaskId: string): SubtaskRecord {
     effortUsed: null,
     effortFallback: false,
     escalations: 0,
+    // failureClass / remedy 故意不填：缺省 = 还没分过类（types.ts 的注释即契约）
   }
 }
 
@@ -145,7 +160,7 @@ function qualityModeOf(value: unknown): QualityMode {
 }
 
 /** 档位三件套：非法值一律回落到默认，绝不把脏字符串带进运行时 */
-function effortDefaults(subtask: Subtask): Pick<Subtask, 'effortTier' | 'effortReason' | 'effortSource'> {
+function effortDefaults(subtask: Subtask): { effortTier: EffortTier; effortReason: string; effortSource: EffortSource } {
   const tier = isOneOf(subtask.effortTier, TIER_VALUES) ? subtask.effortTier : DEFAULT_EFFORT_TIER
   const source = isOneOf(subtask.effortSource, SOURCE_VALUES) ? subtask.effortSource : DEFAULT_EFFORT_SOURCE
   const reason =
@@ -153,6 +168,15 @@ function effortDefaults(subtask: Subtask): Pick<Subtask, 'effortTier' | 'effortR
       ? subtask.effortReason
       : UNSET_EFFORT_REASON
   return { effortTier: tier, effortReason: reason, effortSource: source }
+}
+
+/**
+ * 起跑档白名单：合法且不高于计划档才保留；其余一律"没有"（运行时按计划档派活）。
+ * 不把非法值改成计划档写回去，是为了让"没设置"和"被压回计划档"在档案里保持可区分。
+ */
+function startTierOf(raw: unknown, planned: EffortTier): EffortTier | null {
+  if (!isOneOf(raw, TIER_VALUES)) return null
+  return TIER_ORDER[raw] <= TIER_ORDER[planned] ? raw : null
 }
 
 /** 可选档位扩展：只保留类型正确的值；缺失/非法就是"没有"，绝不硬凑 */
@@ -184,14 +208,18 @@ function cloneSubtask(subtask: Subtask): Subtask {
     effortConfidence: _confidence,
     effortCost: _cost,
     effortHint: _hint,
+    effortStartTier: _start,
     ...rest
   } = subtask
+  const planned = effortDefaults(subtask)
+  const start = startTierOf(subtask.effortStartTier, planned.effortTier)
   return {
     ...rest,
     nonce: subtask.nonce || newNonce(),
     dependsOn: [...subtask.dependsOn],
-    ...effortDefaults(subtask),
+    ...planned,
     ...parseEffortExtras(subtask as unknown as Record<string, unknown>),
+    ...(start === null ? {} : { effortStartTier: start }),
   }
 }
 
@@ -322,6 +350,10 @@ export interface RecordPatch extends SubtaskPatch {
   effortFallback?: boolean
   /** 因连续失败升档的次数（最多 1） */
   escalations?: number
+  /** 失败分型：只接受封闭枚举；null=清空（重试成功/人工复位时用） */
+  failureClass?: FailureClass | null
+  /** 补救动作：与 failureClass 同时写入；null=清空 */
+  remedy?: Remedy | null
 }
 
 /** 只挑出属于状态迁移的字段；其它字段由内容补丁处理 */
@@ -353,6 +385,15 @@ function applyContentPatch(record: SubtaskRecord, patch: RecordPatch): void {
   }
   if ('effortFallback' in patch) record.effortFallback = patch.effortFallback === true
   if ('escalations' in patch) record.escalations = clampCount(patch.escalations)
+  // 失败分型/补救动作：null 表示清空；非法值不写（宁可保持原样，也不把脏字符串带进档案）
+  if ('failureClass' in patch) {
+    if (patch.failureClass === null) delete record.failureClass
+    else if (isOneOf(patch.failureClass, FAILURE_CLASSES)) record.failureClass = patch.failureClass
+  }
+  if ('remedy' in patch) {
+    if (patch.remedy === null) delete record.remedy
+    else if (isOneOf(patch.remedy, REMEDY_VALUES)) record.remedy = patch.remedy
+  }
 }
 
 /**
@@ -416,8 +457,8 @@ export function addUsage(
 
 /** 安全加法：超过安全整数就截断，账本里永远不出现不精确的大数 */
 function addCountSafely(current: unknown, incoming: unknown): number {
-  const sum = clampCount(current) + clampCount(incoming)
-  return Number.isSafeInteger(sum) ? sum : Number.MAX_SAFE_INTEGER
+  const total = clampCount(current) + clampCount(incoming)
+  return Number.isSafeInteger(total) ? total : Number.MAX_SAFE_INTEGER
 }
 
 export interface Progress {
@@ -633,6 +674,8 @@ function readRecord(raw: unknown, subtaskId: string, planId: string): Result<Sub
       }),
     )
   }
+  const failureClass = isOneOf(record.failureClass, FAILURE_CLASSES) ? record.failureClass : null
+  const remedy = isOneOf(record.remedy, REMEDY_VALUES) ? record.remedy : null
   return ok({
     ...base,
     state: isOneOf(record.state, SUBTASK_STATES) ? record.state : 'pending',
@@ -651,10 +694,12 @@ function readRecord(raw: unknown, subtaskId: string, planId: string): Result<Sub
     cacheReadTokens: clampCount(record.cacheReadTokens),
     cacheWriteTokens: clampCount(record.cacheWriteTokens),
     estimatedTokens: clampCount(record.estimatedTokens),
-    // 9.1.0 新增：旧档没有这三个字段，createRecord 已经给了默认值，这里只覆盖合法值
     effortUsed: textOrNull(record.effortUsed),
     effortFallback: record.effortFallback === true,
     escalations: clampCount(record.escalations),
+    // 第六次重写新增：合法枚举原样保留，缺失/非法就是"没分过类"，绝不拒载整份计划
+    ...(failureClass === null ? {} : { failureClass }),
+    ...(remedy === null ? {} : { remedy }),
   })
 }
 
@@ -674,6 +719,8 @@ function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
   const record = raw as Record<string, unknown>
   const id = typeof record.id === 'string' ? record.id.trim() : ''
   if (!id) return fail(failure('STORE_CORRUPT', `第 ${index + 1} 个子任务缺少 id`))
+  const effortTier = isOneOf(record.effortTier, TIER_VALUES) ? record.effortTier : DEFAULT_EFFORT_TIER
+  const effortStartTier = startTierOf(record.effortStartTier, effortTier)
   return ok({
     id,
     title: textOf(record.title, id),
@@ -688,9 +735,11 @@ function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
     nonce: textOf(record.nonce),
     workload: isOneOf(record.workload, WORKLOADS) ? record.workload : 'medium',
     // 9.1.0 新增：档位缺失/不合法时按契约 §2 的升级默认值补齐（旧档不许因此被拒载）
-    effortTier: isOneOf(record.effortTier, TIER_VALUES) ? record.effortTier : DEFAULT_EFFORT_TIER,
+    effortTier,
     effortSource: isOneOf(record.effortSource, SOURCE_VALUES) ? record.effortSource : DEFAULT_EFFORT_SOURCE,
     effortReason: textOf(record.effortReason).trim() || DEFAULT_EFFORT_REASON,
+    // 起跑档：合法且不高于计划档才保留；缺省=运行时直接用计划档（types.ts 的注释即契约）
+    ...(effortStartTier === null ? {} : { effortStartTier }),
     // 可选扩展：缺失就是缺失（保持"没给建议/没算过"），非法值丢弃，不拒载也不硬凑
     ...parseEffortExtras(record),
   })
@@ -809,6 +858,8 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
       effortTier: DEFAULT_EFFORT_TIER,
       effortReason: DEFAULT_EFFORT_REASON,
       effortSource: DEFAULT_EFFORT_SOURCE,
+      // 旧档没有起跑档：不硬造，运行时按计划档（types.ts 约定"缺省=直接用计划档"）
+      effortStartTier: undefined,
     }
   })
   // 旧档记录里的状态名可能对不上 9.1.0：无法识别的按 blocked 展示（最安全，不会被当成可执行）

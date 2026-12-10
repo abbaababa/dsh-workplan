@@ -1,12 +1,17 @@
-// 难度分级与推理等级（9.1.0 第五次全量重写：期望值选档）。
+// 难度分级与推理等级（9.1.0 第六次全量重写：期望值选档 + 起跑档）。
 //
-// 链路：双维度（复杂度 + 风险下限）→ 两票 + 风险下限得共识档 → 期望值选档。
+// 链路：双维度（复杂度 + 风险下限）→ 两票 + 风险下限得共识档 → 期望值选档 → 起跑档。
 // 期望值：成功率看"选档与共识档的差距"，先验与历史按样本量混合；花费按档位/工作量/只读估算。
 // 预算只决定"跑不跑"，绝不改档；唯一降档是用户显式省钱模式（critical 不降）。
 //
-// 第五次重写把整条链路拆成"纯函数 + 明确的阶段"，判定顺序与上一版逐字一致：
+// 第六次重写只新增一件事：`startTierFor`（起跑档）。含义是"第一次派活先用哪一档"：
+//   - 从风险下限往上找，成功率 ≥ 0.85 的最低档就是起跑档；
+//   - 永远不高于计划档（计划档是这次计划的上限，起跑档只会更省，不会更贵）；
+//   - 风险下限绝不被打破：低风险任务才可能从轻档起跑；
+//   - 找不到就把计划档原样交回，绝不猜、也绝不为了省 token 去赌。
+// 其余判定顺序与上一版逐字一致：
 //   规则票（complexityScore/tierFromScore）→ 风险下限 → 共识档 → 期望值。
-// 对外导出的名字、签名、默认策略、文案与数值全部保持原样。
+// 对外导出的名字、签名、默认策略、文案与数值全部保持原样（新增 startTierFor 与它的阈值常量）。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -62,10 +67,18 @@ export interface EvDecision {
   source: EffortSource
 }
 
+/** 档位从低到高；数组下标就是"档位序号"，所有比较都走 tierIndex */
 export const TIERS: readonly EffortTier[] = ['light', 'heavy', 'critical']
 export const QUALITY_TARGETS: Record<QualityMode, number> = { quality: 0.95, balanced: 0.9, economy: 0.8 }
 export const PRIOR_STRENGTH = 20
 export const MAX_BUCKETS = 5_000
+
+/**
+ * 起跑档的最低把握：低于这条线就宁可按计划档跑。
+ * 0.85 低于 balanced 质量目标（0.90）是有意的——起跑档只是"第一次尝试"，
+ * 失败还有失败分型与升档兜底；但绝不允许为了省钱把把握压到 0.85 以下去赌。
+ */
+export const START_TIER_MIN_PROBABILITY = 0.85
 
 // ————————————————————— 常量表 —————————————————————
 
@@ -95,6 +108,11 @@ export function tierOf(subtask: Subtask): EffortTier {
 
 export function qualityTarget(mode: QualityMode | undefined): number {
   return QUALITY_TARGETS[mode ?? 'balanced']
+}
+
+/** 0..1 的把握写成百分数文案（NaN/越界也不会写出奇怪的数） */
+function pct(value: number): string {
+  return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`
 }
 
 // ————————————————————— 风险下限 —————————————————————
@@ -161,7 +179,12 @@ export function tierFromScore(score: number, policy: EffortPolicy = DEFAULT_EFFO
   return 'light'
 }
 
-/** 两票 + 风险下限：不一致向上取整；模型票缺失/非法弃权 */
+// ————————————————————— 共识档 —————————————————————
+
+/**
+ * 两票 + 风险下限：不一致向上取整；模型票缺失/非法弃权。
+ * 三票里取最高档：宁可贵一点，也不让高风险活按轻档跑。
+ */
 export function consensusTier(
   subtask: Subtask,
   hint?: { tier?: EffortTier; confidence?: number } | null,
@@ -316,8 +339,42 @@ export function chooseTierByExpectedValue(input: EvInput): EvDecision {
   }
 }
 
-function pct(value: number): string {
-  return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`
+// ————————————————————— 起跑档（第六次重写新增） —————————————————————
+
+/**
+ * 起跑档：第一次派活用哪一档。
+ *
+ * 规则（与施工契约一致）：
+ *   1) 候选只从**风险下限**开始，往上一路到计划档为止（风险下限绝不打破）；
+ *   2) 从最低候选往上找第一个"成功率 ≥ 0.85"的档位，它就是起跑档；
+ *   3) 一个都找不到 → 原样返回计划档（不猜、不赌）；
+ *   4) 自适应被全局关闭（policy.enabled=false）→ 原样返回计划档（关闭自适应就该照计划跑）。
+ *
+ * 成功率用的是**相对计划档的差距**（`successProbability(kind, 档位序号-计划档序号, stats)`）：
+ * 起跑档只会低于或等于计划档，所以差距 ≤ 0；空历史下差距 0 的先验是 0.90 ≥ 0.85，
+ * 因此"没有历史 → 起跑档 = 计划档"，只有历史反复证明"低一档也够用"时才会提前降档。
+ *
+ * 注意：对照模式（uniform）在调用方决定，函数本身不认识 uniform；
+ * 调用方必须在 uniform 下直接使用计划档（critical），否则 A/B 对照会退化成自适应。
+ */
+export function startTierFor(subtask: Subtask, policy: EffortPolicy, stats: EffortStats, planned: EffortTier): EffortTier {
+  const target: EffortTier = TIERS[tierIndex(planned)] ?? 'heavy'
+  if (!policy.enabled) return target
+
+  const plannedIndex = tierIndex(target)
+  if (plannedIndex < 0) return 'heavy'
+
+  // 风险下限高于计划档（计划档被人工压过）：候选区间为空，按契约"找不到就用计划档"
+  const floorIndex = tierIndex(riskFloorOf(subtask))
+  if (floorIndex > plannedIndex) return target
+
+  for (let index = Math.max(0, floorIndex); index <= plannedIndex; index += 1) {
+    const tier = TIERS[index]
+    if (!tier) continue
+    const probability = successProbability(subtask.kind, index - plannedIndex, stats)
+    if (probability >= START_TIER_MIN_PROBABILITY) return tier
+  }
+  return target
 }
 
 // ————————————————————— 历史统计读档/记账 —————————————————————

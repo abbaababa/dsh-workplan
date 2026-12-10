@@ -1,8 +1,10 @@
-// 纯文本工具（9.1.0 第五次全量重写）。
+// 纯文本工具（9.1.0 第六次全量重写）。
 // 模型输出不可信，所以三条底线：
 //   1) 长度必须能估（预算与截断都靠它）；
 //   2) 超长必须显式截断并标注，绝不静默丢内容；
 //   3) JSON 要能从噪声里捞出"最后一个能解析的"，而不是看见花括号就当答案。
+
+/* ── 一、体积估算与截断 ─────────────────────────────────────────────── */
 
 /** 中日韩字符范围：这类文字一个字符≈一个 token，其它文字约 4 字符一个 token */
 const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/
@@ -30,8 +32,11 @@ export function clampText(text: string, maxChars: number, note = '已截断'): s
   if (maxChars <= 0) return ''
   if (text.length <= maxChars) return text
   const keep = Math.max(0, maxChars - TRUNCATION_NOTE_BUDGET)
-  return `${text.slice(0, keep)}…（${note} ${text.length - keep} 字符）`
+  const removed = text.length - keep
+  return `${text.slice(0, keep)}…（${note} ${removed} 字符）`
 }
+
+/* ── 二、JSON 提取：从噪声里捞最后一个合法答案 ──────────────────────── */
 
 /** 去掉最外层的一对 ``` 代码围栏（带语言名也去）；没有围栏就返回去空白后的原文 */
 export function stripCodeFence(text: string): string {
@@ -123,6 +128,8 @@ export function safeJsonParse<T = unknown>(text: string): T | null {
     return null
   }
 }
+
+/* ── 三、排版与读取小工具 ───────────────────────────────────────────── */
 
 /** 统一换行、压缩行内空白与多余空行：提示词与界面都更稳 */
 export function normalizeWhitespace(text: string): string {

@@ -1,4 +1,4 @@
-// 意图解析与校验（9.1.0 第五次全量重写）。
+// 意图解析与校验（9.1.0 第六次全量重写）。
 //
 // 四类结论：
 //   ask    —— 需要先向用户确认（用户明确要求先问，或任务信息确实不足）
@@ -12,11 +12,13 @@
 //   2) 校验模型生成的问题确实是"具体、能回答、能对上任务"的问题；
 //   3) 保留独立的 classifyIntent 入口，供单测与工具复用（不参与主流程）。
 //
-// 第五次的组织方式：把"拒收口径"排成一张可逐条勾选的表（QUESTION_GATES），
-// 把"kind 同义写法"排成有序匹配表（KIND_MATCHERS），再让三个入口各取所需：
-// validateQuestions 只走"过滤表"，parseIntentPayload 只走"收窄表"，
-// classifyIntent 负责"模型调用 → 收窄 → 兜底"的顺序。判定顺序、过滤口径、
-// 兜底文字与上一版完全一致，行为差异应为零。
+// 第六次的组织方式（与第五次逐条对应）：
+//   ── QUESTION_GATES：一条问题被判"不合格"的全部理由，命中任一即拒收；
+//   ── GROUNDING：两字片段 + 数字/英文锚点，判断问题是否扎根在任务里；
+//   ── KIND_MATCHERS：kind 同义写法的有序匹配表，先命中先算；
+//   ── 三个入口：validateQuestions 只走过滤表，parseIntentPayload 只走收窄表，
+//      classifyIntent 负责"模型调用 → 收窄 → 兜底"的顺序。
+// 判定顺序、过滤口径、兜底文字与第五次完全一致，行为差异应为零。
 
 import type { Failure } from '../core/errors.js'
 import { clampText } from '../core/text.js'
@@ -32,7 +34,7 @@ export interface IntentResult {
   source: 'model' | 'fallback'
 }
 
-/** 意图提示词：原文与上一版逐字一致（提示词改了就等于改了行为） */
+/** 意图提示词：原文与第五次逐字一致（提示词改了就等于改了行为） */
 export const INTENT_INSTRUCTION = [
   '判断这条用户消息属于哪一类，只输出一个 JSON：',
   '{"kind":"ask|meta|clear|ignore","questions":["需要问用户的具体问题"],"reason":"不超过30字"}',
@@ -79,6 +81,10 @@ const QUESTION_GATES: readonly QuestionGate[] = [
   { name: '空泛问法', reject: (question) => VAGUE_QUESTION.test(question) },
 ]
 
+function isRejectedQuestion(question: string): boolean {
+  return QUESTION_GATES.some((gate) => gate.reject(question))
+}
+
 /* ── 二、问题是否"扎根"在任务里 ───────────────────────────────────── */
 
 /** 两字片段：中文里最小的、能表达含义的比对单位 */
@@ -107,11 +113,6 @@ function isGroundedInTask(question: string, task: string): boolean {
   // ② 任务里的数字/英文词出现在问题里
   const anchors = lowerTask.match(ANCHOR) ?? []
   return anchors.some((anchor) => lowerQuestion.includes(anchor))
-}
-
-/** 是不是"不合格问题"：长度、空话、是否题、空泛问法，命中任一即拒收 */
-function isRejectedQuestion(question: string): boolean {
-  return QUESTION_GATES.some((gate) => gate.reject(question))
 }
 
 /**
@@ -200,13 +201,23 @@ async function askModelForIntent(deps: IntentDeps, prompt: string): Promise<Inte
   return parseIntentPayload(answer.text)
 }
 
+/** 空消息的固定结论：不是任务，什么都不做 */
+function emptyIntent(): IntentResult {
+  return { kind: 'ignore', questions: [], reason: '空消息', source: 'fallback' }
+}
+
+/** 没有任何判定器时的保守结论：直接执行（不假装问过用户） */
+function noJudgeIntent(): IntentResult {
+  return { kind: 'clear', questions: [], reason: '没有可用的判定器，按直接执行处理', source: 'fallback' }
+}
+
 /**
  * 独立意图判定入口（主流程走 classify.ts 的合并调用，这里是兼容入口）。
  * 失败路径永远返回可见的 source:'fallback'，绝不假装是模型结论。
  */
 export async function classifyIntent(text: string, deps: IntentDeps = {}): Promise<IntentResult> {
   const task = String(text ?? '').trim()
-  if (!task) return { kind: 'ignore', questions: [], reason: '空消息', source: 'fallback' }
+  if (!task) return emptyIntent()
 
   const key = deps.cacheKey
   if (key && deps.cache?.has(key)) {
@@ -222,5 +233,5 @@ export async function classifyIntent(text: string, deps: IntentDeps = {}): Promi
   }
 
   if (deps.fallback) return { ...deps.fallback(task), source: 'fallback' }
-  return { kind: 'clear', questions: [], reason: '没有可用的判定器，按直接执行处理', source: 'fallback' }
+  return noJudgeIntent()
 }
