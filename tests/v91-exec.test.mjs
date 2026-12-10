@@ -966,3 +966,41 @@ test('终检：skipped 不算完成，done 但缺核验/评审记录也不算完
   assert.equal(doneFinal.ok, false)
   assert.match(doneFinal.reasons.join(' '), /核验记录|评审记录/)
 })
+
+test('探测命令非 0 退出是合法证据：非代码任务不再被误判失败（真机缺陷回归）', () => {
+  const item = subtask({ kind: 'doc' })
+  const outcome = verifyReport(
+    item,
+    {
+      report: report({
+        commands: [
+          { cmd: 'test -e workplan9-rw2/NO_SUCH_FILE.md', exit: 1, source: 'self' },
+          { cmd: 'grep -n NO_SUCH workplan9-rw2/README.md', exit: 1, source: 'self' },
+        ],
+      }),
+      evidenceOk: true,
+    },
+    { cwd, runCommands: false },
+  )
+  assert.equal(outcome.passed, true, JSON.stringify(outcome.gaps))
+  assert.equal(outcome.gaps.length, 0)
+})
+
+test('产物占位词（none/无）不算产物，不再报"产物不存在：none"', () => {
+  const parsed = parseEvidence(
+    [
+      '<<<WP-EVIDENCE nonce=NONCE1>>>',
+      'status: done',
+      'summary: 没有产物',
+      'acceptance:',
+      'A1: pass | 读到了目录清单',
+      'artifacts:',
+      '- path: none',
+      '- path: 无',
+      '<<<END-WP-EVIDENCE>>>',
+    ].join('\n'),
+    { nonce: 'NONCE1', subtask: subtask({ kind: 'doc', deliverable: '交付物' }) },
+  )
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.report.artifacts.length, 0)
+})

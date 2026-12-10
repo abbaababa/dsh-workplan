@@ -105,6 +105,18 @@ function oneLine(text: string, maxChars: number): string {
  * 旧实现把整段当路径 → 真文件被判"不存在"，整份计划被误杀。
  * 顺序固定：先砍 `|` 之后的字段，再从第一个 `（`/`(`/`，`/`,`/`；`/`;`/`。` 处截断注释。
  */
+const PLACEHOLDER_REF = /^(?:none|no|n\/a|na|null|nil|无|没有|-+)$/i
+
+function isPlaceholderRef(ref: string): boolean {
+  return PLACEHOLDER_REF.test(ref.trim())
+}
+
+function isPlaceholderArtifactLine(line: string): boolean {
+  const body = line.replace(/^[-*•]\s*/, '').split('|')[0]?.trim() ?? ''
+  const ref = (/^path\s*[:：]\s*([\s\S]*)$/i.exec(body)?.[1] ?? body).trim()
+  return isPlaceholderRef(ref)
+}
+
 export function cleanPathRef(raw: string): string {
   let ref = String(raw ?? '').trim()
   const bar = ref.indexOf('|')
@@ -192,6 +204,7 @@ function parseArtifacts(lines: readonly string[]): Artifact[] {
     if (pathField) ref = cleanPathRef(pathField[1] ?? '')
     else if (!/(?:bytes|sha256|size)\s*[:：]/i.test(first)) ref = cleanPathRef(first)
     if (!ref) continue
+    if (isPlaceholderRef(ref)) continue
     let bytes: number | null = null
     let sha256: string | null = null
     for (const field of fields.slice(1)) {
@@ -347,7 +360,7 @@ export function parseEvidence(text: string, options: { nonce?: string | null; su
       ? artifactLines
       : bodyLines.filter((line) => /^[-*•]?\s*path\s*[:：]/i.test(line.trim())),
   )
-  if (artifactLines.length > 0 && artifacts.length === 0) {
+  if (artifactLines.length > 0 && artifacts.length === 0 && !artifactLines.every(isPlaceholderArtifactLine)) {
     return invalid('artifacts 段格式不对：每行要写成 `- path: <路径> | bytes: <字节数> | sha256: <指纹>`', actual)
   }
   // 命令可能是多行写法（cmd / exit / output 分行），所以兜底要扫全文而不是只挑 cmd 行

@@ -343,6 +343,11 @@ function verifyArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyCon
 }
 
 /** 命令证据：代码类必须有命令；任何命令的真实退出码非 0 都是缺口 */
+/** 探测类命令：非 0 退出可能正是结论（文件不存在/无匹配），不能当失败 */
+function isProbeCommand(cmd: string): boolean {
+  return /^(?:test|if|find|grep|ls|stat|wc|shasum|sha256sum|git\s+(?:status|diff|log)|python3?\s+-c)\b/i.test(cmd.trim())
+}
+
 function verifyCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], gaps: string[]): void {
   if (subtask.kind === 'code') {
     if (proofs.length === 0) gaps.push('代码类任务没有给出任何命令证据')
@@ -353,7 +358,9 @@ function verifyCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], 
     return
   }
   for (const proof of proofs) {
-    if (proof.exit !== null && proof.exit !== 0) gaps.push(`命令退出码非 0：${proof.cmd}（${proof.exit}）`)
+    if (proof.exit === null || proof.exit === 0) continue
+    if (isProbeCommand(proof.cmd)) continue // 探测类：非 0 本身是证据（例如文件不存在）
+    gaps.push(`命令退出码非 0：${proof.cmd}（${proof.exit}）`)
   }
 }
 
