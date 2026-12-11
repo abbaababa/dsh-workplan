@@ -1,4 +1,4 @@
-// 返修决策（9.1.0 第六次全量重写；判定口径与第二至第五次完全一致，仅重新组织实现与注释）。
+// 返修决策（兼容层源码重写；判定口径与对外契约不变）。
 //
 // 要守住的三条老规矩：
 //   1. 返修门槛 = 有具体缺口 + 还有返修额度 + 预算付得起，缺一条就停；
@@ -30,6 +30,14 @@ export interface RepairDecision {
 /** 返修只补最关键的几处，不扩散：多带一条缺口就多一次"顺手重做"的风险 */
 const MAX_REPAIR_GAPS = 6
 
+/** 返修任务书末尾的纪律：只补缺口、证据要真、暗号照旧 */
+const REPAIR_DISCIPLINE = [
+  '1) 只补正上面列出的缺口，不要重做已经通过的部分，不要扩大范围；',
+  '2) 如果缺口是"证据不足"，把真实证据补进证据块（真实路径 + 关键数字/命令输出）；',
+  '3) 如果缺口是"产物不合格"，就修产物，并重新给出真实字节数与指纹；',
+  '4) 修完仍要附完整证据块，暗号必须与原任务书一致；不许编造。',
+]
+
 /** 缺口清洗：非字符串一律当空串；调用方可能来自旧版本/外部脚本，不能假设类型一定对 */
 function gapText(item: unknown): string {
   return typeof item === 'string' ? item.trim() : ''
@@ -42,15 +50,19 @@ function gapText(item: unknown): string {
 function mergeGaps(verify: VerifyOutcome, judge: JudgeOutcome | null): string[] {
   const machineGaps = verify.passed ? [] : verify.gaps
   const judgeGaps = judge !== null && !judge.passed ? judge.gaps : []
+  return collectGaps([...machineGaps, ...judgeGaps])
+}
 
+/** 去空、去重、截到上限：保留发现顺序，哪条先出现就先修哪条 */
+function collectGaps(raw: readonly unknown[]): string[] {
   const kept: string[] = []
   const seen = new Set<string>()
-  for (const item of [...machineGaps, ...judgeGaps]) {
+  for (const item of raw) {
     const text = gapText(item)
     if (text.length === 0 || seen.has(text)) continue
     seen.add(text)
     kept.push(text)
-    if (kept.length === MAX_REPAIR_GAPS) break
+    if (kept.length >= MAX_REPAIR_GAPS) break
   }
   return kept
 }
@@ -78,34 +90,14 @@ export function decideRepair(input: RepairInput): RepairDecision {
   }
 }
 
-/** 返修任务书末尾的纪律：只补缺口、证据要真、暗号照旧 */
-const REPAIR_DISCIPLINE = [
-  '1) 只补正上面列出的缺口，不要重做已经通过的部分，不要扩大范围；',
-  '2) 如果缺口是"证据不足"，把真实证据补进证据块（真实路径 + 关键数字/命令输出）；',
-  '3) 如果缺口是"产物不合格"，就修产物，并重新给出真实字节数与指纹；',
-  '4) 修完仍要附完整证据块，暗号必须与原任务书一致；不许编造。',
-]
-
 /**
  * 返修任务书：原任务书原样保留（验收、纪律、证据协议都在），只在末尾追加"上一轮没通过的原因"。
  * 缺口清洗后为空时原样返回，绝不塞一份空洞的"返修说明"。
  */
 export function buildRepairBrief(brief: string, gaps: readonly string[]): string {
-  const cleaned: string[] = []
-  for (const item of gaps) {
-    if (cleaned.length === MAX_REPAIR_GAPS) break
-    const text = gapText(item)
-    if (text) cleaned.push(text)
-  }
+  const cleaned = collectGaps(gaps)
   if (cleaned.length === 0) return brief
 
   const numbered = cleaned.map((item, index) => `${index + 1}. ${item}`).join('\n')
-  return [
-    brief,
-    '',
-    '【上一轮没通过的原因（必须先修这些）】',
-    numbered,
-    '【返修纪律】',
-    ...REPAIR_DISCIPLINE,
-  ].join('\n')
+  return [brief, '', '【上一轮没通过的原因（必须先修这些）】', numbered, '【返修纪律】', ...REPAIR_DISCIPLINE].join('\n')
 }

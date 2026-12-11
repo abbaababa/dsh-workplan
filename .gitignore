@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-tests/
+lib10/
 .backups/
 *.log
 .DS_Store

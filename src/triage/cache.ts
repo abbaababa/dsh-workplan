@@ -1,10 +1,10 @@
-// 判定缓存（9.1.0 第六次全量重写）。
+// 判定缓存（兼容层源码重写，格式、键与淘汰口径不变）。
 //
 // 目标只有一个：同样的任务、同样的模型、同样的规则版本，绝不重复花钱问模型。
 //
 // 历史病根（已经写进设计，不靠"下次注意"）：
 //   1. 旧缓存只比 version、不看条目形状 → 一条脏数据能被当结论用满 24 小时。
-//      现在每条读出来都逐字段校验，不合格**当场丢弃**并标记脏。
+//      现在每条读出来都逐字段校验，不合格当场丢弃并标记脏。
 //   2. 缓存挡在零成本规则前面 → 规则升级后仍按旧结论走。
 //      现在键里带 RULES_VERSION，规则一改（+1）旧结论自然失效。
 //   3. 键里只有文本+模型 → 插件升级、提示词改了仍命中旧结论。
@@ -12,12 +12,8 @@
 //
 // 缓存的定位是"可重算的加速层"：读写失败只返回 false，不抛异常、不影响主流程。
 //
-// 对外契约（与第五次一致）：CACHE_VERSION=11、RULES_VERSION=3、
+// 对外契约：CACHE_VERSION=11、RULES_VERSION=3、
 // 默认文件 ~/.dsh/workplan/triage-cache-v10.json、TTL 24 小时、最多 500 条。
-//
-// 第六次的组织方式：把"形状校验"独立成一节（字段 → 子对象 → 整条，从下往上组合），
-// 缓存类只保留"取/存/删/清/淘汰/落盘/读盘"七件事。校验顺序、丢弃时机、
-// 键的计算口径、原子写与 fsync 全部未变。
 
 import {
   closeSync,
@@ -63,7 +59,7 @@ const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_ENTRIES = 500
 const DEFAULT_FILE_NAME = 'triage-cache-v10.json'
 
-/* ── 一、形状校验（纯函数，全部只读） ─────────────────────────────── */
+/* ───────────── 一、形状校验（纯函数，全部只读） ───────────── */
 
 const TRIAGE_KINDS: ReadonlySet<string> = new Set(['simple', 'complex', 'unknown'])
 const TRIAGE_SOURCES: ReadonlySet<string> = new Set(['explicit', 'rule', 'model', 'cache', 'fallback'])
@@ -111,9 +107,7 @@ function isValidQuestions(value: unknown): value is AskQuestion[] {
   return value.every((item) => isValidAskQuestion(item))
 }
 
-/**
- * 整条形状校验：随便一个字段不合格就整条丢弃（宁可多调一次模型，也不用可疑结论）。
- */
+/** 整条形状校验：随便一个字段不合格就整条丢弃（宁可多调一次模型，也不用可疑结论） */
 function isValidAssessment(value: unknown): value is CachedAssessment {
   if (!isPlainObject(value)) return false
   if (!isValidTriage(value.triage)) return false
@@ -136,7 +130,7 @@ function cacheKeyOf(text: string, modelKey: string): string {
   return stableId(`${normalizeTaskText(text)}::${model}::c${CACHE_VERSION}::r${RULES_VERSION}`, 32)
 }
 
-/* ── 二、缓存本体 ──────────────────────────────────────────────────── */
+/* ───────────── 二、缓存本体 ───────────── */
 
 export class TriageCache {
   private readonly entries = new Map<string, CacheEntry>()
@@ -149,8 +143,7 @@ export class TriageCache {
   constructor(options: { file?: string | null; now?: () => number; ttlMs?: number; autoload?: boolean } = {}) {
     this.now = options.now ?? Date.now
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS
-    this.file =
-      options.file === null ? null : (options.file ?? join(homedir(), '.dsh', 'workplan', DEFAULT_FILE_NAME))
+    this.file = options.file === null ? null : (options.file ?? join(homedir(), '.dsh', 'workplan', DEFAULT_FILE_NAME))
     if (options.autoload !== false) this.load()
   }
 

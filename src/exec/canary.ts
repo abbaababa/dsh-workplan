@@ -1,4 +1,4 @@
-// 开工前体检（9.1.0 第六次全量重写新增；docs/rewrite6-contract.md §3）。
+// 开工前体检（兼容层源码重写；判定口径与对外契约不变）。
 //
 // 为什么要有这一层：子任务里常见的"注定失败"其实不用花钱问模型就能看出来——
 //   1. 工作目录不存在、不是目录、或者不可写；
@@ -9,6 +9,9 @@
 //
 // 本模块只做只读探测：不建目录、不写文件、不执行命令、不起子进程。
 // 所有失败分支都给人能看懂的一句中文原因，不允许抛异常（preflight 永不 throw）。
+//
+// 重写版按"三道闸"组织：先查工作目录（所有相对路径的基准），再查写死的输入，
+// 最后查产物目录（允许目录还没建，只要最近的已存在祖先可写）。
 
 import { accessSync, constants, statSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
@@ -22,35 +25,43 @@ import { cleanPathRef } from '../plan/evidence.js'
  */
 export type PreflightResult = { ok: true } | { ok: false; kind: 'tool' | 'ambiguity'; reason: string }
 
-/** 通过体检的结论：每次新建一个普通对象，调用方怎么用都不会串味 */
-function passed(): PreflightResult {
-  return { ok: true }
-}
-
 /** 目录向上回溯的保险丝：路径再深也不会转满一圈 */
 const MAX_ANCESTOR_HOPS = 64
 
-// ——————————————————————— 路径识别 ———————————————————————
+/** 本地路径的判定：带协议头的 URL 一律当远程引用，不做本地存在性检查 */
+const SCHEME_URL = /^[a-z][a-z0-9+.-]*:\/\//i
+
+/** 通过体检的结论：每次新建普通对象，调用方怎么用都不会串味 */
+function healthy(): PreflightResult {
+  return { ok: true }
+}
+
+/** 体检不通过：统一用 tool（环境问题），原因必须是一句人话 */
+function blocked(reason: string): PreflightResult {
+  return { ok: false, kind: 'tool', reason }
+}
+
+/* ── 一、路径识别 ─────────────────────────────────────────────────── */
 
 /** 看起来像"文件路径"而不是一句人话：带协议头的 URL 不算，单独的汉字/单词也不算 */
-function looksLikePath(raw: string): boolean {
+function looksLikeLocalPath(raw: string): boolean {
   const text = raw.trim()
   if (text.length === 0) return false
-  // http(s)、file 等带协议的一律按"远程/特殊引用"处理，不做本地存在性检查
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return false
+  if (SCHEME_URL.test(text)) return false
   return text.includes('/') || text.includes('\\')
 }
 
-function toAbsolute(cwd: string, ref: string): string {
+/** 相对路径按工作目录解析；绝对路径原样使用 */
+function absoluteOf(cwd: string, ref: string): string {
   return isAbsolute(ref) ? ref : resolve(cwd, ref)
 }
 
-// ——————————————————————— 只读探测 ———————————————————————
+/* ── 二、只读探测：读不到的异常统一当成"不存在/不可用" ───────────── */
 
-/** 三次探测都只看"这一条路径是什么"，读不到的异常统一当成"不存在/不可用" */
-type DirProbe = 'directory' | 'other' | 'missing'
+/** 一条路径此刻在磁盘上的身份：目录 / 别的东西 / 根本读不到 */
+type PathKind = 'directory' | 'other' | 'missing'
 
-function probeDirectory(target: string): DirProbe {
+function kindOf(target: string): PathKind {
   try {
     return statSync(target).isDirectory() ? 'directory' : 'other'
   } catch {
@@ -59,7 +70,7 @@ function probeDirectory(target: string): DirProbe {
   }
 }
 
-function pathExists(target: string): boolean {
+function exists(target: string): boolean {
   try {
     statSync(target)
     return true
@@ -69,7 +80,7 @@ function pathExists(target: string): boolean {
 }
 
 /** 可写判定用 W_OK：目录上就是"能在里面增删条目" */
-function isWritable(target: string): boolean {
+function writable(target: string): boolean {
   try {
     accessSync(target, constants.W_OK)
     return true
@@ -85,9 +96,10 @@ function isWritable(target: string): boolean {
 function nearestExistingDirectory(start: string): string | null {
   let current = resolve(start)
   for (let hop = 0; hop < MAX_ANCESTOR_HOPS; hop += 1) {
-    const probe = probeDirectory(current)
-    if (probe === 'directory') return current
-    if (probe === 'other') return null
+    const kind = kindOf(current)
+    if (kind === 'directory') return current
+    // 祖先位置上是个文件：再往上找也没有意义（路径已经不可能变成目录）
+    if (kind === 'other') return null
     const parent = dirname(current)
     if (parent === current) return null
     current = parent
@@ -99,12 +111,48 @@ function nearestExistingDirectory(start: string): string | null {
 function deliverableDirectory(subtask: Subtask, cwd: string): string | null {
   const ref = cleanPathRef(typeof subtask.deliverable === 'string' ? subtask.deliverable : '')
   if (ref.length === 0) return null
-  const absolute = toAbsolute(cwd, ref)
-  if (probeDirectory(absolute) === 'directory') return absolute
-  return dirname(absolute)
+  const absolute = absoluteOf(cwd, ref)
+  return kindOf(absolute) === 'directory' ? absolute : dirname(absolute)
 }
 
-// ——————————————————————— 入口 ———————————————————————
+/* ── 三、三道闸 ───────────────────────────────────────────────────── */
+
+/** 第一闸：工作目录必须存在、是目录、可写（它是所有相对路径的基准） */
+function checkWorkspace(cwd: string): PreflightResult | null {
+  const workspace = typeof cwd === 'string' && cwd.trim().length > 0 ? resolve(cwd) : ''
+  if (workspace.length === 0) return blocked('没有可用的工作目录（cwd 为空）')
+
+  const kind = kindOf(workspace)
+  if (kind === 'missing') return blocked(`工作目录不存在：${workspace}`)
+  if (kind === 'other') return blocked(`工作目录不是目录：${workspace}`)
+  if (!writable(workspace)) return blocked(`工作目录不可写：${workspace}`)
+  return null
+}
+
+/** 第二闸：输入里"写死的本地路径"必须存在；描述性文字与 URL 不查（查了只会误杀） */
+function checkInputs(subtask: Subtask, workspace: string): PreflightResult | null {
+  const inputs = Array.isArray(subtask.inputs) ? subtask.inputs : []
+  for (const input of inputs) {
+    if (typeof input !== 'string' || !looksLikeLocalPath(input)) continue
+    const ref = cleanPathRef(input)
+    if (ref.length === 0) continue
+    if (!exists(absoluteOf(workspace, ref))) return blocked(`任务书里的输入不存在：${ref}`)
+  }
+  return null
+}
+
+/** 第三闸：产物目录的"最近已存在祖先"必须可写，不强行要求目录已经建好 */
+function checkDeliverableDirectory(subtask: Subtask, workspace: string): PreflightResult | null {
+  const targetDir = deliverableDirectory(subtask, workspace)
+  if (targetDir === null) return null
+
+  const existing = nearestExistingDirectory(targetDir)
+  if (existing === null) return blocked(`产物目录不存在：${targetDir}`)
+  if (!writable(existing)) return blocked(`产物目录不可写：${existing}`)
+  return null
+}
+
+/* ── 四、入口 ─────────────────────────────────────────────────────── */
 
 /**
  * 派活前体检：cwd → 输入文件 → 产物目录，先命中先返回。
@@ -112,44 +160,15 @@ function deliverableDirectory(subtask: Subtask, cwd: string): string | null {
  * 输入文件缺失是最常见的"白跑一次模型"，所以排在产物目录之前。
  */
 export function preflight(subtask: Subtask, cwd: string): PreflightResult {
-  const workspace = typeof cwd === 'string' && cwd.trim().length > 0 ? resolve(cwd) : ''
-  if (workspace.length === 0) {
-    return { ok: false, kind: 'tool', reason: '没有可用的工作目录（cwd 为空）' }
-  }
+  const workspaceFailure = checkWorkspace(cwd)
+  if (workspaceFailure !== null) return workspaceFailure
 
-  const workspaceProbe = probeDirectory(workspace)
-  if (workspaceProbe === 'missing') {
-    return { ok: false, kind: 'tool', reason: `工作目录不存在：${workspace}` }
-  }
-  if (workspaceProbe === 'other') {
-    return { ok: false, kind: 'tool', reason: `工作目录不是目录：${workspace}` }
-  }
-  if (!isWritable(workspace)) {
-    return { ok: false, kind: 'tool', reason: `工作目录不可写：${workspace}` }
-  }
+  const workspace = resolve(cwd)
+  const inputFailure = checkInputs(subtask, workspace)
+  if (inputFailure !== null) return inputFailure
 
-  // 输入：只查"写死的本地路径"；描述性文字和 URL 不查（查了只会误杀）
-  const inputs = Array.isArray(subtask.inputs) ? subtask.inputs : []
-  for (const input of inputs) {
-    if (typeof input !== 'string' || !looksLikePath(input)) continue
-    const ref = cleanPathRef(input)
-    if (ref.length === 0) continue
-    if (!pathExists(toAbsolute(workspace, ref))) {
-      return { ok: false, kind: 'tool', reason: `任务书里的输入不存在：${ref}` }
-    }
-  }
+  const deliverableFailure = checkDeliverableDirectory(subtask, workspace)
+  if (deliverableFailure !== null) return deliverableFailure
 
-  // 产物目录：只要"最近的已存在祖先"可写就放行，不强行要求目录已经建好
-  const targetDir = deliverableDirectory(subtask, workspace)
-  if (targetDir !== null) {
-    const existing = nearestExistingDirectory(targetDir)
-    if (existing === null) {
-      return { ok: false, kind: 'tool', reason: `产物目录不存在：${targetDir}` }
-    }
-    if (!isWritable(existing)) {
-      return { ok: false, kind: 'tool', reason: `产物目录不可写：${existing}` }
-    }
-  }
-
-  return passed()
+  return healthy()
 }

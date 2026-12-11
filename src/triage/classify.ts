@@ -1,4 +1,4 @@
-// 任务会诊（9.1.0 第六次全量重写）：用**一次**模型调用同时回答三件事：
+// 任务会诊（兼容层源码重写）：用**一次**模型调用同时回答三件事：
 //   1) 这活是简单还是复杂？
 //   2) 要不要先问用户？
 //   3) 要问哪几个问题（必须带 2-4 个可点选选项、推荐项、multiSelect）？
@@ -6,7 +6,7 @@
 // 为什么合并成一次：每多一次调用就多一份输入钱，而且两次结论会互相打架
 // （一个说复杂、一个说信息够），最终让用户看到自相矛盾的计划。
 //
-// 顺序（省钱的硬约束，与第五次完全一致）：规则能定就直接结束（0 次调用）；
+// 顺序（省钱的硬约束）：规则能定就直接结束（0 次调用）；
 // 规则定不了才看缓存（键 = 文本 + 模型 + 规则版本）；再不行才 1 次模型调用；
 // 模型不可用/输出不可用 → 如实标注 fallback，绝不编造结论。
 //
@@ -17,12 +17,9 @@
 // 降级纪律：模型不可用时不假装成功。source='fallback' 会写进返回值，
 // 上层据此"建计划但不自动执行"，并在界面上说明原因。
 //
-// 第六次的组织方式：解析层（模型 JSON → ParsedAssessment）、结论层（quiet/clear/ask/meta
+// 组织方式：解析层（模型 JSON → ParsedAssessment）、结论层（quiet/clear/ask/meta
 // 四种小工厂）、来源层（ruleVerdict → cachedVerdict → modelVerdict → fallbackVerdict）、
 // 复核层（secondOpinion，只在"说是任务、但把握落在中间地带"时多花一次高档调用）。
-// 提示词原文、结论对象、缓存写入时机、二次研判的把握区间全部与第五次逐字一致。
-//
-// effortHint 是拆解阶段的透传位（类型来自 plan/effort.ts）：会诊不产出，缺席=没有建议。
 
 import type { Failure } from '../core/errors.js'
 import type { TriageResult } from '../core/types.js'
@@ -45,9 +42,7 @@ export interface TaskAssessment {
   /** 语义意图：task=要干活；discussion=提问/讨论；confirmation=确认；meta=讨论插件本身 */
   intentKind?: 'task' | 'discussion' | 'confirmation' | 'meta'
   intentConfidence?: number
-  /**
-   * 拆解阶段的档位建议透传位（类型来自 plan/effort.ts）：会诊不产出，缺席=没有建议。
-   */
+  /** 拆解阶段的档位建议透传位（类型来自 plan/effort.ts）：会诊不产出，缺席=没有建议 */
   effortHint?: EffortHint
 }
 
@@ -62,7 +57,7 @@ export interface AssessDeps {
   context?: string
 }
 
-/** 会诊提示词：原文与第五次逐字一致（提示词也是行为的一部分，不能顺手改） */
+/** 会诊提示词：原文逐字保持稳定（提示词也是行为的一部分，不能顺手改） */
 export const ASSESS_INSTRUCTION = [
   '你是任务会诊器。先判断用户是在"要干活"还是在"讨论/确认"，再判断难易。只输出一个 JSON：',
   '{"intentKind":"task|discussion|confirmation|meta","intentConfidence":0.0,"complex":true,"ask":false,"questions":[{"header":"不超过6字","question":"具体问题","options":["选项1","选项2","选项3"],"recommended":0,"multiSelect":false}],"reason":"不超过30字"}',
@@ -92,7 +87,7 @@ export interface ParsedAssessment {
   confidence: number
 }
 
-/* ── 一、置信度与枚举的收窄 ────────────────────────────────────────── */
+/* ───────────── 一、置信度与枚举的收窄 ───────────── */
 
 /** 置信度只做展示：没有就给 0.7，越界收回 [0.3, 0.95] */
 const CONFIDENCE_DEFAULT = 0.7
@@ -174,7 +169,7 @@ export function parseAssessmentPayload(text: string, task = ''): ParsedAssessmen
   }
 }
 
-/* ── 二、结构清楚的快速通道 ────────────────────────────────────────── */
+/* ───────────── 二、结构清楚的快速通道 ───────────── */
 
 /** 结构已经清楚（编号步骤 + 明确产物），且用户没要求先问：不需要模型也敢直接做 */
 const CLEAR_BULLET = /^\s*(?:\d+[.、)）]|[-*•])\s+\S/
@@ -186,9 +181,14 @@ function looksStructurallyClear(text: string): boolean {
   return steps >= 2 && CLEAR_DELIVERABLE.test(text)
 }
 
-/* ── 三、结论对象的小工厂 ──────────────────────────────────────────── */
+/* ───────────── 三、结论对象的小工厂 ───────────── */
 
-function ruleLike(kind: 'simple' | 'complex', confidence: number, reason: string, source: TriageResult['source']): TriageResult {
+function ruleLike(
+  kind: 'simple' | 'complex',
+  confidence: number,
+  reason: string,
+  source: TriageResult['source'],
+): TriageResult {
   return { kind, confidence, reason, source }
 }
 
@@ -237,14 +237,10 @@ function forceCachedAsk(cached: CachedAssessment): CachedAssessment {
   return { triage, intent: askIntent(questions, cached.intent.reason || '用户要求先问', 'model'), questions }
 }
 
-/* ── 四、结论来源：规则 / 缓存 / 模型 / 兜底 ───────────────────────── */
+/* ───────────── 四、结论来源：规则 / 缓存 / 模型 / 兜底 ───────────── */
 
 /** 调一次会诊模型；抛异常/失败/解析不出都返回 null，交由兜底分支处理 */
-async function consultModel(
-  deps: AssessDeps,
-  prompt: string,
-  text: string,
-): Promise<ParsedAssessment | null> {
+async function consultModel(deps: AssessDeps, prompt: string, text: string): Promise<ParsedAssessment | null> {
   if (typeof deps.callModel !== 'function') return null
   let answer: { ok: true; text: string } | { ok: false; error: Failure } | null = null
   try {
@@ -264,12 +260,7 @@ async function consultModel(
 function ruleVerdict(text: string, rule: TriageResult | null, directive: boolean): TaskAssessment | null {
   // 明显简单：插件完全不参与（不建计划），因此不存在"问不问"的问题
   if (rule?.kind === 'simple') {
-    return {
-      triage: rule,
-      intent: quietIntent(rule.reason),
-      questions: [],
-      source: 'rule',
-    }
+    return { triage: rule, intent: quietIntent(rule.reason), questions: [], source: 'rule' }
   }
 
   // 用户没要求先问、规则已判复杂、且结构清楚：0 次模型调用
@@ -413,7 +404,7 @@ function fallbackVerdict(text: string, rule: TriageResult | null, directive: boo
   return quietAssessment('没有干活信号；判定模型不可用，按简单处理', 'fallback')
 }
 
-/* ── 五、二次研判 ──────────────────────────────────────────────────── */
+/* ───────────── 五、二次研判 ───────────── */
 
 /**
  * 二次研判：任务判定但把握在 0.55-0.75 之间，用高档再问一次；仍不确定就不自动建计划。
@@ -444,7 +435,7 @@ async function secondOpinion(
   }
 }
 
-/* ── 六、会诊主流程 ────────────────────────────────────────────────── */
+/* ───────────── 六、会诊主流程 ───────────── */
 
 /**
  * 任务会诊：规则 → 缓存 → 一次模型调用 → 确定性兜底（必要时再来一次高档复核）。

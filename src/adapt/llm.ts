@@ -1,12 +1,15 @@
-// 模型调用唯一入口（9.1.0 第六次全量重写）。
+// 模型调用唯一入口（兼容层源码重写；对外契约与行为保持不变）。
 //
-// 只留一个入口的理由：9.0.0 的多个 adapt 模块各自重试、各自解析、各自吞异常，
-// 才出现"取消被当超时重试""截断被当成功""缓存 token 漏记""一次抖动永久降级"。
-// 收口之后本模块只负责四件事，且每件都有明确的边界：
+// 为什么只留一个入口：多入口各自重试、各自解析、各自吞异常时，才会出现
+// "取消被当超时重试""截断被当成功""缓存 token 漏记""一次抖动永久降级"。
+// 本模块只做四件事，每件都有明确边界：
 //   1. 取消与超时分开：外部 signal 是用户取消（不重试），本地计时器才是超时（可重试）；
-//   2. 用量只累加：input / output / cacheRead / cacheWrite 分别记账，重试也累加；
+//   2. 用量只累加：input / output / cacheRead / cacheWrite 四个口袋分别记账，重试也累加；
 //   3. 截断加额度重试：要 JSON 却拿到 max-tokens 半截时翻倍额度（最多 2 次、上限 16384）；
 //   4. 只对可重试错误重试：限流/超时/网络抖动重试一次；配额、鉴权、取消一律一次即止。
+//
+// 重写版把"一次尝试"压成一条流水线：合成信号 → 读流 → 归因（取消/超时/宿主错误）
+// → 外层按失败码决定重试或收尾。归因顺序就是契约顺序，不能调换。
 
 import type { LlmChunk, LlmService, LlmStreamOptions, ModelSelection } from '../core/dsh-types.js'
 import { classifyError, failure } from '../core/errors.js'
@@ -48,7 +51,8 @@ export interface ModelCallOptions {
   expectJson?: boolean
 }
 
-/** 默认输出额度与合法区间 */
+/* ── 一、阈值：全部收敛成常量，禁止散落魔法数 ─────────────────────── */
+
 const TOKENS_DEFAULT = 800
 const TOKENS_FLOOR = 64
 /** 契约上限：额度翻倍最多到 16384 */
@@ -65,10 +69,14 @@ const RETRY_WAIT_MS = 400
 const RETRY_WAIT_CEILING_MS = 5_000
 /** 单次调用的总请求上限：1 正常 + 1 错误重试 + 2 截断加额度 */
 const REQUEST_CAP = 1 + ERROR_RETRY_LIMIT + TOKEN_ESCALATION_LIMIT
+/** 等待计时器的地板值：setTimeout 不接受 0 或负数 */
+const MIN_WAIT_MS = 1
+
+/* ── 二、模型选择：读不到不是错误 ─────────────────────────────────── */
 
 /**
  * 从代理对象里读会话当前模型选择。
- * 读不到不是错误（可能还没选模型、宿主没实现），返回 null 让调用方走兜底路径。
+ * 读不到（还没选模型、宿主没实现、宿主实现抛错）都返回 null，让调用方走兜底路径。
  */
 export function modelSelectionOf(agent: unknown): ModelSelection | null {
   if (!agent || typeof agent !== 'object') return null
@@ -76,24 +84,29 @@ export function modelSelectionOf(agent: unknown): ModelSelection | null {
   if (!model || typeof model !== 'object') return null
   const current = (model as { current?: unknown }).current
   if (typeof current !== 'function') return null
+
   let selection: unknown
   try {
     selection = (current as () => unknown).call(model)
   } catch {
-    // 只读探测：宿主实现异常时按"没有选择"处理，让调用方降级而不是崩主流程
+    // 只读探测：宿主实现异常时按"没有选择"处理，别把主流程带崩
     return null
   }
   if (!selection || typeof selection !== 'object') return null
+
   const record = selection as { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
   const provider = typeof record.provider === 'string' ? record.provider : ''
   const name = typeof record.model === 'string' ? record.model : ''
   if (!provider || !name) return null
+
   const picked: ModelSelection = { provider, model: name }
   if (typeof record.reasoningEffort === 'string' && record.reasoningEffort) {
     picked.reasoningEffort = record.reasoningEffort
   }
   return picked
 }
+
+/* ── 三、数值清洗 ─────────────────────────────────────────────────── */
 
 /** 额度归一：非有限值用默认，合法值夹在 [64, 16384] */
 function clampTokens(value: number | undefined): number {
@@ -126,6 +139,9 @@ function absorbUsage(target: ModelCallUsage, incoming: unknown): void {
   target.cacheWriteTokens += tokenCount(usage.cacheWriteTokens)
 }
 
+/* ── 四、信号合成：分清"用户取消"与"本地超时" ───────────────────── */
+
+/** 合成信号的句柄：timedOut 是判断失败码的唯一依据，dispose 必须调用 */
 interface SignalGuard {
   signal: AbortSignal
   /** 是我们自己的超时计时器触发的（对外部取消必须返回 false） */
@@ -144,6 +160,7 @@ function guardSignals(external: AbortSignal | undefined, timeoutMs: number): Sig
     expired = true
     controller.abort(new Error('MODEL_TIMEOUT'))
   }, timeoutMs)
+
   const onAbort = (): void => {
     controller.abort(external?.reason ?? new Error('CANCELLED'))
   }
@@ -151,6 +168,7 @@ function guardSignals(external: AbortSignal | undefined, timeoutMs: number): Sig
     if (external.aborted) controller.abort(external.reason ?? new Error('CANCELLED'))
     else external.addEventListener('abort', onAbort, { once: true })
   }
+
   return {
     signal: controller.signal,
     timedOut: () => expired,
@@ -161,19 +179,13 @@ function guardSignals(external: AbortSignal | undefined, timeoutMs: number): Sig
   }
 }
 
+/* ── 五、流式读取：任何异常都转成 Result ──────────────────────────── */
+
 /** 一次请求的产出：正文、用量、停止原因 */
 interface AttemptValue {
   text: string
   usage: ModelCallUsage
   stopReason: 'stop' | 'max-tokens'
-}
-
-function timeoutFailure(purpose: string, maxTokens: number): Failure {
-  return failure('MODEL_TIMEOUT', `模型调用超时（${purpose}，${maxTokens} tokens 额度）`, { retryable: true })
-}
-
-function cancelledFailure(purpose: string): Failure {
-  return failure('CANCELLED', `模型调用被取消（${purpose}）`, { retryable: false })
 }
 
 /** 流式请求参数：可选字段只在有值时写入，避免把空值传给宿主 */
@@ -191,6 +203,7 @@ function streamRequest(options: ModelCallOptions, maxTokens: number, signal: Abo
   return request
 }
 
+/** 读流过程中的累计状态：文本、用量、停止原因、宿主自己报告的终止原因 */
 interface StreamState {
   text: string
   usage: ModelCallUsage
@@ -212,10 +225,12 @@ function absorbChunk(state: StreamState, chunk: LlmChunk): void {
     usage?: unknown
     reason?: unknown
   }
+
   switch (record.type) {
     case 'text-delta':
       if (typeof record.text === 'string' && record.text) state.text += record.text
       return
+
     case 'block-end': {
       // 有些宿主只在 block-end 汇总整段文本；已经有 delta 时以 delta 为准，避免重复拼接
       const block = record.block as { type?: unknown; text?: unknown } | undefined
@@ -224,13 +239,16 @@ function absorbChunk(state: StreamState, chunk: LlmChunk): void {
       }
       return
     }
+
     case 'usage':
       absorbUsage(state.usage, record.usage)
       return
+
     case 'finish': {
       const reason = record.reason as { kind?: unknown; failure?: Record<string, unknown> } | undefined
-      if (reason?.kind === 'max-tokens') state.stopReason = 'max-tokens'
-      else if (reason?.kind === 'aborted') {
+      if (reason?.kind === 'max-tokens') {
+        state.stopReason = 'max-tokens'
+      } else if (reason?.kind === 'aborted') {
         state.abortedByHost = failure('CANCELLED', '模型调用被中止', { retryable: false })
       } else if (reason?.kind === 'error') {
         const detail = reason.failure ?? {}
@@ -241,16 +259,27 @@ function absorbChunk(state: StreamState, chunk: LlmChunk): void {
       }
       return
     }
+
     default:
+      // 思考增量、工具调用等其它分片一律忽略：本模块只要正文
       return
   }
+}
+
+/** 超时失败：带用途与额度，便于日志定位是哪个调用 */
+function timeoutFailure(purpose: string, maxTokens: number): Failure {
+  return failure('MODEL_TIMEOUT', `模型调用超时（${purpose}，${maxTokens} tokens 额度）`, { retryable: true })
+}
+
+function cancelledFailure(purpose: string): Failure {
+  return failure('CANCELLED', `模型调用被取消（${purpose}）`, { retryable: false })
 }
 
 /**
  * 发一次流式请求并读完。任何异常都转成 Failure，绝不向上抛。
  * 取消/超时的判定统一在 catch 与流结束处：宿主可能用 finish.reason 报告，也可能直接抛。
  */
-async function attemptStream(
+async function runStream(
   options: ModelCallOptions,
   maxTokens: number,
   guard: SignalGuard,
@@ -259,6 +288,7 @@ async function attemptStream(
   if (!llm || typeof llm.stream !== 'function') {
     return fail(failure('MODEL_UNAVAILABLE', '宿主没有提供 llm 服务', { retryable: false }))
   }
+
   const state = emptyStreamState()
   try {
     const stream = llm.stream(streamRequest(options, maxTokens, guard.signal))
@@ -284,6 +314,8 @@ async function attemptStream(
   return ok({ text: state.text, usage: state.usage, stopReason: state.stopReason })
 }
 
+/* ── 六、可取消等待 ───────────────────────────────────────────────── */
+
 /** 可被取消打断的等待：取消时立刻返回，让主循环检查 signal 后退出 */
 function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve) => {
@@ -291,19 +323,24 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
       resolve()
       return
     }
+
     let timer: ReturnType<typeof setTimeout> | null = null
     const finish = (): void => {
       if (timer !== null) clearTimeout(timer)
       signal?.removeEventListener('abort', finish)
       resolve()
     }
-    timer = setTimeout(finish, Math.max(1, Math.floor(ms)))
+
+    timer = setTimeout(finish, Math.max(MIN_WAIT_MS, Math.floor(ms)))
     signal?.addEventListener('abort', finish, { once: true })
     // 兜底：signal 可能在"检查"与"挂监听"之间被取消，此时事件不会再触发
     if (signal?.aborted) finish()
   })
 }
 
+/* ── 七、调用循环：重试、加额度、收尾 ─────────────────────────────── */
+
+/** 一次调用过程中累计的状态（含重试次数与已发请求数） */
 interface CallProgress {
   totals: ModelCallUsage
   maxTokens: number
@@ -322,6 +359,62 @@ function doubledTokens(maxTokens: number): number {
 function canRetry(error: Failure, progress: CallProgress): boolean {
   if (error.code === 'CANCELLED' || !error.retryable) return false
   return progress.errorRetries < ERROR_RETRY_LIMIT
+}
+
+/** 重试前的等待：优先尊重服务端给的 Retry-After，其次按次数递增，并有上限 */
+function retryWaitMs(error: Failure, progress: CallProgress): number {
+  const suggested = error.retryAfterMs ?? RETRY_WAIT_MS * progress.errorRetries
+  return Math.min(RETRY_WAIT_CEILING_MS, Math.max(MIN_WAIT_MS, Math.floor(suggested)))
+}
+
+/** 空正文：额度还没到顶就给一次加额度机会，否则如实失败 */
+function handleEmptyText(
+  options: ModelCallOptions,
+  progress: CallProgress,
+): { retry: boolean; failure: Failure } {
+  const canGrow = progress.errorRetries < ERROR_RETRY_LIMIT && progress.maxTokens < TOKENS_CEILING
+  if (canGrow) {
+    progress.errorRetries += 1
+    progress.maxTokens = doubledTokens(progress.maxTokens)
+    return {
+      retry: true,
+      failure: failure('MODEL_EMPTY_OUTPUT', `模型没有返回正文（${options.purpose}），已加大额度重试`, {
+        retryable: true,
+      }),
+    }
+  }
+  return {
+    retry: false,
+    failure: failure('MODEL_EMPTY_OUTPUT', `模型没有返回正文（${options.purpose}）`, {
+      retryable: true,
+      detail: { requests: progress.requests, maxTokens: progress.maxTokens },
+    }),
+  }
+}
+
+/** 要 JSON 却被截断：额度还能加就加额度，否则如实失败（绝不把半截交给解析器） */
+function handleTruncatedJson(
+  options: ModelCallOptions,
+  progress: CallProgress,
+): { retry: boolean; failure: Failure } {
+  const canGrow = progress.tokenEscalations < TOKEN_ESCALATION_LIMIT && progress.maxTokens < TOKENS_CEILING
+  if (canGrow) {
+    progress.tokenEscalations += 1
+    progress.maxTokens = doubledTokens(progress.maxTokens)
+    return {
+      retry: true,
+      failure: failure('MODEL_BAD_OUTPUT', `输出被截断（${options.purpose}），已加大额度重试`, {
+        retryable: true,
+      }),
+    }
+  }
+  return {
+    retry: false,
+    failure: failure('MODEL_BAD_OUTPUT', `输出被截断且额度已到上限（${options.purpose}）`, {
+      retryable: false,
+      detail: { requests: progress.requests, maxTokens: progress.maxTokens },
+    }),
+  }
 }
 
 /**
@@ -346,10 +439,11 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
 
   while (progress.requests < REQUEST_CAP) {
     if (options.signal?.aborted) return fail(failure('CANCELLED', '模型调用被取消', { retryable: false }))
+
     const guard = guardSignals(options.signal, timeoutMs)
     let outcome: Result<AttemptValue, Failure>
     try {
-      outcome = await attemptStream(options, progress.maxTokens, guard)
+      outcome = await runStream(options, progress.maxTokens, guard)
     } finally {
       guard.dispose()
     }
@@ -360,8 +454,7 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
       progress.lastFailure = error
       if (!canRetry(error, progress)) return fail(error)
       progress.errorRetries += 1
-      const waitMs = Math.min(RETRY_WAIT_CEILING_MS, error.retryAfterMs ?? RETRY_WAIT_MS * progress.errorRetries)
-      await pause(waitMs, options.signal)
+      await pause(retryWaitMs(error, progress), options.signal)
       continue
     }
 
@@ -372,38 +465,17 @@ export async function callModel(options: ModelCallOptions): Promise<Result<Model
 
     if (empty) {
       // 空正文通常是额度被思考吃光：允许加额度重试一次，仍空就如实报 MODEL_EMPTY_OUTPUT
-      if (progress.errorRetries < ERROR_RETRY_LIMIT && progress.maxTokens < TOKENS_CEILING) {
-        progress.errorRetries += 1
-        progress.maxTokens = doubledTokens(progress.maxTokens)
-        progress.lastFailure = failure('MODEL_EMPTY_OUTPUT', `模型没有返回正文（${options.purpose}），已加大额度重试`, {
-          retryable: true,
-        })
-        continue
-      }
-      return fail(
-        failure('MODEL_EMPTY_OUTPUT', `模型没有返回正文（${options.purpose}）`, {
-          retryable: true,
-          detail: { requests: progress.requests, maxTokens: progress.maxTokens },
-        }),
-      )
+      const handled = handleEmptyText(options, progress)
+      progress.lastFailure = handled.failure
+      if (handled.retry) continue
+      return fail(handled.failure)
     }
 
     if (truncated && options.expectJson) {
-      // 要 JSON 却被截断：半截 JSON 解析不出对象，加额度重试而不是交给解析器猜
-      if (progress.tokenEscalations < TOKEN_ESCALATION_LIMIT && progress.maxTokens < TOKENS_CEILING) {
-        progress.tokenEscalations += 1
-        progress.maxTokens = doubledTokens(progress.maxTokens)
-        progress.lastFailure = failure('MODEL_BAD_OUTPUT', `输出被截断（${options.purpose}），已加大额度重试`, {
-          retryable: true,
-        })
-        continue
-      }
-      return fail(
-        failure('MODEL_BAD_OUTPUT', `输出被截断且额度已到上限（${options.purpose}）`, {
-          retryable: false,
-          detail: { requests: progress.requests, maxTokens: progress.maxTokens },
-        }),
-      )
+      const handled = handleTruncatedJson(options, progress)
+      progress.lastFailure = handled.failure
+      if (handled.retry) continue
+      return fail(handled.failure)
     }
 
     return ok({

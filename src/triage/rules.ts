@@ -1,26 +1,25 @@
-// 零成本难易规则（9.1.0 第六次全量重写）。
+// 零成本难易规则（兼容层源码重写，口径与文案不变）。
 //
 // 这一层只回答两个极端：**明显不用插件管**、**明显是正经活**。
 // 中间地带一律返回 null —— null 不是失败，而是"规则不敢猜"，
 // 把唯一一次模型判定机会（花钱的一次）留给上层。
 //
-// 四条纪律（行为与第五次完全一致，只换了内部组织方式）：
+// 四条纪律：
 //   1. 可解释：每个非 null 结论都配一句人能看懂的理由，界面据此说明"为什么这么做"；
 //   2. 长度只是弱信号：没有任何干活迹象时，长聊天绝不能因为"长"被推成复杂；
 //   3. 问号 ≠ 简单：先排除动作词/产物/路径/编号步骤，剩下的纯提问才降级为简单
 //      （否则"能帮我补齐全部测试吗？"这类真活会被误杀）；
 //   4. 零成本：不读文件、不联网、不调用模型，纯字符串判断。
 //
-// 第六次的组织方式（全部是重排，不是改口径）：
-//   ── 一张 REGEX 词表：所有正则集中唯一一处，改信号只改一处；
-//   ── 一次扫描 scan：一段文本只扫一遍，把计数与布尔事实一次取齐；
-//   ── 一张 SCORING 打分表：命中即加分，表内顺序不影响总分；
+// 组织方式：
+//   ── 一张词表：所有正则集中在唯一一处，改信号只改一处；
+//   ── 一次扫描：一段文本只扫一遍，把计数与布尔事实一次取齐；
+//   ── 一张打分表：命中即加分，表内顺序不影响总分；
 //   ── 一条判定链：空/寒暄 → 规则表 → 有无干活信号 → 结构是否清楚。
-// 结论集合、阈值、置信度数字与理由文字逐字保持，任何一项都没动。
 
 import type { TriageResult } from '../core/types.js'
 
-/* ── 一、词表：所有正则的唯一定义处 ────────────────────────────────── */
+/* ───────────── 一、词表：所有正则的唯一定义处 ───────────── */
 
 /** 干活动作：出现即说明用户要"做东西"，不是聊天 */
 const WORK_VERB =
@@ -62,7 +61,8 @@ const QUESTION_OPEN =
   /^(?:为什么|怎么|如何|是否|能否|会不会|可不可以|请问|你觉得|你认为|是不是|有没有|多少|哪些|哪个|什么|什么时候|谁)/
 const QUESTION_TAIL = /[？?]\s*$|(?:吗|呢)\s*[。！!]?\s*$/
 const ASK_HOW = /^(?:为什么|怎么|如何|是否|能否|会不会|可不可以|请问|你觉得|你认为|是不是|有没有)/
-const STRONG_REQUEST = /(帮我|请|麻烦|给我|替我|需要你|开始|执行|跑一下|做一下|写一下|生成|创建|新建|整理|修改|修复|重写|导出|保存|输出|制作)/
+const STRONG_REQUEST =
+  /(帮我|请|麻烦|给我|替我|需要你|开始|执行|跑一下|做一下|写一下|生成|创建|新建|整理|修改|修复|重写|导出|保存|输出|制作)/
 const LEADING_ACTION = /^(?:分析|检查|排查|定位|测试|删除|移动|复制|合并|拆分|汇总|总结|对比|评估|翻译|画|安装|部署|实现|开发|搭建)/
 const QUESTION_TAIL_EN = /\?\s*$/
 const ASK_HOW_EN = /^(?:how|why|what|which|where|when|who|is|are|was|were|do|does|did|can|could|should|would|will|may)\b/i
@@ -73,7 +73,7 @@ const ASKS_ME_EN = /\b(?:can you|could you|would you|please|help me)\b/i
 /** 句首就点名让助手动手的动词（与 STRONG_REQUEST 是两套口径，不能合并） */
 const ADDRESS_ME = /(帮我|请|麻烦|给我|替我|需要你)/
 
-/* ── 二、归一化与一次扫描 ──────────────────────────────────────────── */
+/* ───────────── 二、归一化与一次扫描 ───────────── */
 
 /** 归一顺序固定：先统一换行，再压行内空白，再压空行，最后由 trim 去首尾空白 */
 const NORMALIZE_STEPS: readonly (readonly [RegExp, string])[] = [
@@ -150,28 +150,27 @@ export function isQuestionOnly(rawText: string): boolean {
   return !showsWork(scan(text))
 }
 
-/* ── 三、形状打分 ──────────────────────────────────────────────────── */
+/* ───────────── 三、形状打分 ───────────── */
 
 /**
  * 打分表：命中即加分，表内顺序与组合不影响结论。
  * 只用来区分"明显复杂"，不是精确刻度；任何一项分值变化都不改变"中间地带返回 null"的纪律。
  */
 interface ShapeRule {
-  readonly name: string
   readonly points: number
   readonly hit: (facts: TextFacts) => boolean
 }
 
 const SHAPE_RULES: readonly ShapeRule[] = [
-  { name: '编号步骤≥2', points: 2, hit: (facts) => facts.bullets >= 2 },
-  { name: '单条编号', points: 1, hit: (facts) => facts.bullets === 1 },
-  { name: '有交付物', points: 1, hit: (facts) => facts.deliverables > 0 },
-  { name: '有路径/网址', points: 1, hit: (facts) => facts.hasPath },
-  { name: '多步语气', points: 1, hit: (facts) => facts.multiStep },
-  { name: '并列语气', points: 1, hit: (facts) => facts.parallel },
-  { name: '硬要求≥2', points: 1, hit: (facts) => facts.requirements >= 2 },
-  { name: '动作词≥2', points: 1, hit: (facts) => facts.verbs >= 2 },
-  { name: '长文本', points: 1, hit: (facts) => facts.length >= 140 },
+  { points: 2, hit: (facts) => facts.bullets >= 2 },
+  { points: 1, hit: (facts) => facts.bullets === 1 },
+  { points: 1, hit: (facts) => facts.deliverables > 0 },
+  { points: 1, hit: (facts) => facts.hasPath },
+  { points: 1, hit: (facts) => facts.multiStep },
+  { points: 1, hit: (facts) => facts.parallel },
+  { points: 1, hit: (facts) => facts.requirements >= 2 },
+  { points: 1, hit: (facts) => facts.verbs >= 2 },
+  { points: 1, hit: (facts) => facts.length >= 140 },
 ]
 
 function scoreShape(facts: TextFacts): number {
@@ -198,7 +197,7 @@ function verdict(kind: 'simple' | 'complex', confidence: number, reason: string)
   return { kind, confidence, reason, source: 'rule' }
 }
 
-/* ── 四、一眼就不需要插件的规则表 ──────────────────────────────────── */
+/* ───────────── 四、一眼就不需要插件的规则表 ───────────── */
 
 /** 每条规则只需"命中即定简单"；顺序即优先级（先命中先算） */
 interface TrivialRule {
@@ -210,11 +209,7 @@ interface TrivialRule {
 const TRIVIAL_RULES: readonly TrivialRule[] = [
   { confidence: 0.97, reason: '问候/寒暄，不是任务', hit: (text) => GREETING.test(text) },
   { confidence: 0.96, reason: '应答词，不是任务', hit: (text) => ACK_ONLY.test(text) },
-  {
-    confidence: 0.9,
-    reason: '闲聊，没有动作要求',
-    hit: (text, work) => CHITCHAT.test(text) && !work,
-  },
+  { confidence: 0.9, reason: '闲聊，没有动作要求', hit: (text, work) => CHITCHAT.test(text) && !work },
   {
     confidence: 0.85,
     reason: '纯提问句：没有动作、产物或文件路径',
@@ -253,8 +248,8 @@ export function ruleTriage(rawText: string): TriageResult | null {
   )
 }
 
-/* ── 五、讨论/提问 vs 任务 ──────────────────────────────────────────── */
-//
+/* ───────────── 五、讨论/提问 vs 任务 ───────────── */
+
 // 真机缺陷：用户问"期望值部件具体实现逻辑是什么？""五个部件如何协作？"这类
 // 讨论插件本身的问题，被误判成任务，弹确认卡片甚至自动建计划。
 // 这里用零成本规则挡在会诊之前：**纯提问、且没有明确"要你做东西"的请求**，一律不建计划。

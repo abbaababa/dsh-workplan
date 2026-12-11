@@ -1,4 +1,4 @@
-// 失败分型与补救建议（9.1.0 第六次全量重写新增；docs/rewrite6-contract.md §2）。
+// 失败分型与补救建议（兼容层源码重写；判定顺序与对外契约不变）。
 //
 // 为什么要把"失败"再分一次类：同一个"没通过"背后的病根完全不同——
 //   - 模型脑子不够（推理不足）：升一档再想一次才有用；
@@ -50,6 +50,9 @@ const EVIDENCE_PATTERN = /证据|暗号|格式|模板/
 /** 评审分低于这个数就算"质量真的不够"（与调度器升档门槛同一口径） */
 const SCORE_FLOOR = 80
 
+/** 原因截断长度：太长会把日志和备注撑爆 */
+const REASON_SLICE = 120
+
 /** 取"核验未通过时的缺口"；核验通过（或没有核验）时没有缺口可分类 */
 function verificationGaps(verify: VerifyOutcome | null | undefined): string[] {
   if (!verify || verify.passed) return []
@@ -64,7 +67,56 @@ function judgeUnhappy(judge: JudgeOutcome | null | undefined): boolean {
 
 /** 把缺口压成一句短原因：太长会把日志和备注撑爆 */
 function brief(text: string): string {
-  return text.trim().slice(0, 120)
+  return text.trim().slice(0, REASON_SLICE)
+}
+
+/** 第一条命中某类特征的缺口：先命中先用，不做优先级排序 */
+function firstGapMatching(gaps: readonly string[], pattern: RegExp): string | null {
+  for (const gap of gaps) {
+    if (pattern.test(gap)) return gap
+  }
+  return null
+}
+
+/** 暂停类失败：预算/取消/超时只停手问人，不改档、不重试 */
+function pauseClassification(failure: Failure): FailureClassification {
+  return {
+    kind: 'budget',
+    remedy: 'pause',
+    reason: `错误码 ${failure.code} 属于预算/取消/超时，只能暂停等用户决定：${brief(failure.message)}`,
+  }
+}
+
+/** 证据类失败：已交证据还能重放，不急着让子代理重跑 */
+function evidenceClassification(gap: string): FailureClassification {
+  return { kind: 'evidence', remedy: 'replay', reason: `核验缺口指向证据块问题：${brief(gap)}` }
+}
+
+/** 工具类失败：同档换手段重试，绝不加钱升档 */
+function toolClassification(gap: string): FailureClassification {
+  return { kind: 'tool', remedy: 'retry-tool', reason: `核验缺口指向工具/环境问题：${brief(gap)}` }
+}
+
+/** 评审没过：这是"质量/推理"信号，允许升一档（是否真升由调度器再判） */
+function judgeClassification(judge: JudgeOutcome): FailureClassification {
+  const score = Number.isFinite(judge.score) ? judge.score : 0
+  const why = judge.reason || judge.gaps[0] || '未给出理由'
+  return { kind: 'reasoning', remedy: 'escalate', reason: `独立评审没有通过（${score} 分）：${brief(why)}` }
+}
+
+/** 核验没过但没有任何工具/证据特征：按"推理不足"处理 */
+function verifyClassification(gaps: readonly string[]): FailureClassification {
+  const firstGap = gaps[0] ?? '核验未通过（没有给出具体缺口）'
+  return { kind: 'reasoning', remedy: 'escalate', reason: `机器核验未通过：${brief(firstGap)}` }
+}
+
+/** 拿不准：安全默认停手，绝不猜着升档 */
+function unknownClassification(failure: Failure | null): FailureClassification {
+  return {
+    kind: 'unknown',
+    remedy: 'stop',
+    reason: failure ? `未归类的失败（${failure.code}）：${brief(failure.message)}` : '没有可判定的失败信息',
+  }
 }
 
 /**
@@ -78,61 +130,25 @@ export function classifyFailure(input: FailureSignals): FailureClassification {
   const judge = input.judge ?? null
 
   // 1) 预算/取消/超时：只暂停，不改档、不重试
-  if (failure && PAUSE_CODES.has(failure.code)) {
-    return {
-      kind: 'budget',
-      remedy: 'pause',
-      reason: `错误码 ${failure.code} 属于预算/取消/超时，只能暂停等用户决定：${brief(failure.message)}`,
-    }
-  }
+  if (failure && PAUSE_CODES.has(failure.code)) return pauseClassification(failure)
 
   const gaps = verificationGaps(verify)
 
   // 2) 核验缺口指向工具/环境：同档换工具重试，绝不升档
-  const toolGap = gaps.find((gap) => TOOL_PATTERN.test(gap))
-  if (toolGap) {
-    return {
-      kind: 'tool',
-      remedy: 'retry-tool',
-      reason: `核验缺口指向工具/环境问题：${brief(toolGap)}`,
-    }
-  }
+  const toolGap = firstGapMatching(gaps, TOOL_PATTERN)
+  if (toolGap !== null) return toolClassification(toolGap)
 
   // 3) 核验缺口指向证据块：重放已交证据，不重跑子代理
-  const evidenceGap = gaps.find((gap) => EVIDENCE_PATTERN.test(gap))
-  if (evidenceGap) {
-    return {
-      kind: 'evidence',
-      remedy: 'replay',
-      reason: `核验缺口指向证据块问题：${brief(evidenceGap)}`,
-    }
-  }
+  const evidenceGap = firstGapMatching(gaps, EVIDENCE_PATTERN)
+  if (evidenceGap !== null) return evidenceClassification(evidenceGap)
 
   // 4) 评审没过：这是"质量/推理"信号，允许升一档（是否真升由调度器再判）
-  if (judgeUnhappy(judge) && judge) {
-    const score = Number.isFinite(judge.score) ? judge.score : 0
-    return {
-      kind: 'reasoning',
-      remedy: 'escalate',
-      reason: `独立评审没有通过（${score} 分）：${brief(judge.reason || judge.gaps[0] || '未给出理由')}`,
-    }
-  }
+  if (judge && judgeUnhappy(judge)) return judgeClassification(judge)
 
   // 5) 其余核验未通过：没有工具/证据特征，就按"推理不足"处理
-  const verifyFailed = (verify && !verify.passed) || failure?.code === 'VERIFY_FAILED'
-  if (verifyFailed) {
-    const firstGap = gaps[0] ?? '核验未通过（没有给出具体缺口）'
-    return {
-      kind: 'reasoning',
-      remedy: 'escalate',
-      reason: `机器核验未通过：${brief(firstGap)}`,
-    }
-  }
+  const verifyFailed = (verify !== null && !verify.passed) || failure?.code === 'VERIFY_FAILED'
+  if (verifyFailed) return verifyClassification(gaps)
 
   // 6) 其它：拿不准就停手，绝不猜着升档
-  return {
-    kind: 'unknown',
-    remedy: 'stop',
-    reason: failure ? `未归类的失败（${failure.code}）：${brief(failure.message)}` : '没有可判定的失败信息',
-  }
+  return unknownClassification(failure)
 }

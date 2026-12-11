@@ -58,9 +58,9 @@ function fakeCtx() {
   return { ctx, state }
 }
 
-test('版本与提示段：9.1.0、≤216 字符、注册时关闭插值', () => {
-  assert.equal(PLUGIN_VERSION, '9.1.0')
-  assert.equal(meta.version, '9.1.0')
+test('版本与提示段：10.1.0、≤216 字符、注册时关闭插值', () => {
+  assert.equal(PLUGIN_VERSION, '10.1.0')
+  assert.equal(meta.version, '10.1.0')
   assert.ok(PROMPT_SECTION.length <= 216, `提示段 ${PROMPT_SECTION.length} 字符，超过 216`)
   assert.ok(PROMPT_SECTION.length >= 60)
   const { ctx, state } = fakeCtx()
@@ -98,7 +98,7 @@ test('工具：6 个、都有 output 与 execute、参数可校验', () => {
   const planTool = state.tools.find((tool) => tool.name === 'dsh_workplan_plan')
   return planTool.execute({}, { agent: { id: 'a', session: { id: 's', header: {} } } }).then((value) => {
     assert.equal(value.ok, false)
-    assert.equal(value.error.code, 'CONFIG_INVALID')
+    assert.equal(value.error.code, 'BAD_ARGS')
   })
 })
 
@@ -111,10 +111,10 @@ test('身份判定：主代理可见 5 个、子任务只见 subtask', () => {
   assert.equal(toolAdmittedFor('dsh_workplan_subtask', child), true)
 })
 
-test('路由：只注册两条、路径与鉴权正确；GET 返回列表、POST 校验参数', async () => {
+test('路由：注册 5 条、路径与鉴权正确；GET 返回列表、POST 校验参数', async () => {
   const { ctx, state } = fakeCtx()
   apply(ctx, { storeDir: '/tmp/wp-host-test' })
-  assert.equal(state.routes.length, 2)
+  assert.equal(state.routes.length, 5)
   const plans = state.routes.find((route) => route.path === '/dsh-workplan/v9/plans')
   const control = state.routes.find((route) => route.path === '/dsh-workplan/v9/control')
   assert.equal(plans.auth, 'required')
@@ -144,7 +144,7 @@ test('路由：只注册两条、路径与鉴权正确；GET 返回列表、POST
   assert.equal(getRes.captured.statusCode, 200)
   const payload = JSON.parse(getRes.captured.body)
   assert.equal(payload.ok, true)
-  assert.equal(payload.version, '9.1.0')
+  assert.equal(payload.version, '10.0.0')
   assert.ok(Array.isArray(payload.plans))
 
   const badMethod = response()

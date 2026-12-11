@@ -1,6 +1,6 @@
-// 调度核心（9.1.0 第六次全量重写）：把计划真正跑完，并保证"没做完的绝不算完成"。
+// 调度核心（兼容层源码重写）：把计划真正跑完，并保证"没做完的绝不算完成"。
 //
-// 第六次重写的全部新增（docs/rewrite6-contract.md §5）都围绕一条纪律：
+// 这一版把"失败后的处置"钉成一条纪律：
 // "只有推理不足才升档；工具坏了换工具；证据坏了重放；钱/取消/歧义只停手问人。"
 //   1. 派活前先 preflight（exec/canary.ts）：工作目录/输入文件/产物目录不对，
 //      直接 blocked + failureClass 'tool'，一次模型调用都不花；
@@ -15,7 +15,7 @@
 //        unknown   → 安全默认停手（不自动升档）。
 //   4. failureClass / remedy 写进子任务记录，界面与日志都能解释"为什么这么处置"。
 //
-// 其余口径一律沿用（第二次至第五次重写确立，逐条保持不变）：
+// 其余口径一律沿用（逐条保持不变）：
 //   - 派活按难度档位给推理等级；uniform（自适应关闭）时统一 critical/max；
 //   - 预算不足只暂停、不降档；派活前 canAfford + reserve 在同一同步片段完成；
 //   - 终检只认 done，且必须"机器核验 + 独立评审"都通过；skipped/waiting 绝不算完成；
@@ -24,6 +24,11 @@
 //   - 每个 await 之后检查取消；取消 → 在途标 skipped、计划 paused；
 //   - 返修一次（repairs < maxRepairs），仍不过就如实 blocked 并写清缺口；
 //   - 任何异常路径都不能让占额泄漏，也不能让整批派活崩掉。
+//
+// 重写版按"一条主循环 + 几个收口函数"组织：
+//   收口（recordDone / recordBlocked / recordSkipped）→ 单次尝试（runAttempt）
+//   → 失败后的分型处置（continueAfterFailure）→ 一轮并发（runRound）
+//   → 整份计划（runPlan）。所有写状态的地方都只经过这些函数，口径不会分叉。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -67,6 +72,8 @@ import { verifyReport } from './verify.js'
 import type { VerifyContext } from './verify.js'
 import type { JudgeFn } from './judge.js'
 import type { ExecutorRunOutput, SubtaskExecutor } from './subagent.js'
+
+/* ── 一、对外类型 ─────────────────────────────────────────────────── */
 
 export interface RunSummary {
   state: PlanState
@@ -122,6 +129,7 @@ type AttemptResult =
     }
 
 type SubmittedAttempt = Extract<AttemptResult, { kind: 'submitted' }>
+type FailedAttempt = Extract<AttemptResult, { kind: 'failed' }>
 
 /** 评审阶段归一口径：取消，或带着（可能为空的）评审结论继续 */
 type JudgePhase = { cancelled: true } | { cancelled: false; judge: JudgeOutcome | null; judgeError: Failure | null }
@@ -147,7 +155,18 @@ interface FailureDirective {
   reason: string
 }
 
+/** 一轮并发派活的统计 */
+interface WaveResult {
+  reserved: number
+  budgetLimited: boolean
+}
+
+/* ── 二、常量与文案 ───────────────────────────────────────────────── */
+
 const CONCURRENCY_CAP = 8
+/** 轮数上限：子任务数 × 4 + 8，防止状态机异常时死循环空转 */
+const ROUND_BASE = 4
+const ROUND_EXTRA = 8
 /** 预算不足时唯一允许的动作：暂停问用户（绝不降档、绝不超支） */
 const BUDGET_PAUSE_NOTE = '预算不足（未降档）：请加预算、跳过或取消'
 const BUDGET_NOTE_MARK = '预算不足（未降档）'
@@ -162,6 +181,7 @@ const TOOL_RETRY_HINT = [
   '2) 只修失败的那一步，已经拿到的结论与证据可以沿用；',
   '3) 不要靠猜或编造绕过工具问题；确实绕不过去就在交卷里如实写 blocked 并说明卡点。',
 ].join('\n')
+
 const EMPTY_USAGE = {
   requests: 0,
   inputTokens: 0,
@@ -170,6 +190,7 @@ const EMPTY_USAGE = {
   cacheWriteTokens: 0,
   estimatedTokens: 0,
 } as const
+
 /** 分型/补救的中文标签：备注与界面说人话，不把枚举名直接丢给用户 */
 const FAILURE_LABEL: Readonly<Record<FailureClass, string>> = {
   reasoning: '推理不足',
@@ -188,7 +209,7 @@ const REMEDY_LABEL: Readonly<Record<Remedy, string>> = {
   stop: '停手',
 }
 
-// ——————————————————————— 小工具 ———————————————————————
+/* ── 三、小工具 ───────────────────────────────────────────────────── */
 
 function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
@@ -222,9 +243,8 @@ function adaptiveOn(deps: SchedulerDeps): boolean {
 
 /** 某一档位这次派活要用的推理等级：adaptive 关掉时统一 critical/max（复现旧行为） */
 function effortForTierAt(tier: EffortTier, deps: SchedulerDeps): ReasoningEffort {
-  const policy = effortPolicy(deps)
-  if (!adaptiveOn(deps)) return effortForTier('critical', policy)
-  return effortForTier(tier, policy)
+  if (!adaptiveOn(deps)) return effortForTier('critical', effortPolicy(deps))
+  return effortForTier(tier, effortPolicy(deps))
 }
 
 /** 计划档：子任务最终允许的最高档（旧档缺省 heavy，与 tierOf 同口径） */
@@ -269,6 +289,7 @@ function verificationContext(deps: SchedulerDeps, startedAt: number | null): Ver
   return { ...deps.verifyContext, ...(startedAt !== null ? { startedAt } : {}) }
 }
 
+/** 交卷解析失败时的占位报告：字段齐全，便于记录与界面展示 */
 function emptySubmission(): SubtaskReport {
   return {
     status: 'done',
@@ -279,6 +300,19 @@ function emptySubmission(): SubtaskReport {
     question: null,
     options: [],
   }
+}
+
+/** 缺口去空、去重，保留发现顺序 */
+function distinctGaps(raw: readonly string[]): string[] {
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const text = typeof item === 'string' ? item.trim() : ''
+    if (!text || seen.has(text)) continue
+    seen.add(text)
+    unique.push(text)
+  }
+  return unique
 }
 
 /** 处于"卡住"（自己失败 / 被取消 / 在等上游）的子任务 id：失败隔离的起点 */
@@ -312,19 +346,6 @@ function attemptGaps(result: AttemptResult): string[] {
   ]
 }
 
-/** 缺口去空、去重，保留发现顺序 */
-function distinctGaps(raw: readonly string[]): string[] {
-  const unique: string[] = []
-  const seen = new Set<string>()
-  for (const item of raw) {
-    const text = typeof item === 'string' ? item.trim() : ''
-    if (!text || seen.has(text)) continue
-    seen.add(text)
-    unique.push(text)
-  }
-  return unique
-}
-
 function directiveOf(classification: FailureClassification): FailureDirective {
   return { failureClass: classification.kind, remedy: classification.remedy, reason: classification.reason }
 }
@@ -333,10 +354,7 @@ function budgetDirective(reason: string): FailureDirective {
   return { failureClass: 'budget', remedy: 'pause', reason }
 }
 
-/**
- * 把分型写进记录：失败原因不只说"没过"，还说清是哪一类、建议怎么处置。
- * 走 plan.ts 的记录补丁（同状态也能写内容字段），枚举合法性由它兜底。
- */
+/** 把分型写进记录：失败原因不只说"没过"，还说清是哪一类、建议怎么处置 */
 function writeDirective(plan: Plan, subtask: Subtask, directive: FailureDirective): void {
   const record = plan.records[subtask.id]
   if (!record) return
@@ -368,7 +386,7 @@ function clearDirective(plan: Plan, subtask: Subtask): void {
   delete record.remedy
 }
 
-// ——————————————————————— 失败隔离：waiting 不连坐 ———————————————————————
+/* ── 四、失败隔离：waiting 不连坐 ─────────────────────────────────── */
 
 /**
  * 失败隔离：只把「依赖失败上游」的下游标 waiting（不标 blocked）。
@@ -442,7 +460,7 @@ function buildSummary(plan: Plan): RunSummary {
   }
 }
 
-// ——————————————————————— 终检 / 暂停 / 取消 ———————————————————————
+/* ── 五、终检 / 暂停 / 取消 ───────────────────────────────────────── */
 
 /**
  * 终检（唯一允许计划变 done 的口径）：
@@ -526,7 +544,20 @@ function finishAsCancelled(plan: Plan, deps: SchedulerDeps): Result<RunSummary, 
   return ok(buildSummary(plan))
 }
 
-// ——————————————————————— 旧证据重放（计划开头，整批） ———————————————————————
+/* ── 六、旧证据重放 ───────────────────────────────────────────────── */
+
+/** 把一份旧交卷原文重新解析并核验；解析不出来返回 null（重放失败按"没恢复"处理） */
+function reparseEvidence(
+  subtask: Subtask,
+  text: string,
+  deps: SchedulerDeps,
+  startedAt: number | null,
+): { report: SubtaskReport; verify: VerifyOutcome } | null {
+  const parsed = parseEvidence(text, { nonce: subtask.nonce, subtask })
+  if (!parsed.ok || !parsed.report) return null
+  const verify = verifyReport(subtask, { report: parsed.report, evidenceOk: true }, verificationContext(deps, startedAt))
+  return { report: parsed.report, verify }
+}
 
 /**
  * 旧证据重放：只对"卡住（blocked）且留有交卷原文"的子任务，用当前解析器重新解析 + 核验。
@@ -547,10 +578,9 @@ async function replayEvidence(
     const text = record.evidenceText
     if (!text || !text.trim()) continue
 
-    const parsed = parseEvidence(text, { nonce: subtask.nonce, subtask })
-    if (!parsed.ok || !parsed.report) continue
-    const report = parsed.report
-    const verify = verifyReport(subtask, { report, evidenceOk: true }, verificationContext(deps, record.startedAt))
+    const parsed = reparseEvidence(subtask, text, deps, record.startedAt)
+    if (!parsed) continue
+    const { report, verify } = parsed
 
     if (!verify.passed) {
       // 重放没通过：把最新核验结论写回（不迁移状态），界面能看到真实缺口
@@ -597,18 +627,17 @@ async function replayEvidence(
 /**
  * 单个子任务的"已交证据重放"（本次尝试内，不重跑子代理、不重调评审）：
  * 只重新解析 evidenceText 并核验；已有通过的评审结论才算恢复。
- * 正常情况下这是幂等的（同样的证据、同样的解析器），真正能翻案的是 runPlan 开头的整批重放；
- * 这里保留它是为了契约口径统一：证据类失败先走重放，而不是立刻重跑模型。
+ * 这是幂等操作，真正能翻案的是 runPlan 开头的整批重放；
+ * 保留它是为了契约口径统一：证据类失败先走重放，而不是立刻重跑模型。
  */
 function replayCurrentEvidence(plan: Plan, subtask: Subtask, deps: SchedulerDeps): boolean {
   const record = plan.records[subtask.id]
   if (!record) return false
   const text = record.evidenceText
   if (!text || !text.trim()) return false
-  const parsed = parseEvidence(text, { nonce: subtask.nonce, subtask })
-  if (!parsed.ok || !parsed.report) return false
-  const verify = verifyReport(subtask, { report: parsed.report, evidenceOk: true }, verificationContext(deps, record.startedAt))
-  if (!verify.passed) return false
+
+  const parsed = reparseEvidence(subtask, text, deps, record.startedAt)
+  if (!parsed || !parsed.verify.passed) return false
   const judge = record.judge
   if (!judge?.passed) return false
 
@@ -616,7 +645,7 @@ function replayCurrentEvidence(plan: Plan, subtask: Subtask, deps: SchedulerDeps
     finishedAt: Date.now(),
     childId: null,
     report: parsed.report,
-    verify,
+    verify: parsed.verify,
     judge,
     failure: null,
   })
@@ -628,7 +657,7 @@ function replayCurrentEvidence(plan: Plan, subtask: Subtask, deps: SchedulerDeps
   return true
 }
 
-// ——————————————————————— 一次尝试：体检 → 派活 → 结算 → 核验 → 评审 ———————————————————————
+/* ── 七、一次尝试：体检 → 派活 → 结算 → 核验 → 评审 ─────────────── */
 
 /** 进入一次尝试：刷新 startedAt（只读核验靠它），并推进到 running */
 function enterAttempt(plan: Plan, subtask: Subtask, deps: SchedulerDeps): Result<void, Failure> {
@@ -835,7 +864,7 @@ async function runAttempt(
   }
 }
 
-// ——————————————————————— 失败分型：决定"这次该怎么救" ———————————————————————
+/* ── 八、失败分型 → 处置 ──────────────────────────────────────────── */
 
 /**
  * 这次失败有没有"质量缺口"证据。两个信号满足任意一个即可：
@@ -888,7 +917,7 @@ function effectiveClassification(
 }
 
 /**
- * 是否允许升档（口径沿用第五次重写，只多了"分型必须是 reasoning"这一道闸）：
+ * 是否允许升档：
  *   - 这次失败必须有质量缺口（核验缺口 或 评审 <80），没有就不升；
  *   - 从未升过档（escalations<1）；
  *   - 档位来源必须是显式定档（rule/model/manual/escalated/economy）；
@@ -915,13 +944,7 @@ function escalationAllowed(
   return escalateTier(fromTier) !== null
 }
 
-/**
- * 升一档并额外重试一次（只在 reasoning 分型下调用）。
- *   - skipped：本次不满足升档条件，调用方继续走返修/blocked 原流程；
- *   - closed：已经收口（done/blocked/paused/skipped），调用方直接返回；
- *   - failed：升档重试也没过，返回它的核验/评审结论，调用方可以继续返修。
- * 升档重试本身不是"返修"，不增加 repairs 计数；状态机借 repairing→running 承载这一次额外尝试。
- */
+/** 升档并额外重试一次（只在 reasoning 分型下调用） */
 async function escalateOnce(
   plan: Plan,
   subtask: Subtask,
@@ -934,8 +957,7 @@ async function escalateOnce(
   if (!escalationAllowed(plan, subtask, deps, signals, fromTier)) return { kind: 'skipped' }
   const record = plan.records[subtask.id]
   if (!record) return { kind: 'skipped' }
-  const from = fromTier
-  const next = escalateTier(from)
+  const next = escalateTier(fromTier)
   if (!next) return { kind: 'skipped' }
 
   // 升档重试需要额外预算：预算不足只暂停问用户，绝不降档、绝不超支
@@ -961,11 +983,11 @@ async function escalateOnce(
     typeof subtask.effortReason === 'string' && subtask.effortReason.trim()
       ? subtask.effortReason.trim()
       : '（未记录定档理由）'
-  subtask.effortReason = `${reason}；未通过后自动升档：${from} → ${next}（质量优先）`
+  subtask.effortReason = `${reason}；未通过后自动升档：${fromTier} → ${next}（质量优先）`
   record.escalations = (record.escalations ?? 0) + 1
   pushNote(
     plan,
-    `${subtask.id} 未通过（${signals.slice(0, 2).join('；')}）：难度档 ${from} → ${next}（推理等级 ${effortForTier(from, policy)} → ${effortForTier(next, policy)}），额外重试一次`,
+    `${subtask.id} 未通过（${signals.slice(0, 2).join('；')}）：难度档 ${fromTier} → ${next}（推理等级 ${effortForTier(fromTier, policy)} → ${effortForTier(next, policy)}），额外重试一次`,
   )
 
   // 状态机只能 judging → repairing → running：用 repairing 作为"这次额外重试"的载体（不增加 repairs 计数）
@@ -1087,7 +1109,7 @@ async function retryToolOnce(
   }
 }
 
-// ——————————————————————— 结论落账 ———————————————————————
+/* ── 九、结论落账：done / blocked / skipped ──────────────────────── */
 
 function failureOfVerdict(
   subtask: Subtask,
@@ -1201,7 +1223,7 @@ function safelyBlock(
   }
 }
 
-// ——————————————————————— 任务书 ———————————————————————
+/* ── 十、任务书 ───────────────────────────────────────────────────── */
 
 function fallbackBrief(subtask: Subtask): string {
   const acceptance = subtask.acceptance.map((item) => `${item.id}: ${item.text}`).join('\n') || '（没有验收项）'
@@ -1241,12 +1263,11 @@ function briefForAttempt(plan: Plan, deps: SchedulerDeps, subtask: Subtask, gaps
   return gaps.length > 0 ? buildRepairBrief(base, gaps) : base
 }
 
-// ——————————————————————— 单个子任务的完整处理 ———————————————————————
+/* ── 十一、单个子任务的完整处理 ──────────────────────────────────── */
 
 /**
  * 初次尝试之后仍没过：先按分型决定第一步（升档 / 同档换工具 / 重放证据 / 停手），
  * 再走原有返修；两条路都走不通就如实 blocked。
- * （调用方的 try/catch 仍然兜住这里的异常，口径与"整段流程包在 try 里"一致。）
  */
 async function continueAfterFailure(
   plan: Plan,
@@ -1286,7 +1307,15 @@ async function continueAfterFailure(
   // 需求歧义：停手请用户澄清，不猜着做、也不升档
   if (directive.failureClass === 'ambiguity') {
     pushNote(plan, `${subtask.id} 需要用户澄清后才能继续：${directive.reason}`)
-    recordBlocked(plan, subtask, deps, failureOfVerdict(subtask, first.verify, first.judge, first.judgeError, '需求歧义'), gaps, '', directive)
+    recordBlocked(
+      plan,
+      subtask,
+      deps,
+      failureOfVerdict(subtask, first.verify, first.judge, first.judgeError, '需求歧义'),
+      gaps,
+      '',
+      directive,
+    )
     return
   }
   // 拿不准：安全默认停手（不自动升档，也不额外烧钱）
@@ -1508,12 +1537,7 @@ async function continueAfterFailure(
 }
 
 /** 首次尝试失败（没交卷 / 体检没过）的落账：分型、blocked、预算类再暂停 */
-function recordFailedAttempt(
-  plan: Plan,
-  subtask: Subtask,
-  deps: SchedulerDeps,
-  result: Extract<AttemptResult, { kind: 'failed' }>,
-): void {
+function recordFailedAttempt(plan: Plan, subtask: Subtask, deps: SchedulerDeps, result: FailedAttempt): void {
   const directive = result.directive ?? directiveOf(classifyFailure({ failure: result.failure }))
   recordBlocked(plan, subtask, deps, result.failure, [], '', directive)
   if (directive.failureClass === 'budget') suspendForBudget(plan, deps)
@@ -1562,7 +1586,7 @@ async function runOneSubtask(
   }
 }
 
-// ——————————————————————— 并发一轮 ———————————————————————
+/* ── 十二、并发一轮 ───────────────────────────────────────────────── */
 
 /**
  * 跑一轮：先放回可恢复的 waiting、重算就绪，然后在同一个同步片段里"查额 + 占额"。
@@ -1573,7 +1597,7 @@ async function runRound(
   deps: SchedulerDeps,
   signal: AbortSignal | undefined,
   concurrency: number,
-): Promise<{ reserved: number; budgetLimited: boolean }> {
+): Promise<WaveResult> {
   resumeWaiting(plan)
   refreshReady(plan)
   const ready = readySubtasks(plan.subtasks, plan.records)
@@ -1613,7 +1637,32 @@ async function runRound(
   return { reserved: slots.length, budgetLimited }
 }
 
-// ——————————————————————— 跑完整份计划 ———————————————————————
+/* ── 十三、跑完整份计划 ───────────────────────────────────────────── */
+
+/** 开跑前的状态闸门：返回 null 表示可以继续，否则返回该直接交回的失败 */
+function gateBeforeRun(plan: Plan): Failure | null {
+  if (plan.state === 'cancelled') {
+    return failure('PLAN_STATE_INVALID', `计划 ${plan.planId} 已取消，不能再执行`)
+  }
+  if (plan.subtasks.length === 0) return failure('PLAN_STATE_INVALID', '计划没有子任务，无法执行')
+  if (plan.state === 'draft' || plan.state === 'awaiting-confirm') {
+    return failure(
+      'PLAN_NOT_READY',
+      plan.state === 'draft' ? '计划还是草稿，不能直接执行' : '计划还在等待用户确认，不能直接执行',
+    )
+  }
+  return null
+}
+
+/** 收尾时把"谁在等、谁自己失败"写成一句人话 */
+function blockedNote(plan: Plan, final: FinalizeResult): string {
+  const { blocked: blockedIds, waiting: waitingIds } = stuckLists(plan)
+  const parts: string[] = []
+  if (blockedIds.length > 0) parts.push(`自身失败：${blockedIds.join('、')}`)
+  if (waitingIds.length > 0) parts.push(`在等上游：${waitingIds.join('、')}`)
+  if (parts.length === 0) parts.push(`终检未通过：${final.reasons.slice(0, 4).join('；')}`)
+  return `执行结束但没有全部完成（${parts.join('；')}）`
+}
 
 /**
  * 跑完整份计划。
@@ -1628,17 +1677,9 @@ export async function runPlan(
 ): Promise<Result<RunSummary, Failure>> {
   const signal = options.signal ?? deps.signal
 
-  if (plan.state === 'cancelled') return fail(failure('PLAN_STATE_INVALID', `计划 ${plan.planId} 已取消，不能再执行`))
   if (plan.state === 'done') return ok(buildSummary(plan))
-  if (plan.subtasks.length === 0) return fail(failure('PLAN_STATE_INVALID', '计划没有子任务，无法执行'))
-  if (plan.state === 'draft' || plan.state === 'awaiting-confirm') {
-    return fail(
-      failure(
-        'PLAN_NOT_READY',
-        plan.state === 'draft' ? '计划还是草稿，不能直接执行' : '计划还在等待用户确认，不能直接执行',
-      ),
-    )
-  }
+  const gated = gateBeforeRun(plan)
+  if (gated) return fail(gated)
 
   if (isAborted(signal)) {
     // 还没开跑就取消：也按"取消 → 暂停"收口（先合法进入 running，再暂停，状态机不跳步）
@@ -1670,7 +1711,7 @@ export async function runPlan(
 
   // 3) 主循环：并发派活（同步占额 → await → 结算 → 失败隔离）
   const concurrency = Math.max(1, Math.min(CONCURRENCY_CAP, Math.floor(deps.concurrency || 1)))
-  const roundLimit = plan.subtasks.length * 4 + 8
+  const roundLimit = plan.subtasks.length * ROUND_BASE + ROUND_EXTRA
   let rounds = 0
   let budgetLimited = false
 
@@ -1711,12 +1752,7 @@ export async function runPlan(
     return ok(buildSummary(plan))
   }
 
-  const { blocked: blockedIds, waiting: waitingIds } = stuckLists(plan)
-  const parts: string[] = []
-  if (blockedIds.length > 0) parts.push(`自身失败：${blockedIds.join('、')}`)
-  if (waitingIds.length > 0) parts.push(`在等上游：${waitingIds.join('、')}`)
-  if (parts.length === 0) parts.push(`终检未通过：${final.reasons.slice(0, 4).join('；')}`)
-  const note = `执行结束但没有全部完成（${parts.join('；')}）`
+  const note = blockedNote(plan, final)
   const moved = setPlanState(plan, 'blocked', note)
   if (!moved.ok) pushNote(plan, `计划状态未能置为 blocked：${moved.error.message}`)
   savePlan(plan, deps)

@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "9.1.0",
-  "description": "TypeScript rewrite (9.1.0): source-tagged triggering, model-generated clarifying questions, model-first decomposition, nonce-bound evidence, strict state machine, honest verification, and token budgets.",
+  "version": "10.1.0",
+  "description": "Auto-split complex tasks, per-task reasoning, token-saving, auto-run.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -71,10 +71,13 @@
     "clean": "rm -rf dist dist-tests",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check-layers.mjs && node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test --test-reporter=spec tests/v91-*.test.mjs",
+    "test": "npm run build && npm run test:legacy && npm run test:v10",
     "verify": "npm run check && npm test",
     "verify:live-catalog": "npm run build && node scripts/verify-live-catalog.mjs",
-    "preview": "node scripts/render-preview.ts --emit"
+    "preview": "node scripts/render-preview.ts --emit",
+    "build:v10": "node scripts/build-v10.mjs",
+    "test:v10": "npm run build:v10 && node --test --test-reporter=spec tests/v10-*.test.mjs tests/v101-*.test.mjs",
+    "test:legacy": "node --test --test-reporter=spec tests/v91-*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

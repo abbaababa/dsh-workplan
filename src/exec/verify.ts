@@ -1,4 +1,4 @@
-// 机器核验（9.1.0 第六次全量重写；核验口径与第二至第五次完全一致，只重排实现与注释）。
+// 机器核验（兼容层源码重写；核验口径、缺口文案与对外契约不变）。
 //
 // 一句话口径：只认"可复核的事实"，不认子代理的自述。逐条落地为八条判据：
 //   1. 证据块不合规（暗号错 / 回显模板 / 缺 status）→ 直接不通过；
@@ -14,6 +14,9 @@
 //
 // 为什么不用 shell：spawnSync 不经过 shell，引号、空格、中文文件名都按字节传参；
 // 同时显式拒绝 `; | & > <`、反引号、`$`、`{ } [ ] ( )` 与换行，杜绝任何展开。
+//
+// 重写版把"分词、白名单、真跑、磁盘事实、产物审计、命令审计"拆成六段纯函数流水线，
+// 每段只回答一件事；判定顺序与文案保持原样，因为测试与界面都按这些可读原因展示结论。
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -48,7 +51,7 @@ export interface CommandTokens {
   args: string[]
 }
 
-// ——————————————————————— 阈值 ———————————————————————
+/* ── 一、阈值 ─────────────────────────────────────────────────────── */
 
 /** 单条命令默认超时 */
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000
@@ -72,7 +75,7 @@ const PATH_HINT = /[\\/]|\.[A-Za-z0-9]{1,8}$/
 /** 探测类命令：非 0 退出可能正是结论（文件不存在/无匹配），不能当失败 */
 const PROBE_COMMAND = /^(?:test|if|find|grep|ls|stat|wc|shasum|sha256sum|git\s+(?:status|diff|log)|python3?\s+-c)\b/i
 
-// ——————————————————————— 磁盘事实 ———————————————————————
+/* ── 二、磁盘事实 ─────────────────────────────────────────────────── */
 
 /** 磁盘上"这一个路径"到底是目录、普通文件、别的东西，还是根本不存在 */
 type DiskFact =
@@ -128,7 +131,21 @@ function underPluginData(target: string, ignorePaths: readonly string[] | undefi
   return false
 }
 
-// ——————————————————————— 命令分词 ———————————————————————
+/* ── 三、命令分词：不经过 shell ───────────────────────────────────── */
+
+/** 把当前缓冲落成一条参数；空参数（例如 ""）也要如实保留 */
+interface TokenBuffer {
+  tokens: string[]
+  buffer: string
+  /** 当前缓冲是否"有效"（引号内即使是空串也算一条参数） */
+  open: boolean
+}
+
+function pushToken(buffer: TokenBuffer): void {
+  buffer.tokens.push(buffer.buffer)
+  buffer.buffer = ''
+  buffer.open = false
+}
 
 /**
  * 自己分词（不经过 shell）：支持 `"…"`、`'…'` 与反斜杠转义，
@@ -142,17 +159,8 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
   if (text.length === 0) return null
   if (/[\n\r]/.test(text)) return null
 
-  const tokens: string[] = []
-  let buffer = ''
-  let open = false
+  const buffer: TokenBuffer = { tokens: [], buffer: '', open: false }
   let quote: '"' | "'" | null = null
-
-  /** 把当前缓冲落成一条参数；空参数（例如 ""）也要如实保留 */
-  const flush = (): void => {
-    tokens.push(buffer)
-    buffer = ''
-    open = false
-  }
 
   for (let index = 0; index < text.length; index += 1) {
     const char = text.charAt(index)
@@ -165,44 +173,44 @@ export function tokenizeCommand(cmd: string): CommandTokens | null {
       }
       if (char === '\\' && quote === '"' && index + 1 < text.length) {
         index += 1
-        buffer += text.charAt(index)
-        open = true
+        buffer.buffer += text.charAt(index)
+        buffer.open = true
         continue
       }
       if (SHELL_META.test(char)) return null
-      buffer += char
-      open = true
+      buffer.buffer += char
+      buffer.open = true
       continue
     }
 
     if (char === '"' || char === "'") {
       quote = char
-      open = true
+      buffer.open = true
       continue
     }
     if (/\s/.test(char)) {
-      if (open) flush()
+      if (buffer.open) pushToken(buffer)
       continue
     }
     if (char === '\\' && index + 1 < text.length) {
       index += 1
-      buffer += text.charAt(index)
-      open = true
+      buffer.buffer += text.charAt(index)
+      buffer.open = true
       continue
     }
     if (SHELL_META.test(char)) return null
-    buffer += char
-    open = true
+    buffer.buffer += char
+    buffer.open = true
   }
 
   if (quote !== null) return null
-  if (open) tokens.push(buffer)
-  const bin = tokens[0]
+  if (buffer.open) buffer.tokens.push(buffer.buffer)
+  const bin = buffer.tokens[0]
   if (!bin) return null
-  return { bin, args: tokens.slice(1) }
+  return { bin, args: buffer.tokens.slice(1) }
 }
 
-// ——————————————————————— 安全允许清单 ———————————————————————
+/* ── 四、安全允许清单：只允许只读 / 测试 / 构建类命令 ─────────────── */
 
 const NPM_SCRIPTS: ReadonlySet<string> = new Set(['test', 'check', 'build', 'lint'])
 const GIT_READONLY: ReadonlySet<string> = new Set(['status', 'diff', 'log'])
@@ -233,22 +241,25 @@ function npxAllowed(args: readonly string[]): boolean {
   return args.slice(1).every((arg) => TSC_FLAG.test(arg))
 }
 
-/**
- * 允许清单：程序名 → 该程序的参数校验。
- * 条目只加"只读 / 测试 / 构建"类；表里没有的程序一律不开。
- */
-const COMMAND_RULES: ReadonlyMap<string, (args: readonly string[]) => boolean> = buildCommandRules()
+/** 每条规则只回答"这个程序的这组参数允不允许跑" */
+interface CommandRule {
+  bin: string
+  allowed(args: readonly string[]): boolean
+}
 
-function buildCommandRules(): Map<string, (args: readonly string[]) => boolean> {
-  const rules = new Map<string, (args: readonly string[]) => boolean>()
-  rules.set('npm', npmAllowed)
-  rules.set('node', nodeAllowed)
-  rules.set('npx', npxAllowed)
-  // pytest 本体只做测试：参数交给 pytest 自己解析
-  rules.set('pytest', () => true)
-  rules.set('python3', (args) => args[0] === '-m' && args[1] === 'pytest')
-  rules.set('git', (args) => args[0] !== undefined && GIT_READONLY.has(args[0]))
-  for (const bin of READONLY_BINS) rules.set(bin, () => true)
+const COMMAND_RULES: readonly CommandRule[] = buildRules()
+
+function buildRules(): CommandRule[] {
+  const rules: CommandRule[] = [
+    { bin: 'npm', allowed: npmAllowed },
+    { bin: 'node', allowed: nodeAllowed },
+    { bin: 'npx', allowed: npxAllowed },
+    // pytest 本体只做测试：参数交给 pytest 自己解析
+    { bin: 'pytest', allowed: () => true },
+    { bin: 'python3', allowed: (args) => args[0] === '-m' && args[1] === 'pytest' },
+    { bin: 'git', allowed: (args) => args[0] !== undefined && GIT_READONLY.has(args[0]) },
+  ]
+  for (const bin of READONLY_BINS) rules.push({ bin, allowed: () => true })
   return rules
 }
 
@@ -260,11 +271,11 @@ function buildCommandRules(): Map<string, (args: readonly string[]) => boolean> 
 export function commandAllowed(cmd: string): boolean {
   const parsed = tokenizeCommand(cmd)
   if (!parsed) return false
-  const rule = COMMAND_RULES.get(parsed.bin)
-  return rule ? rule(parsed.args) === true : false
+  const rule = COMMAND_RULES.find((item) => item.bin === parsed.bin)
+  return rule ? rule.allowed(parsed.args) === true : false
 }
 
-// ——————————————————————— 真实执行 ———————————————————————
+/* ── 五、真实执行 ─────────────────────────────────────────────────── */
 
 /** 真实退出码归一：命令不存在 127、无执行权限 126、超时/被信号杀 124、其余异常 1 */
 function exitCodeOf(result: ReturnType<typeof spawnSync>): number {
@@ -328,7 +339,7 @@ export function runCommand(
   }
 }
 
-// ——————————————————————— 产物核验 ———————————————————————
+/* ── 六、产物核验 ─────────────────────────────────────────────────── */
 
 /**
  * 主产物：像路径才查；不存在、空文件、不是普通文件都算缺口（目录存在即通过）。
@@ -417,7 +428,7 @@ function auditArtifacts(subtask: Subtask, report: SubtaskReport, ctx: VerifyCont
   }
 }
 
-// ——————————————————————— 命令证据 ———————————————————————
+/* ── 七、命令证据 ─────────────────────────────────────────────────── */
 
 /** 真实执行声明里的命令；真实结果写回交卷，评审与看板看到的都是"真跑"结果 */
 function executeDeclaredCommands(report: SubtaskReport, ctx: VerifyContext): CommandProof[] {
@@ -440,6 +451,7 @@ function executeDeclaredCommands(report: SubtaskReport, ctx: VerifyContext): Com
     )
   }
 
+  // 原地写回：调用方拿到的报告与评审看到的是同一份"真跑/自报"事实
   for (let index = 0; index < proofs.length; index += 1) {
     const proof = proofs[index]
     if (proof) report.commands[index] = proof
@@ -462,6 +474,7 @@ function auditCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], g
     }
     return
   }
+
   for (const proof of proofs) {
     if (proof.exit === null || proof.exit === 0) continue
     if (looksLikeProbe(proof.cmd)) continue // 探测类：非 0 本身是证据（例如文件不存在）
@@ -469,7 +482,7 @@ function auditCommandProofs(subtask: Subtask, proofs: readonly CommandProof[], g
   }
 }
 
-// ——————————————————————— 入口 ———————————————————————
+/* ── 八、入口 ─────────────────────────────────────────────────────── */
 
 /** 去掉空串、去重：界面与提示词里每一行都必须是"具体缺口" */
 function normalizeGaps(raw: readonly string[]): string[] {

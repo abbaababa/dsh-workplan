@@ -1,135 +1,163 @@
-// 模型结构化输出解析层（9.1.0 第六次全量重写）。
+// 模型结构化输出解析层（兼容层源码重写；对外契约不变）。
 //
-// 模型给出的"JSON"常常混着解释、示例和代码围栏，正文后还可能跟一段引用。
-// 这一层只回答一个问题：**哪一段是答案**。规则只有三条：
-//   1. 全文里挑"最后一个、类型匹配、能完整解析"的 JSON——示例通常在前，答案在后；
-//   2. 类型只能精确匹配：字符串不冒充数字、对象不冒充数组、半截 JSON 不冒充成功；
-//   3. 解析失败给 null / 空集合，绝不拼出半个对象交给上层。
+// 这层的唯一职责：从一段"混着解释、示例、代码围栏"的模型正文里，认出**哪一段才是答案**。
+// 三条规则：
+//   1) 取"最后一个、类型匹配、能完整解析"的 JSON —— 示例一般在前，答案在后；
+//   2) 类型精确匹配：对象不冒充数组、数组不冒充对象、半截 JSON 不冒充成功；
+//   3) 解析不出来就返回 null / 空集合，绝不拼半个对象交给上层。
 //
-// 与 core/text.ts 的 extractJson 分开实现的原因没变：那边只找"最后一个任意 JSON"，
-// 这里必须分别锁定"最后一个对象"和"最后一个数组"；否则答案后面跟一个数组，
-// 就会把前面合法的对象整份顶掉。扫描器按字符前进，字符串内部的括号整体跳过。
+// 与 core/text.ts 的 extractJson 分工不同：那边只找"最后一个任意 JSON"，
+// 这边要分别锁定"最后一个对象"和"最后一个数组"，否则答案后面跟一个数组，
+// 会把前面合法的对象整份顶掉。
+//
+// 实现要点（重写版）：
+//   - 先把不可见字符与最外层代码围栏剥掉，再逐字符扫描；
+//   - 扫描时只把 `{`/`[` 当作候选起点，用"引号感知 + 深度计数"找配对闭括号；
+//   - 候选落在已选中答案的内部就跳过（那只是同一段答案的碎片）；
+//   - 解析失败的片段只当噪声，继续往后找，绝不因此放弃后面的真答案。
 
 export type JsonRecord = Record<string, unknown>
 
 /** 解析前统一抹掉的不可见字符：BOM、零宽空格、零宽连接符等 */
 const INVISIBLE = /[\u0000\u200b-\u200d\ufeff]/g
 
-/** 整段代码围栏：```json ... ```；只剥最外层的一对，内部结构交给扫描器 */
+/** 整段代码围栏：```json … ```；只剥最外层的一对，内部结构交给扫描器 */
 const WHOLE_FENCE = /^```(?:[a-zA-Z0-9_-]+)?\s*\n([\s\S]*?)\n?```\s*$/
 
-/** 单个字符串的默认上限；超长按上限截断（确定，不随机） */
+/** 单个字符串默认上限；超长按上限截断（确定，不随机） */
 const STRING_LIMIT = 2_000
 /** 数组默认取前多少项 */
 const ITEMS_LIMIT = 20
-/** 数组内单个字符串的默认上限 */
+/** 数组内单个字符串默认上限 */
 const ITEM_LIMIT = 200
+/** 括号配对扫描的初值：深度从 1 开始（起点本身算一层） */
+const INITIAL_DEPTH = 1
+
+/* ── 一、清洗：去不可见字符与整段围栏 ─────────────────────────────── */
 
 /** 去掉整段围栏；不是"整段围栏"就原样返回，不做猜测式清理 */
-function stripFence(text: string): string {
+function stripWholeFence(text: string): string {
   const trimmed = text.trim()
   const fenced = WHOLE_FENCE.exec(trimmed)
   return fenced?.[1]?.trim() ?? trimmed
 }
 
-/**
- * 从 start 的 `{`/`[` 出发找配对的收尾下标（start 指向开括号）。
- * 字符串里的括号与转义引号必须整体跳过，否则 `{"a":"}"}` 会被提前截断。
- */
-function closingIndexOf(source: string, start: number): number | null {
-  const opener = source.charAt(start)
-  if (opener !== '{' && opener !== '[') return null
-  const closer = opener === '{' ? '}' : ']'
-  let depth = 1
-  let quoted = false
-  let escaping = false
-  for (let index = start + 1; index < source.length; index += 1) {
-    const char = source.charAt(index)
-    if (quoted) {
-      if (escaping) escaping = false
-      else if (char === '\\') escaping = true
-      else if (char === '"') quoted = false
-      continue
-    }
-    if (char === '"') quoted = true
-    else if (char === opener) depth += 1
-    else if (char === closer) {
-      depth -= 1
-      if (depth === 0) return index
-    }
-  }
-  return null
+/** 非字符串输入按空串处理：调用方可能来自旧版本/外部脚本 */
+function cleanSource(text: unknown): string {
+  if (typeof text !== 'string' || text.length === 0) return ''
+  return stripWholeFence(text.replace(INVISIBLE, ''))
 }
 
-/** 从 from 起找下一个候选开括号；找不到返回 -1（其它字符整段跳过） */
-function nextOpener(source: string, from: number): number {
-  for (let index = from; index < source.length; index += 1) {
-    const char = source.charAt(index)
-    if (char === '{' || char === '[') return index
+/* ── 二、配对闭括号：字符串里的括号不算结构 ───────────────────────── */
+
+/**
+ * 从 start（指向 `{` 或 `[`）出发，返回配对闭括号的下标；找不到返回 -1。
+ * 字符串内部的括号与转义引号必须整体跳过，否则 `{"a":"}"}` 会被提前截断。
+ */
+function matchingEnd(source: string, start: number): number {
+  const opener = source.charAt(start)
+  if (opener !== '{' && opener !== '[') return -1
+  const closer = opener === '{' ? '}' : ']'
+  let depth = INITIAL_DEPTH
+  let inString = false
+  let escaped = false
+
+  for (let cursor = start + 1; cursor < source.length; cursor += 1) {
+    const char = source.charAt(cursor)
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      continue
+    }
+    if (char === opener) {
+      depth += 1
+      continue
+    }
+    if (char === closer) {
+      depth -= 1
+      if (depth === 0) return cursor
+    }
   }
   return -1
 }
 
-interface Candidate {
+/* ── 三、扫描：取最后一个被认可的可解析候选 ───────────────────────── */
+
+/** 已选中的候选：起止下标与解析后的值 */
+interface Selected {
   start: number
   end: number
   value: unknown
 }
 
-/**
- * 全文扫描，返回"最后一个被 accept 认可的完整 JSON"。
- *
- * 两个必须同时成立的细节：
- *   - 内层不算：命中外层候选后，落在它内部的起点直接跳过，内层对象不能顶替答案；
- *   - 脏片段不算：解析失败的片段只是噪声，继续往后找，不能因此放弃后面的真答案。
- */
-function lastAccepted(text: string, accept: (value: unknown) => boolean): unknown {
-  if (typeof text !== 'string' || text.length === 0) return null
-  const source = stripFence(text.replace(INVISIBLE, ''))
-  let chosen: Candidate | null = null
-  let cursor = nextOpener(source, 0)
-  while (cursor !== -1) {
-    const end = closingIndexOf(source, cursor)
-    if (end === null) {
-      cursor = nextOpener(source, cursor + 1)
-      continue
-    }
-    if (chosen !== null && cursor > chosen.start && end <= chosen.end) {
-      cursor = nextOpener(source, cursor + 1)
-      continue
-    }
-    let value: unknown
-    try {
-      value = JSON.parse(source.slice(cursor, end + 1)) as unknown
-    } catch {
-      cursor = nextOpener(source, cursor + 1)
-      continue
-    }
-    if (accept(value)) chosen = { start: cursor, end, value }
-    cursor = nextOpener(source, cursor + 1)
+/** 解析一段候选文本；失败返回"没有值"而不是抛出去 */
+function parseCandidate(text: string): { ok: boolean; value: unknown } {
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown }
+  } catch {
+    return { ok: false, value: null }
   }
+}
+
+/**
+ * 逐字符扫描，返回"最后一个被 accept 认可、且不在已选答案内部"的解析结果。
+ *
+ * 为什么不跳过候选内部：模型可能先吐一个坏对象，再在里面/后面吐一个合法答案，
+ * 逐个开括号试解析才能把"坏片段里的好答案"捞出来；代价只是文本长度级的开销。
+ */
+function lastAccepted(source: string, accept: (value: unknown) => boolean): unknown {
+  if (source.length === 0) return null
+  let chosen: Selected | null = null
+
+  for (let cursor = 0; cursor < source.length; cursor += 1) {
+    const char = source.charAt(cursor)
+    if (char !== '{' && char !== '[') continue
+
+    const end = matchingEnd(source, cursor)
+    if (end < 0) continue
+
+    // 内层不算：命中外层候选后，落在它内部的起点只是同一段答案的碎片
+    if (chosen !== null && cursor > chosen.start && end <= chosen.end) continue
+
+    const parsed = parseCandidate(source.slice(cursor, end + 1))
+    if (!parsed.ok || !accept(parsed.value)) continue
+    chosen = { start: cursor, end, value: parsed.value }
+  }
+
   return chosen === null ? null : chosen.value
 }
 
 /** 对象判定：非 null、非数组的 object */
-function looksLikeObject(value: unknown): boolean {
+function isJsonObject(value: unknown): boolean {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-/** 解析成对象：最后一个合法 JSON 若是数组/标量，返回 null（不硬凑） */
+/** 数组判定：真正的数组（null 不算） */
+function isJsonArray(value: unknown): boolean {
+  return Array.isArray(value)
+}
+
+/** 解析成对象：最后一个合法 JSON 若不是对象，返回 null（不硬凑） */
 export function parseJsonObject(text: string): JsonRecord | null {
-  const value = lastAccepted(text, looksLikeObject)
-  return value === null ? null : (value as JsonRecord)
+  const value = lastAccepted(cleanSource(text), isJsonObject)
+  return isJsonObject(value) ? (value as JsonRecord) : null
 }
 
 /** 解析成数组：最后一个合法 JSON 若不是数组，返回 null */
 export function parseJsonArray(text: string): unknown[] | null {
-  const value = lastAccepted(text, (candidate) => Array.isArray(candidate))
+  const value = lastAccepted(cleanSource(text), isJsonArray)
   return Array.isArray(value) ? value : null
 }
 
+/* ── 四、字段读取：类型不对就是"没有"，绝不猜 ─────────────────────── */
+
 /** 上限归一：必须是正的有限数，否则用兜底值（避免 0 或负数把结果清空） */
-function positiveLimit(value: number, fallback: number): number {
+function usableLimit(value: number, fallback: number): number {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback
 }
 
@@ -138,17 +166,16 @@ export function readString(value: unknown, maxLength = STRING_LIMIT): string | n
   if (typeof value !== 'string') return null
   const text = value.trim()
   if (!text) return null
-  const limit = positiveLimit(maxLength, STRING_LIMIT)
+  const limit = usableLimit(maxLength, STRING_LIMIT)
   return text.length <= limit ? text : text.slice(0, limit)
 }
 
 /**
- * 数字：类型不对（字符串、null、布尔、NaN、Infinity）一律给 fallback。
+ * 数字：只认真正的有限 number；字符串、null、布尔、NaN、Infinity 一律给 fallback。
  * 不做"字符串转数字"的猜测：类型不对就是没有，免得把"约 80 分"当成 80。
  */
 export function readNumber(value: unknown, fallback = 0): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
-  return value
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
 /** 布尔：只认真正的 true/false，其余给 fallback */
@@ -158,11 +185,11 @@ export function readBoolean(value: unknown, fallback = false): boolean {
 
 /**
  * 字符串数组：非字符串项、空串、重复项全部丢掉（保留原有顺序）。
- * 只看前 maxItems 项：第 21 项之后即使合法也不再收，避免"跳过坏项后偷偷越界"。
+ * 只看前 maxItems 项：更后面的项即使合法也不再收，避免"跳过坏项后偷偷越界"。
  */
 export function readStringArray(value: unknown, maxItems = ITEMS_LIMIT, maxLength = ITEM_LIMIT): string[] {
   if (!Array.isArray(value)) return []
-  const limit = positiveLimit(maxItems, ITEMS_LIMIT)
+  const limit = usableLimit(maxItems, ITEMS_LIMIT)
   const upper = Math.min(value.length, limit)
   const seen = new Set<string>()
   const result: string[] = []
@@ -178,12 +205,12 @@ export function readStringArray(value: unknown, maxItems = ITEMS_LIMIT, maxLengt
 /** 对象数组：数组、标量、null 这些项一律丢掉；同样只看前 maxItems 项 */
 export function readObjectArray(value: unknown, maxItems = ITEMS_LIMIT): JsonRecord[] {
   if (!Array.isArray(value)) return []
-  const limit = positiveLimit(maxItems, ITEMS_LIMIT)
+  const limit = usableLimit(maxItems, ITEMS_LIMIT)
   const upper = Math.min(value.length, limit)
   const result: JsonRecord[] = []
   for (let index = 0; index < upper; index += 1) {
     const item = value[index]
-    if (item && typeof item === 'object' && !Array.isArray(item)) result.push(item as JsonRecord)
+    if (isJsonObject(item)) result.push(item as JsonRecord)
   }
   return result
 }
@@ -193,7 +220,10 @@ export function readEnum<T extends string>(value: unknown, allowed: readonly T[]
   if (typeof value !== 'string') return null
   const normalized = value.trim().toLowerCase()
   if (!normalized) return null
-  return allowed.find((candidate) => candidate.toLowerCase() === normalized) ?? null
+  for (const candidate of allowed) {
+    if (candidate.toLowerCase() === normalized) return candidate
+  }
+  return null
 }
 
 /** 从多个候选键里取第一个非空字符串（兼容模型换字段名的习惯） */

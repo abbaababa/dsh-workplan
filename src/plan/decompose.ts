@@ -1,4 +1,4 @@
-// 任务拆解（9.1.0 第六次全量重写：拆解顺手投"模型票"）。
+// 任务拆解（兼容层源码重写：本地零模型路径 + 模型输出规范化 + 覆盖对账）。
 //
 // 四条路径，按"先省钱、后智能"排：
 //   ① explicit —— 用户自己给了编号清单：零模型调用，直接拆；
@@ -9,25 +9,19 @@
 // 本模块只回答"拆成几个、每个干什么"。定档（light/heavy/critical）仍由 service 统一做，
 // 但拆解顺手多了一件事：**模型在拆解的同一次输出里给出 effortHint（难度建议）**，
 // 这里负责把这张"模型票"读出来、校验干净、写进 Subtask.effortHint。
-// 为什么放在拆解里：模型已经读完整个任务，它顺口说一句"这步是重活"几乎不额外花钱；
-// 单独再调一次模型专门定档，既慢又贵，还会多一次失败点。
 //
-// 这张票只做三件事，绝不多做：
+// 这张票只做三件事：
 //   - 缺失 → 弃权（本地清单/大纲/单任务/模板路径天然没有票，保持缺省）；
 //   - 非法（tier 不认识 / confidence 不是 0..1 的有限数）→ 弃权，绝不猜、绝不"修"成合法值；
-//   - 合法 → 原样写进 Subtask.effortHint，由 service 的共识档（规则票 + 模型票 + 风险下限）去用。
-// 换句话说：这里**不决定**最终档位，只是把模型的意见如实登记。
+//   - 合法 → 原样写进 Subtask.effortHint，由 service 的共识档去用。
 //
-// 9.0.0 的四个病根，这里从设计上根除（第五、六次重写继续保持）：
+// 历史病根与解法：
 //   1) 模型拆解被原子性检查误杀后"静默"退回模板 → 失败把原因交给调用方，
 //      调用方据此让模型自纠一次；模板兜底必须带 degradation，界面看得见。
 //   2) 依赖序号按"过滤前"的原始列表计，过滤后错位 → 先定最终顺序，建好
 //      "旧序号 → 新 id"映射再解析依赖；越界依赖直接报错，绝不猜。
 //   3) analysis 一律强制只读、交付物是文件也不许写 → 由"主产物是不是文件"决定读写。
-//   4) 超长清单/大纲静默截断丢内容 → 截断写进 notes，并由覆盖对账（coverageGaps）拦住漏项。
-//
-// 第六次重写把各条路径的"草稿工厂"整理成一组纯函数；拆解结果、提示词、失败文案、
-// 模板文字与上一版逐字一致（调用方、界面和测试都按这些文字核对）。
+//   4) 超长清单/大纲静默截断丢内容 → 截断写进 notes，并由覆盖对账拦住漏项。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -69,7 +63,7 @@ const EFFORT_TIERS = ['light', 'heavy', 'critical'] as const
 /** 一次本地拆解（清单/大纲）最多收多少项：再多就该交给模型重拆 */
 export const MAX_LOCAL_ITEMS = 12
 
-// ————————————————————— 文本小工具 —————————————————————
+/* ───────────── 一、文本小工具 ───────────── */
 
 /** 压成一行：所有空白折叠成单个空格（标题/路径比较前必须归一） */
 function flatten(text: string): string {
@@ -87,7 +81,9 @@ function oneLineText(text: string, maxChars: number): string {
 /** 保留原文的多行截断，并显式标注截断量（绝不静默丢内容） */
 function truncate(text: string, maxChars: number): string {
   const value = String(text ?? '')
-  return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…（原文较长，已截断 ${value.length - maxChars} 字符）`
+  return value.length <= maxChars
+    ? value
+    : `${value.slice(0, maxChars)}…（原文较长，已截断 ${value.length - maxChars} 字符）`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -112,7 +108,7 @@ function textListOf(value: unknown, limit: number): string[] {
   return result
 }
 
-// ————————————————————— 领域识别 —————————————————————
+/* ───────────── 二、领域识别 ───────────── */
 
 /**
  * 领域信号词：命中次数最多、且不并列，才算该领域。
@@ -159,7 +155,7 @@ export function detectTaskKind(text: string): TaskKind {
   return bestScore === 0 || tied ? 'mixed' : best
 }
 
-// ————————————————————— 路径压缩 —————————————————————
+/* ───────────── 三、路径压缩 ───────────── */
 
 /** 把标题/目标里的长路径压成文件名：给人的标题不需要一整条路径 */
 export function shortenPaths(text: string): string {
@@ -170,7 +166,7 @@ export function shortenPaths(text: string): string {
   )
 }
 
-// ————————————————————— 显式清单 —————————————————————
+/* ───────────── 四、显式清单 ───────────── */
 
 /** 编号/项目符号行："要求：1）不超过 500 字"这类约束不算步骤（还要过下面的动作/路径闸门） */
 const LIST_LINE = /^\s*(?:\d+[.、)）]|[-*•])\s+(.+)$/
@@ -194,7 +190,7 @@ export function splitExplicitList(text: string): string[] {
   return items
 }
 
-// ————————————————————— 大纲 —————————————————————
+/* ───────────── 五、大纲 ───────────── */
 
 export interface OutlineSection {
   title: string
@@ -233,19 +229,21 @@ export function splitOutline(text: string): OutlineSection[] {
   return sections.filter((section) => section.title.length > 0)
 }
 
-// ————————————————————— 产物路径与交付物 —————————————————————
+/* ───────────── 六、产物路径与交付物 ───────────── */
 
 const FILE_EXT = 'ts|tsx|js|mjs|cjs|json|md|csv|xlsx|docx|pdf|html|py|txt|yml|yaml'
 const ABS_PATH = new RegExp(`(?:^|[\\s「『（(“"'])((?:\\/[\\w.\\-]+){2,}\\/[\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;：:）)」』”"'])`, 'i')
 const REL_PATH = new RegExp(`(?:^|[\\s「『（(“"'])((?:[\\w.\\-]+\\/){1,}[\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;:：）)」』”"'])`, 'i')
-const BARE_FILE = new RegExp(`(?:^|[\\s「『（(“"'])([\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;：:）)」』”"'])`, 'i')
+const BARE_FILE = new RegExp(`(?:^|[\\s「『（(“"'])([\\w.\\-]+\\.(?:${FILE_EXT}))(?=$|[\\s，。；、,;:：）)」』”"'])`, 'i')
 const PATH_PATTERNS: readonly RegExp[] = [ABS_PATH, REL_PATH, BARE_FILE]
 
 /** 只要句子里有"产出"动作，路径才算产物；否则路径多半是"要读的输入" */
 // 写/执行/改动的通用动词（宁可多列，避免把"会写文件"误判成只读）
-const WRITE_MARK = /(写入|写到|写进|写一份|编写|撰写|改写|重写|修改|更新|修订|删除|删掉|移除|移动|复制|创建|新建|生成|制作|保存|存到|输出|导出|打印|运行|执行|跑一下|跑一遍|安装|部署|提交|上传|整理成|转成|提取|落到|放在|改到|补到|补上|追加到|合并|拆分|覆盖)/
+const WRITE_MARK =
+  /(写入|写到|写进|写一份|编写|撰写|改写|重写|修改|更新|修订|删除|删掉|移除|移动|复制|创建|新建|生成|制作|保存|存到|输出|导出|打印|运行|执行|跑一下|跑一遍|安装|部署|提交|上传|整理成|转成|提取|落到|放在|改到|补到|补上|追加到|合并|拆分|覆盖)/
 // 只读动词：只有"有只读证据且没有任何写动作"时才判只读
-const READ_VERB = /(读取|阅读|查看|查看一下|看一?下|概括|总结|列出|清单|扫描|检查|核对|分析|对比|统计|查找|搜索|检索|梳理|提炼|评审|验收|说明|介绍|解释)/
+const READ_VERB =
+  /(读取|阅读|查看|查看一下|看一?下|概括|总结|列出|清单|扫描|检查|核对|分析|对比|统计|查找|搜索|检索|梳理|提炼|评审|验收|说明|介绍|解释)/
 
 /** 只读判定：有产物文件/任何写动作 → 可写；有只读动作且无写动作 → 只读；都没有 → 保守按可写 */
 function readOnlyFor(text: string, hasOutputPath: boolean): boolean {
@@ -324,7 +322,7 @@ function draftFromLine(line: string): SubtaskDraft {
   }
 }
 
-// ————————————————————— 草稿 → 子任务 —————————————————————
+/* ───────────── 七、草稿 → 子任务 ───────────── */
 
 /** 草稿 → 子任务：id 由最终序号决定（依赖由调用方按 id 解析）；本地路径不写 effortHint */
 export function draftToSubtask(draft: SubtaskDraft, index: number, ids: readonly string[]): Subtask {
@@ -361,7 +359,7 @@ export function buildSubtasks(drafts: readonly SubtaskDraft[], text: string): Su
   })
 }
 
-// ————————————————————— 领域模板（兜底） —————————————————————
+/* ───────────── 八、领域模板（兜底） ───────────── */
 
 function cloneDrafts(drafts: readonly SubtaskDraft[]): SubtaskDraft[] {
   return drafts.map((draft) => ({
@@ -559,9 +557,10 @@ export function templateDrafts(task: string, kind: TaskKind): SubtaskDraft[] {
   return cloneDrafts(templates[kind])
 }
 
-// ————————————————————— 单任务判定 —————————————————————
+/* ───────────── 九、单任务判定 ───────────── */
 
-const HEAVY_HINT = /(项目|系统|整体|全面|所有|全部|多个|各类|全套|方案|报告|分析|复杂|研究|评估|设计|规划|梳理|改造|迁移|搭建|部署|手册|说明书)/
+const HEAVY_HINT =
+  /(项目|系统|整体|全面|所有|全部|多个|各类|全套|方案|报告|分析|复杂|研究|评估|设计|规划|梳理|改造|迁移|搭建|部署|手册|说明书)/
 const MULTI_STEP_HINT = /(首先|第一步|第二步|步骤|先.{0,12}再|然后|接着|最后|之后|再.{0,6}再)/
 
 function isSingleTask(text: string): boolean {
@@ -593,7 +592,7 @@ function singleDraft(text: string): SubtaskDraft {
   }
 }
 
-// ————————————————————— 本地拆解（零模型调用） —————————————————————
+/* ───────────── 十、本地拆解（零模型调用） ───────────── */
 
 /**
  * 本地拆解：清单 → 大纲 → 单任务 → 模板。
@@ -608,7 +607,9 @@ export function decomposeLocal(rawText: string): DecomposeResult {
   if (list.length >= 2) {
     const capped = list.slice(0, MAX_LOCAL_ITEMS)
     if (list.length > capped.length) {
-      notes.push(`清单共 ${list.length} 项，超过单次上限 ${MAX_LOCAL_ITEMS} 项，只保留前 ${capped.length} 项；剩余项必须由模型重拆或人工补`)
+      notes.push(
+        `清单共 ${list.length} 项，超过单次上限 ${MAX_LOCAL_ITEMS} 项，只保留前 ${capped.length} 项；剩余项必须由模型重拆或人工补`,
+      )
     }
     return { strategy: 'explicit', subtasks: buildSubtasks(capped.map(draftFromLine), text), notes, degradation: null }
   }
@@ -617,7 +618,9 @@ export function decomposeLocal(rawText: string): DecomposeResult {
   if (outline.length >= 2) {
     const capped = outline.slice(0, MAX_LOCAL_ITEMS)
     if (outline.length > capped.length) {
-      notes.push(`大纲共 ${outline.length} 节，超过单次上限 ${MAX_LOCAL_ITEMS} 节，只保留前 ${capped.length} 节；剩余节必须由模型重拆或人工补`)
+      notes.push(
+        `大纲共 ${outline.length} 节，超过单次上限 ${MAX_LOCAL_ITEMS} 节，只保留前 ${capped.length} 节；剩余节必须由模型重拆或人工补`,
+      )
     }
     const drafts = capped.map((section) => draftFromLine(`${section.title}：${section.body.trim() || section.title}`))
     return { strategy: 'outline', subtasks: buildSubtasks(drafts, text), notes, degradation: null }
@@ -643,7 +646,7 @@ export function needsModelPlanning(text: string, local: DecomposeResult): boolea
   return local.strategy === 'template'
 }
 
-// ————————————————————— 拆解器指令 —————————————————————
+/* ───────────── 十一、拆解器指令 ───────────── */
 
 /**
  * 拆解器指令。要点：
@@ -674,7 +677,7 @@ export function plannerPrompt(task: string, previousError?: string): string {
   return `${PLANNER_INSTRUCTION}\n\n用户任务：\n${truncate(String(task ?? ''), 4_000)}${retry}`
 }
 
-// ————————————————————— 模型输出读取 —————————————————————
+/* ───────────── 十二、模型输出读取 ───────────── */
 
 interface ModelSubtask {
   title: string
@@ -698,6 +701,7 @@ const MODEL_READ_LIMIT = 24
 const CATCH_ALL = /(所有|全部|一切|整个项目|整体全部|everything|all the)/i
 const CATCH_ALL_DELIVERABLE = /^(?:全部|所有|一切|全部内容|全部东西|everything|all|做完|完成|搞定)$/i
 
+/** 依赖序号：只认 ≥1 的整数；字符串 "T1"/"1" 也认（模型常混用） */
 function dependencyIndexOf(entry: unknown): number | null {
   if (typeof entry === 'number') return Number.isInteger(entry) && entry >= 1 ? entry : null
   if (typeof entry === 'string') {
@@ -782,7 +786,7 @@ function isCatchAllDraft(model: ModelSubtask): boolean {
   return CATCH_ALL.test(`${model.title} ${model.goal}`)
 }
 
-// ————————————————————— 模型输出规范化 —————————————————————
+/* ───────────── 十三、模型输出规范化 ───────────── */
 
 export interface NormalizedPlan {
   intent: string
@@ -806,11 +810,15 @@ export function normalizeModelPayload(payload: unknown, task: string): Result<No
     return fail(failure('DECOMPOSE_EMPTY', '模型没有给出任何可用子任务（每条至少要同时有非空的 title 与 goal）'))
   }
   if (models.length > MAX_SUBTASKS) {
-    return fail(failure('DECOMPOSE_TOO_MANY', `模型给出 ${models.length} 个子任务，超过上限 ${MAX_SUBTASKS}；请合并到 3-6 个再输出`))
+    return fail(
+      failure('DECOMPOSE_TOO_MANY', `模型给出 ${models.length} 个子任务，超过上限 ${MAX_SUBTASKS}；请合并到 3-6 个再输出`),
+    )
   }
   const catchAll = models.find((model) => isCatchAllDraft(model))
   if (catchAll) {
-    return fail(failure('DECOMPOSE_EMPTY', `"${flatten(catchAll.title)}" 是"一件事干完所有"的假拆解；必须真的拆成能分别验收的几步`))
+    return fail(
+      failure('DECOMPOSE_EMPTY', `"${flatten(catchAll.title)}" 是"一件事干完所有"的假拆解；必须真的拆成能分别验收的几步`),
+    )
   }
 
   // 旧序号（模型给的 1..N）→ 新 id（T1..TN）：先定顺序，再解析依赖
@@ -828,7 +836,9 @@ export function normalizeModelPayload(payload: unknown, task: string): Result<No
         return fail(failure('DECOMPOSE_INVALID', `依赖序号指向自己：T${index + 1} → ${dependency}`))
       }
       if (dependency < 1 || dependency > models.length) {
-        return fail(failure('DECOMPOSE_INVALID', `依赖序号越界：T${index + 1} → ${dependency}（本轮共 ${models.length} 个子任务）`))
+        return fail(
+          failure('DECOMPOSE_INVALID', `依赖序号越界：T${index + 1} → ${dependency}（本轮共 ${models.length} 个子任务）`),
+        )
       }
     }
 
@@ -881,18 +891,20 @@ export function normalizeModelPayload(payload: unknown, task: string): Result<No
   })
 }
 
-// ————————————————————— 覆盖对账 —————————————————————
-//
+/* ───────────── 十四、覆盖对账 ───────────── */
+
 // 目的：原文里"必须不超过 500 字""必须包含 3 个图表"这类硬要求，
 // 如果没落到任何子任务的主产物或验收里，就是漏项。宁可让模型自纠一次，也不出残计划。
 // 判定只用可核对的东西：数字与单位（500 字 / 3 个）、以及内容双字词（图表/格式/口径）。
 
-const REQUIREMENT_MARK = /(必须|务必|要求|不低于|不超过|至少|至多|最多|禁止|不要|不许|不能|需要包含|包含|格式|字数|口径|逐条|每条|一定要)/
+const REQUIREMENT_MARK =
+  /(必须|务必|要求|不低于|不超过|至少|至多|最多|禁止|不要|不许|不能|需要包含|包含|格式|字数|口径|逐条|每条|一定要)/
 /**
  * 只有"硬性数量/字数限制"才值得逐字核对数字。
  * 否则"写一份周报"里的"一份"会被当成"必须出现 1"，把已覆盖的计划误判成漏项。
  */
-const RIGID_FACT = /(不超过|不少于|不低于|至多|至少|最多|不得|恰好|字数|页数|条数|数量|条目|总(?:共|计)|合计|必须(?:包含|有|写|列|覆盖|给出))/
+const RIGID_FACT =
+  /(不超过|不少于|不低于|至多|至少|最多|不得|恰好|字数|页数|条数|数量|条目|总(?:共|计)|合计|必须(?:包含|有|写|列|覆盖|给出))/
 /** 纯过程性嘱咐：不是可核对的交付要求 */
 const PROCESS_ONLY = /(编造|胡编|如实|不要问|别问|不用问|不要重复问|直接做|尽快|一步一步|确认后|不要停)/
 const NUM_WITH_UNIT =
@@ -1028,9 +1040,14 @@ export function coverageGaps(task: string, subtasks: readonly Subtask[]): string
 
   const haystack = subtasks
     .map((subtask) =>
-      [subtask.title, subtask.goal, subtask.deliverable, ...subtask.acceptance.map((item) => item.text), ...subtask.inputs, ...subtask.quality].join(
-        ' ',
-      ),
+      [
+        subtask.title,
+        subtask.goal,
+        subtask.deliverable,
+        ...subtask.acceptance.map((item) => item.text),
+        ...subtask.inputs,
+        ...subtask.quality,
+      ].join(' '),
     )
     .join(' ')
   const compact = haystack.replace(/[\s，。；：、,.;:!?！？（）()]/g, '')

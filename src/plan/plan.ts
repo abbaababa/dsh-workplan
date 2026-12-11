@@ -1,18 +1,16 @@
-// 计划模型（9.1.0 第六次全量重写）：创建、状态推进、进度、摘要、序列化。
+// 计划模型（兼容层源码重写）：创建、状态推进、进度、摘要、序列化。
 //
-// 唯一事实来源原则没变：计划对象就是账本，状态只经 state.ts 迁移表变更，用量只经
+// 唯一事实来源原则没变：计划对象就是账本，状态只经 state.ts 的迁移表变更，用量只经
 // economy/usage.ts 入账；这里负责把它们拼成一份可保存、可校验、可展示的数据。
 //
-// 本版相对上一版只多"白名单"三个可选字段（契约 §1）：
-//   - Subtask.effortStartTier：起跑档，缺省表示"直接按计划档"；
-//   - SubtaskRecord.failureClass / remedy：失败分型与补救动作，缺省表示"还没分过类"。
-// 三者在读档时必须原样保留，否则"定档省钱 + 失败分型"落盘一次就丢，且不会报错。
-//
-// 与旧实现一致的四条底线：
+// 四条底线：
 //   1. waiting（在等上游）在进度里单独一项，绝不并进 blocked；
 //   2. setSubtaskState 支持 RecordPatch：状态与记录字段一起改，迁移失败则字段一个都不动；
-//   3. 读档严格校验：非法状态/重复 id/没有子任务都报 STORE_CORRUPT，绝不静默改成 paused；
+//   3. 读档严格校验：非法状态 / 重复 id / 没有子任务都报 STORE_CORRUPT，绝不静默改成 paused；
 //   4. v9 旧档只读升级：填默认值并写明"旧计划"，不冒充 9.1.0 计划。
+//
+// 可选字段（起跑档、失败分型、补救动作、档位扩展）在读档时必须原样保留：
+// 它们是"定档省钱 + 失败分型"的落盘依据，丢一次不会报错，但会让省钱与返修失效。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -48,6 +46,8 @@ import {
 } from './state.js'
 import type { SubtaskPatch } from './state.js'
 
+/* ───────────── 一、默认值与合法值表 ───────────── */
+
 /** 默认预算：够跑一个中等复杂任务，同时把"必须留住的额度"留出来给评审与返修 */
 export const DEFAULT_BUDGET = {
   maxRequests: 40,
@@ -66,36 +66,184 @@ export function defaultBudget(subtaskCount: number): PlanBudget {
   }
 }
 
-// ————————————————————————— 难度与质量目标的默认值 —————————————————————————
-//
-// 9.1.0 契约（docs/rewrite4-contract.md §1）：新字段全部可选，旧档可读。
-// 缺档位时按"重档"处理，与 plan/effort.ts 的 tierOf() 口径一致——读档、建计划、
-// 运行时三处必须是同一个默认值，否则同一个计划在内存里和磁盘上会给出不同答案。
-// 质量目标缺省按"均衡"（success 目标 0.90）；quality/economy 只由用户显式选择。
-
-const TIER_VALUES: readonly EffortTier[] = ['light', 'heavy', 'critical']
-const SOURCE_VALUES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy', 'fallback']
-const MODE_VALUES: readonly EffortMode[] = ['adaptive', 'uniform']
-const QUALITY_VALUES: readonly QualityMode[] = ['quality', 'balanced', 'economy']
-/** 失败分型与补救动作的合法值（契约 §1，与 core/types.ts 的封闭枚举一一对应） */
-const FAILURE_CLASSES: readonly FailureClass[] = ['reasoning', 'tool', 'evidence', 'ambiguity', 'budget', 'unknown']
-const REMEDY_VALUES: readonly Remedy[] = ['escalate', 'retry-tool', 'replay', 'ask', 'pause', 'stop']
-/** 档位高低次序：起跑档只允许 ≤ 计划档 */
-const TIER_ORDER: Readonly<Record<EffortTier, number>> = { light: 0, heavy: 1, critical: 2 }
-
 /** 旧档/未定档计划缺档位时用的默认值：一句人话，界面直接能显示 */
 export const DEFAULT_EFFORT_TIER: EffortTier = 'heavy'
 export const DEFAULT_EFFORT_SOURCE: EffortSource = 'fallback'
 export const DEFAULT_EFFORT_REASON = '旧计划默认'
 /** 新建计划时没带档位（例如测试或降级路径）用的理由：说清"没定档，按默认" */
 export const UNSET_EFFORT_REASON = '未定档，按默认重档处理'
-/** 质量目标缺省值：均衡（契约 §1 的默认 q=0.90） */
+/** 质量目标缺省值：均衡（契约的默认 q=0.90） */
 export const DEFAULT_QUALITY_MODE: QualityMode = 'balanced'
+
+const TIER_VALUES: readonly EffortTier[] = ['light', 'heavy', 'critical']
+const SOURCE_VALUES: readonly EffortSource[] = ['rule', 'model', 'manual', 'escalated', 'economy', 'fallback']
+const MODE_VALUES: readonly EffortMode[] = ['adaptive', 'uniform']
+const QUALITY_VALUES: readonly QualityMode[] = ['quality', 'balanced', 'economy']
+/** 失败分型与补救动作的合法值（与 core/types.ts 的封闭枚举一一对应） */
+const FAILURE_CLASSES: readonly FailureClass[] = ['reasoning', 'tool', 'evidence', 'ambiguity', 'budget', 'unknown']
+const REMEDY_VALUES: readonly Remedy[] = ['escalate', 'retry-tool', 'replay', 'ask', 'pause', 'stop']
+/** 档位高低次序：起跑档只允许不高于计划档 */
+const TIER_ORDER: Readonly<Record<EffortTier, number>> = { light: 0, heavy: 1, critical: 2 }
+
+const PLAN_STATES: readonly PlanState[] = [
+  'draft',
+  'awaiting-confirm',
+  'ready',
+  'running',
+  'paused',
+  'blocked',
+  'done',
+  'cancelled',
+]
+
+const SUBTASK_STATES: readonly SubtaskState[] = [
+  'pending',
+  'ready',
+  'waiting',
+  'running',
+  'judging',
+  'repairing',
+  'done',
+  'blocked',
+  'skipped',
+]
+
+const TASK_KINDS: readonly TaskKind[] = ['analysis', 'code', 'data', 'doc', 'mixed']
+const WORKLOADS: readonly Workload[] = ['small', 'medium', 'large']
+const REPORT_STATUSES: ReadonlySet<string> = new Set(['done', 'blocked', 'partial'])
+
+/* ───────────── 二、清洗与取值小工具 ───────────── */
+
+function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
+  return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+}
 
 /** 非负整数；非法值给 fallback（账本与记录字段共用这一套清洗口径） */
 function clampCount(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
 }
+
+function textOf(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+function idOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value ? value : null
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+}
+
+function timestampOf(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
+}
+
+function timestampOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
+}
+
+/** 估算花费：只接受非负有限数；脏值按"没估算"处理（null），绝不写 NaN 进档案 */
+function parseCost(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
+}
+
+/** 质量目标：只认三个合法值；缺失/脏值按契约默认 balanced */
+function qualityModeOf(value: unknown): QualityMode {
+  return isOneOf(value, QUALITY_VALUES) ? value : DEFAULT_QUALITY_MODE
+}
+
+/* ───────────── 三、子任务：档位补齐与克隆 ───────────── */
+
+/** 档位三件套：非法值一律回落到默认，绝不把脏字符串带进运行时 */
+function effortDefaults(subtask: Subtask): { effortTier: EffortTier; effortReason: string; effortSource: EffortSource } {
+  const tier = isOneOf(subtask.effortTier, TIER_VALUES) ? subtask.effortTier : DEFAULT_EFFORT_TIER
+  const source = isOneOf(subtask.effortSource, SOURCE_VALUES) ? subtask.effortSource : DEFAULT_EFFORT_SOURCE
+  const reason =
+    typeof subtask.effortReason === 'string' && subtask.effortReason.trim() ? subtask.effortReason : UNSET_EFFORT_REASON
+  return { effortTier: tier, effortReason: reason, effortSource: source }
+}
+
+/**
+ * 起跑档白名单：合法且不高于计划档才保留；其余一律"没有"（运行时按计划档派活）。
+ * 不把非法值改成计划档写回去，是为了让"没设置"和"被压回计划档"在档案里保持可区分。
+ */
+function startTierOf(raw: unknown, planned: EffortTier): EffortTier | null {
+  if (!isOneOf(raw, TIER_VALUES)) return null
+  return TIER_ORDER[raw] <= TIER_ORDER[planned] ? raw : null
+}
+
+/** 可选档位扩展：只保留类型正确的值；缺失/非法就是"没有"，绝不硬凑 */
+type EffortExtras = Pick<Subtask, 'effortConsensus' | 'effortConfidence' | 'effortCost' | 'effortHint'>
+
+function parseEffortExtras(raw: Record<string, unknown>): EffortExtras {
+  const extras: EffortExtras = {}
+  if (isOneOf(raw.effortConsensus, TIER_VALUES)) extras.effortConsensus = raw.effortConsensus
+  if (typeof raw.effortConfidence === 'number' && Number.isFinite(raw.effortConfidence)) {
+    extras.effortConfidence = Math.max(0, Math.min(1, raw.effortConfidence))
+  }
+  if (typeof raw.effortCost === 'number' && Number.isFinite(raw.effortCost) && raw.effortCost >= 0) {
+    extras.effortCost = Math.floor(raw.effortCost)
+  }
+  const hint = raw.effortHint
+  if (hint && typeof hint === 'object' && !Array.isArray(hint)) {
+    const record = hint as Record<string, unknown>
+    if (isOneOf(record.tier, TIER_VALUES) && typeof record.confidence === 'number' && Number.isFinite(record.confidence)) {
+      extras.effortHint = { tier: record.tier, confidence: Math.max(0, Math.min(1, record.confidence)) }
+    }
+  }
+  return extras
+}
+
+/**
+ * 建计划时复制一条子任务：补齐暗号与档位默认值，可选扩展只保留合法值。
+ * 先用解构把"可选扩展 + 起跑档"摘掉，再按清洗后的值重建，保证内存里的计划没有脏字段。
+ */
+function cloneSubtask(subtask: Subtask): Subtask {
+  const {
+    effortConsensus: _consensus,
+    effortConfidence: _confidence,
+    effortCost: _cost,
+    effortHint: _hint,
+    effortStartTier: _start,
+    ...rest
+  } = subtask
+  const planned = effortDefaults(subtask)
+  const start = startTierOf(subtask.effortStartTier, planned.effortTier)
+  return {
+    ...rest,
+    nonce: subtask.nonce || newNonce(),
+    dependsOn: [...subtask.dependsOn],
+    ...planned,
+    ...parseEffortExtras(subtask as unknown as Record<string, unknown>),
+    ...(start === null ? {} : { effortStartTier: start }),
+  }
+}
+
+/**
+ * 预算归一：默认值兜底，用户值只覆盖合法部分。
+ * 预留额度不能超过总预算，否则账本一开机就等于没钱。
+ */
+function normalizeBudget(raw: Partial<PlanBudget> | undefined, count: number): PlanBudget {
+  const base = defaultBudget(count)
+  if (!raw) return base
+  const maxTokens = Math.max(1, clampCount(raw.maxTokens, base.maxTokens))
+  const budget: PlanBudget = {
+    maxSubtasks: Math.max(1, clampCount(raw.maxSubtasks, base.maxSubtasks)),
+    maxRequests: Math.max(1, clampCount(raw.maxRequests, base.maxRequests)),
+    maxTokens,
+    reserveTokens: clampCount(raw.reserveTokens, base.reserveTokens),
+  }
+  budget.reserveTokens = Math.min(budget.reserveTokens, maxTokens)
+  return budget
+}
+
+/* ───────────── 四、创建计划 ───────────── */
 
 /** 新建一条子任务记录：所有计数字段从 0 开始，状态从 pending 开始 */
 export function createRecord(subtaskId: string): SubtaskRecord {
@@ -147,98 +295,6 @@ export interface CreatePlanInput {
   estimatedCost?: number | null
   now?: number
   planId?: string
-}
-
-/** 估算花费：只接受非负有限数；脏值按"没估算"处理（null），绝不写 NaN 进档案 */
-function parseCost(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
-}
-
-/** 质量目标：只认三个合法值；缺失/脏值按契约默认 balanced */
-function qualityModeOf(value: unknown): QualityMode {
-  return isOneOf(value, QUALITY_VALUES) ? value : DEFAULT_QUALITY_MODE
-}
-
-/** 档位三件套：非法值一律回落到默认，绝不把脏字符串带进运行时 */
-function effortDefaults(subtask: Subtask): { effortTier: EffortTier; effortReason: string; effortSource: EffortSource } {
-  const tier = isOneOf(subtask.effortTier, TIER_VALUES) ? subtask.effortTier : DEFAULT_EFFORT_TIER
-  const source = isOneOf(subtask.effortSource, SOURCE_VALUES) ? subtask.effortSource : DEFAULT_EFFORT_SOURCE
-  const reason =
-    typeof subtask.effortReason === 'string' && subtask.effortReason.trim()
-      ? subtask.effortReason
-      : UNSET_EFFORT_REASON
-  return { effortTier: tier, effortReason: reason, effortSource: source }
-}
-
-/**
- * 起跑档白名单：合法且不高于计划档才保留；其余一律"没有"（运行时按计划档派活）。
- * 不把非法值改成计划档写回去，是为了让"没设置"和"被压回计划档"在档案里保持可区分。
- */
-function startTierOf(raw: unknown, planned: EffortTier): EffortTier | null {
-  if (!isOneOf(raw, TIER_VALUES)) return null
-  return TIER_ORDER[raw] <= TIER_ORDER[planned] ? raw : null
-}
-
-/** 可选档位扩展：只保留类型正确的值；缺失/非法就是"没有"，绝不硬凑 */
-type EffortExtras = Pick<Subtask, 'effortConsensus' | 'effortConfidence' | 'effortCost' | 'effortHint'>
-
-function parseEffortExtras(raw: Record<string, unknown>): EffortExtras {
-  const extras: EffortExtras = {}
-  if (isOneOf(raw.effortConsensus, TIER_VALUES)) extras.effortConsensus = raw.effortConsensus
-  if (typeof raw.effortConfidence === 'number' && Number.isFinite(raw.effortConfidence)) {
-    extras.effortConfidence = Math.max(0, Math.min(1, raw.effortConfidence))
-  }
-  if (typeof raw.effortCost === 'number' && Number.isFinite(raw.effortCost) && raw.effortCost >= 0) {
-    extras.effortCost = Math.floor(raw.effortCost)
-  }
-  const hint = raw.effortHint
-  if (hint && typeof hint === 'object' && !Array.isArray(hint)) {
-    const record = hint as Record<string, unknown>
-    if (isOneOf(record.tier, TIER_VALUES) && typeof record.confidence === 'number' && Number.isFinite(record.confidence)) {
-      extras.effortHint = { tier: record.tier, confidence: Math.max(0, Math.min(1, record.confidence)) }
-    }
-  }
-  return extras
-}
-
-/** 建计划时复制一条子任务：补齐暗号与档位默认值，可选扩展只保留合法值 */
-function cloneSubtask(subtask: Subtask): Subtask {
-  const {
-    effortConsensus: _consensus,
-    effortConfidence: _confidence,
-    effortCost: _cost,
-    effortHint: _hint,
-    effortStartTier: _start,
-    ...rest
-  } = subtask
-  const planned = effortDefaults(subtask)
-  const start = startTierOf(subtask.effortStartTier, planned.effortTier)
-  return {
-    ...rest,
-    nonce: subtask.nonce || newNonce(),
-    dependsOn: [...subtask.dependsOn],
-    ...planned,
-    ...parseEffortExtras(subtask as unknown as Record<string, unknown>),
-    ...(start === null ? {} : { effortStartTier: start }),
-  }
-}
-
-/**
- * 预算归一：默认值兜底，用户值只覆盖合法部分。
- * 预留额度不能超过总预算，否则账本一开机就等于没钱。
- */
-function normalizeBudget(raw: Partial<PlanBudget> | undefined, count: number): PlanBudget {
-  const base = defaultBudget(count)
-  if (!raw) return base
-  const maxTokens = Math.max(1, clampCount(raw.maxTokens, base.maxTokens))
-  const budget: PlanBudget = {
-    maxSubtasks: Math.max(1, clampCount(raw.maxSubtasks, base.maxSubtasks)),
-    maxRequests: Math.max(1, clampCount(raw.maxRequests, base.maxRequests)),
-    maxTokens,
-    reserveTokens: clampCount(raw.reserveTokens, base.reserveTokens),
-  }
-  budget.reserveTokens = Math.min(budget.reserveTokens, maxTokens)
-  return budget
 }
 
 /** 计划的用量初值：六项全零，绝不从别处借用预算数 */
@@ -296,6 +352,8 @@ export function createPlan(input: CreatePlanInput): Plan {
   plan.updatedAt = now
   return plan
 }
+
+/* ───────────── 五、推进：就绪、状态、备注、账本 ───────────── */
 
 /** 所有前置是否都真的完成（只有 done 放行） */
 function upstreamDone(plan: Plan, subtask: Subtask): boolean {
@@ -431,6 +489,12 @@ export function addNote(plan: Plan, note: string): void {
   plan.updatedAt = Date.now()
 }
 
+/** 安全加法：超过安全整数就截断，账本里永远不出现不精确的大数 */
+function addCountSafely(current: unknown, incoming: unknown): number {
+  const total = clampCount(current) + clampCount(incoming)
+  return Number.isSafeInteger(total) ? total : Number.MAX_SAFE_INTEGER
+}
+
 /**
  * 把一次真实模型调用的用量记到计划账本。
  * 缓存命中单独记，不并进 input；估算单独记，不冒充实测；非法值清洗为 0。
@@ -455,11 +519,7 @@ export function addUsage(
   plan.updatedAt = Date.now()
 }
 
-/** 安全加法：超过安全整数就截断，账本里永远不出现不精确的大数 */
-function addCountSafely(current: unknown, incoming: unknown): number {
-  const total = clampCount(current) + clampCount(incoming)
-  return Number.isSafeInteger(total) ? total : Number.MAX_SAFE_INTEGER
-}
+/* ───────────── 六、查询：进度、收尾、摘要 ───────────── */
 
 export interface Progress {
   done: number
@@ -538,63 +598,7 @@ export function planToFile(plan: Plan): PlanFile {
   return { schemaVersion: SCHEMA_VERSION, plan }
 }
 
-// ————————————————————————— 读档校验 —————————————————————————
-
-const PLAN_STATES: readonly PlanState[] = [
-  'draft',
-  'awaiting-confirm',
-  'ready',
-  'running',
-  'paused',
-  'blocked',
-  'done',
-  'cancelled',
-]
-
-const SUBTASK_STATES: readonly SubtaskState[] = [
-  'pending',
-  'ready',
-  'waiting',
-  'running',
-  'judging',
-  'repairing',
-  'done',
-  'blocked',
-  'skipped',
-]
-
-const TASK_KINDS: readonly TaskKind[] = ['analysis', 'code', 'data', 'doc', 'mixed']
-const WORKLOADS: readonly Workload[] = ['small', 'medium', 'large']
-const REPORT_STATUSES: ReadonlySet<string> = new Set(['done', 'blocked', 'partial'])
-
-function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
-  return typeof value === 'string' && (allowed as readonly string[]).includes(value)
-}
-
-function textOf(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value : fallback
-}
-
-function textOrNull(value: unknown): string | null {
-  return typeof value === 'string' ? value : null
-}
-
-function idOrNull(value: unknown): string | null {
-  return typeof value === 'string' && value ? value : null
-}
-
-function stringList(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
-}
-
-function timestampOf(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
-}
-
-function timestampOrNull(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
-}
+/* ───────────── 七、读档：逐字段清洗 ───────────── */
 
 /** 用量读档：每个计数单独清洗，缺字段按 0 */
 function parseUsage(raw: unknown): PlanUsage {
@@ -663,10 +667,24 @@ function parseFailure(raw: unknown): Failure | null {
   return typeof (raw as Record<string, unknown>).code === 'string' ? (raw as Failure) : null
 }
 
+/** 验收项读档：id 缺失用序号补，文本缺失给空串，绝不因一个坏项拒载整条子任务 */
+function parseAcceptance(raw: unknown): Subtask['acceptance'] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value))
+    .map((value, position) => ({
+      id: typeof value.id === 'string' && value.id ? value.id : `A${position + 1}`,
+      text: textOf(value.text),
+    }))
+}
+
+/**
+ * 子任务记录读档：状态是恢复与展示的唯一依据，非法值必须报错，
+ * 绝不能悄悄当成 pending 重跑已完成的工作；其余字段缺失/脏值全部按"从头开始"补齐。
+ */
 function readRecord(raw: unknown, subtaskId: string, planId: string): Result<SubtaskRecord, Failure> {
   const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   const base = createRecord(subtaskId)
-  // 状态是恢复与展示的唯一依据：非法值必须报错，绝不能悄悄当成 pending 重跑已完成的工作
   if (record.state !== undefined && !isOneOf(record.state, SUBTASK_STATES)) {
     return fail(
       failure('STORE_CORRUPT', `计划 ${planId} 子任务 ${subtaskId} 的状态不合法：${String(record.state)}`, {
@@ -697,23 +715,13 @@ function readRecord(raw: unknown, subtaskId: string, planId: string): Result<Sub
     effortUsed: textOrNull(record.effortUsed),
     effortFallback: record.effortFallback === true,
     escalations: clampCount(record.escalations),
-    // 第六次重写新增：合法枚举原样保留，缺失/非法就是"没分过类"，绝不拒载整份计划
+    // 合法枚举原样保留，缺失/非法就是"没分过类"，绝不拒载整份计划
     ...(failureClass === null ? {} : { failureClass }),
     ...(remedy === null ? {} : { remedy }),
   })
 }
 
-/** 验收项读档：id 缺失用序号补，文本缺失给空串，绝不因一个坏项拒载整条子任务 */
-function parseAcceptance(raw: unknown): Subtask['acceptance'] {
-  if (!Array.isArray(raw)) return []
-  return raw
-    .filter((value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value))
-    .map((value, position) => ({
-      id: typeof value.id === 'string' && value.id ? value.id : `A${position + 1}`,
-      text: textOf(value.text),
-    }))
-}
-
+/** 单条子任务读档：id 与依赖必须干净；档位缺失时补契约默认值 */
 function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
   if (!raw || typeof raw !== 'object') return fail(failure('STORE_CORRUPT', `第 ${index + 1} 个子任务不是对象`))
   const record = raw as Record<string, unknown>
@@ -734,7 +742,6 @@ function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
     readOnly: record.readOnly === true,
     nonce: textOf(record.nonce),
     workload: isOneOf(record.workload, WORKLOADS) ? record.workload : 'medium',
-    // 9.1.0 新增：档位缺失/不合法时按契约 §2 的升级默认值补齐（旧档不许因此被拒载）
     effortTier,
     effortSource: isOneOf(record.effortSource, SOURCE_VALUES) ? record.effortSource : DEFAULT_EFFORT_SOURCE,
     effortReason: textOf(record.effortReason).trim() || DEFAULT_EFFORT_REASON,
@@ -743,30 +750,6 @@ function readSubtask(raw: unknown, index: number): Result<Subtask, Failure> {
     // 可选扩展：缺失就是缺失（保持"没给建议/没算过"），非法值丢弃，不拒载也不硬凑
     ...parseEffortExtras(record),
   })
-}
-
-/**
- * 读档：严格校验 v10；v9 旧档只读升级（填默认值并写明"旧计划"）。
- * options.allowLegacy === false 时拒绝 v9（存储层只执行 v10）。
- */
-export function planFromFile(raw: unknown, options: { allowLegacy?: boolean } = {}): Result<Plan, Failure> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return fail(failure('STORE_CORRUPT', '计划文件不是对象'))
-  }
-  const file = raw as Record<string, unknown>
-  const nested = file.plan
-  const body = nested && typeof nested === 'object' && !Array.isArray(nested) ? (nested as Record<string, unknown>) : file
-  const version = Number(file.schemaVersion ?? body.schemaVersion ?? 0)
-  if (version === 9) {
-    if (options.allowLegacy === false) {
-      return fail(failure('STORE_CORRUPT', '计划文件是 9.0.0 旧版本（v9），9.1.0 不再执行旧计划'))
-    }
-    return upgradeV9(body)
-  }
-  if (version !== SCHEMA_VERSION) {
-    return fail(failure('STORE_CORRUPT', `计划文件版本不支持：${String(version)}`))
-  }
-  return validateV10(body)
 }
 
 /** 子任务数组：逐条解析并查重；任何一条坏掉整份失败（不返回半个计划） */
@@ -788,6 +771,7 @@ function readSubtasks(raw: unknown, planId: string): Result<Subtask[], Failure> 
   return ok(subtasks)
 }
 
+/** v10 计划校验与补齐：所有字段都可缺省，缺省即按默认值，绝不因此拒载 */
 function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
   const planId = typeof body.planId === 'string' ? body.planId.trim() : ''
   if (!planId) return fail(failure('STORE_CORRUPT', '计划缺少 planId'))
@@ -834,7 +818,6 @@ function validateV10(body: Record<string, unknown>): Result<Plan, Failure> {
     notes: stringList(body.notes).slice(-40),
     pendingQuestions: stringList(body.pendingQuestions),
     degradation: textOrNull(body.degradation),
-    // 9.1.0 新增：缺字段按默认补齐（旧 v10 档照样能读，不许因此拒载）
     effortMode: isOneOf(body.effortMode, MODE_VALUES) ? body.effortMode : 'adaptive',
     qualityMode: qualityModeOf(body.qualityMode),
     economyMode: body.economyMode === true,
@@ -850,7 +833,7 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
   const rawSubtasks = Array.isArray(body.subtasks) ? body.subtasks : []
   const subtasks = rawSubtasks.map((item) => {
     const record = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
-    // 契约 §2 的升级默认值：旧计划一律按"重档 + 旧计划默认"展示，不冒充新定档结果
+    // 契约的升级默认值：旧计划一律按"重档 + 旧计划默认"展示，不冒充新定档结果
     return {
       ...record,
       nonce: '',
@@ -897,4 +880,28 @@ function upgradeV9(body: Record<string, unknown>): Result<Plan, Failure> {
     economyMode: false,
     estimatedCost: null,
   })
+}
+
+/**
+ * 读档：严格校验 v10；v9 旧档只读升级（填默认值并写明"旧计划"）。
+ * options.allowLegacy === false 时拒绝 v9（存储层只执行 v10）。
+ */
+export function planFromFile(raw: unknown, options: { allowLegacy?: boolean } = {}): Result<Plan, Failure> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return fail(failure('STORE_CORRUPT', '计划文件不是对象'))
+  }
+  const file = raw as Record<string, unknown>
+  const nested = file.plan
+  const body = nested && typeof nested === 'object' && !Array.isArray(nested) ? (nested as Record<string, unknown>) : file
+  const version = Number(file.schemaVersion ?? body.schemaVersion ?? 0)
+  if (version === 9) {
+    if (options.allowLegacy === false) {
+      return fail(failure('STORE_CORRUPT', '计划文件是 9.0.0 旧版本（v9），9.1.0 不再执行旧计划'))
+    }
+    return upgradeV9(body)
+  }
+  if (version !== SCHEMA_VERSION) {
+    return fail(failure('STORE_CORRUPT', `计划文件版本不支持：${String(version)}`))
+  }
+  return validateV10(body)
 }

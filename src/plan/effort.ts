@@ -1,17 +1,17 @@
-// 难度分级与推理等级（9.1.0 第六次全量重写：期望值选档 + 起跑档）。
+// 难度分级与推理等级（兼容层源码重写：期望值选档 + 起跑档，数值与文案保持不变）。
 //
 // 链路：双维度（复杂度 + 风险下限）→ 两票 + 风险下限得共识档 → 期望值选档 → 起跑档。
 // 期望值：成功率看"选档与共识档的差距"，先验与历史按样本量混合；花费按档位/工作量/只读估算。
 // 预算只决定"跑不跑"，绝不改档；唯一降档是用户显式省钱模式（critical 不降）。
 //
-// 第六次重写只新增一件事：`startTierFor`（起跑档）。含义是"第一次派活先用哪一档"：
+// 起跑档的含义是"第一次派活先用哪一档"：
 //   - 从风险下限往上找，成功率 ≥ 0.85 的最低档就是起跑档；
 //   - 永远不高于计划档（计划档是这次计划的上限，起跑档只会更省，不会更贵）；
 //   - 风险下限绝不被打破：低风险任务才可能从轻档起跑；
 //   - 找不到就把计划档原样交回，绝不猜、也绝不为了省 token 去赌。
-// 其余判定顺序与上一版逐字一致：
-//   规则票（complexityScore/tierFromScore）→ 风险下限 → 共识档 → 期望值。
-// 对外导出的名字、签名、默认策略、文案与数值全部保持原样（新增 startTierFor 与它的阈值常量）。
+//
+// 判定顺序：规则票（complexityScore/tierFromScore）→ 风险下限 → 共识档 → 期望值；
+// 保序是为了可复现：同样的输入永远得到同样的档位与理由。
 
 import type { Failure } from '../core/errors.js'
 import { failure } from '../core/errors.js'
@@ -20,6 +20,7 @@ import type { Result } from '../core/result.js'
 import { clampText, oneLine, safeJsonParse } from '../core/text.js'
 import type { EffortSource, EffortTier, QualityMode, Subtask } from '../core/types.js'
 
+/** 宿主真正接受的推理等级：只有三档，档位映射后必须落在这里 */
 export type ReasoningEffort = 'low' | 'high' | 'max'
 
 export interface EffortPolicy {
@@ -52,6 +53,7 @@ export interface EffortHint {
   confidence?: number
 }
 
+/** 历史成功率账本：键是 `任务类型|档位差距`，只记成功/失败次数 */
 export interface EffortStats {
   schemaVersion: 1
   buckets: Record<string, { success: number; fail: number }>
@@ -70,7 +72,9 @@ export interface EvDecision {
 /** 档位从低到高；数组下标就是"档位序号"，所有比较都走 tierIndex */
 export const TIERS: readonly EffortTier[] = ['light', 'heavy', 'critical']
 export const QUALITY_TARGETS: Record<QualityMode, number> = { quality: 0.95, balanced: 0.9, economy: 0.8 }
+/** 先验强度：相当于"历史里已经有 20 次样本"，样本少时以先验为主 */
 export const PRIOR_STRENGTH = 20
+/** 历史桶上限：超过就按插入顺序删最旧的，防止统计文件无限膨胀 */
 export const MAX_BUCKETS = 5_000
 
 /**
@@ -80,7 +84,7 @@ export const MAX_BUCKETS = 5_000
  */
 export const START_TIER_MIN_PROBABILITY = 0.85
 
-// ————————————————————— 常量表 —————————————————————
+/* ───────────── 一、常量表 ───────────── */
 
 /** 档位差距 → 先验成功率；key 是 -2..2 的整数（用对象键存，和其它表保持同一形状） */
 const PRIORS: Record<number, number> = { [-2]: 0.45, [-1]: 0.72, [0]: 0.9, [1]: 0.95, [2]: 0.97 }
@@ -91,15 +95,21 @@ const WORKLOAD_FACTOR: Record<Subtask['workload'], number> = { small: 0.8, mediu
 /** 任务类型的复杂度起点分 */
 const KIND_POINTS: Record<Subtask['kind'], number> = { code: 25, data: 15, analysis: 15, doc: 10, mixed: 15 }
 
+/** 需要外部资料的信号 */
 const EXTERNAL = /采集|抓取|下载|检索|搜索|行情|数据源|外部|联网|实时|新闻|财报|公告/
+/** 硬指标信号：出现数字或"必须/至少/格式"等强约束 */
 const STRICT = /\d|必须|不得|不超过|至少|格式|字数|条数|口径/
+/** 高风险信号：不可逆、动钱、对外交付 */
 const CRITICAL_RISK = /删除|删掉|覆盖|清空|rm\s|drop\s|truncate|不可逆|转账|买入|卖出|投资建议|对外发布|最终交付|交付给用户/
+/** 写操作信号：会改文件就是重档起步 */
 const WRITE_RISK = /写入|保存|修改|更新|生成文件|落盘|创建文件/
 
 export const tierIndex = (tier: EffortTier): number => TIERS.indexOf(tier)
 
 /** 档位差距夹到 [-2, 2]：先验表与历史桶都只覆盖这个范围 */
 const clampGap = (gap: number): number => Math.max(-2, Math.min(2, gap))
+
+/* ───────────── 二、基础取值 ───────────── */
 
 /** 子任务已定档则用它，否则默认 heavy（旧数据/测试构造可能没有档位） */
 export function tierOf(subtask: Subtask): EffortTier {
@@ -115,25 +125,28 @@ function pct(value: number): string {
   return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`
 }
 
-// ————————————————————— 风险下限 —————————————————————
-
-/** 风险下限：只读→light；会写/改/删文件或写代码→heavy；资金/不可逆/对外交付→critical */
-export function riskFloorOf(subtask: Subtask): EffortTier {
-  const text = `${subtask.title} ${subtask.goal} ${subtask.deliverable} ${subtask.inputs.join(' ')}`
-  if (CRITICAL_RISK.test(text)) return 'critical'
-  const fileDeliverable = /[\\/]/.test(subtask.deliverable) || /\.[a-z0-9]{1,8}$/i.test(subtask.deliverable)
-  if (!subtask.readOnly || subtask.kind === 'code' || fileDeliverable || WRITE_RISK.test(text)) return 'heavy'
-  return 'light'
-}
-
-// ————————————————————— 复杂度（规则票） —————————————————————
+/* ───────────── 三、风险下限 ───────────── */
 
 /** 产物是否指向文件：有目录分隔符或有扩展名 */
 function isFileLike(ref: string): boolean {
   return /[\\/]/.test(ref) || /\.[a-z0-9]{1,8}$/i.test(ref)
 }
 
-/** 复杂度打分：只回答"需要多聪明"，不掺风险 */
+/** 风险下限：只读→light；会写/改/删文件或写代码→heavy；资金/不可逆/对外交付→critical */
+export function riskFloorOf(subtask: Subtask): EffortTier {
+  const text = `${subtask.title} ${subtask.goal} ${subtask.deliverable} ${subtask.inputs.join(' ')}`
+  if (CRITICAL_RISK.test(text)) return 'critical'
+  const fileDeliverable = isFileLike(subtask.deliverable)
+  if (!subtask.readOnly || subtask.kind === 'code' || fileDeliverable || WRITE_RISK.test(text)) return 'heavy'
+  return 'light'
+}
+
+/* ───────────── 四、复杂度（规则票） ───────────── */
+
+/**
+ * 复杂度打分：只回答"需要多聪明"，不掺风险。
+ * 每一项都写出可读信号，界面与理由文案直接引用前三条。
+ */
 export function complexityScore(subtask: Subtask): { score: number; signals: string[] } {
   const signals: string[] = []
   let score = KIND_POINTS[subtask.kind] ?? 15
@@ -173,13 +186,14 @@ export function complexityScore(subtask: Subtask): { score: number; signals: str
   return { score: Math.max(0, Math.min(100, score)), signals }
 }
 
+/** 分数 → 档位：阈值来自策略，默认 30/60 */
 export function tierFromScore(score: number, policy: EffortPolicy = DEFAULT_EFFORT_POLICY): EffortTier {
   if (score >= policy.thresholds.critical) return 'critical'
   if (score >= policy.thresholds.heavy) return 'heavy'
   return 'light'
 }
 
-// ————————————————————— 共识档 —————————————————————
+/* ───────────── 五、共识档：两票 + 风险下限 ───────────── */
 
 /**
  * 两票 + 风险下限：不一致向上取整；模型票缺失/非法弃权。
@@ -194,12 +208,14 @@ export function consensusTier(
   const rule = tierFromScore(score, policy)
   const model = hint && (hint.tier === 'light' || hint.tier === 'heavy' || hint.tier === 'critical') ? hint.tier : null
   const riskFloor = riskFloorOf(subtask)
-  const tier = TIERS[Math.max(tierIndex(rule), model ? tierIndex(model) : 0, tierIndex(riskFloor))] ?? 'heavy'
+  // 三票取最高：规则票、模型票（缺省视为最低档）、风险下限
+  const highestIndex = Math.max(tierIndex(rule), model ? tierIndex(model) : 0, tierIndex(riskFloor))
+  const tier = TIERS[highestIndex] ?? 'heavy'
   const votes = `规则 ${rule}${model ? ` / 模型 ${model}` : ''} / 风险下限 ${riskFloor}`
   return { tier, votes, score, riskFloor }
 }
 
-// ————————————————————— 成功率与花费 —————————————————————
+/* ───────────── 六、成功率与花费 ───────────── */
 
 /** 成功率：先验与历史按 n/(n+20) 混合 */
 export function successProbability(kind: Subtask['kind'], gap: number, stats: EffortStats): number {
@@ -210,10 +226,11 @@ export function successProbability(kind: Subtask['kind'], gap: number, stats: Ef
   const n = bucket.success + bucket.fail
   if (n <= 0) return prior
   const empirical = bucket.success / n
-  const w = n / (n + PRIOR_STRENGTH)
-  return w * empirical + (1 - w) * prior
+  const weight = n / (n + PRIOR_STRENGTH)
+  return weight * empirical + (1 - weight) * prior
 }
 
+/** 估算花费：档位基础值 × 工作量系数 × 只读折扣 + 固定开销，再取整到 100 */
 export function estimateCost(subtask: Subtask, tier: EffortTier): number {
   const workload = WORKLOAD_FACTOR[subtask.workload] ?? 1
   const readOnly = subtask.readOnly ? 0.7 : 1
@@ -228,7 +245,7 @@ export function estimatePlanTokens(subtasks: readonly Subtask[], policy: EffortP
   return subtasks.reduce((sum, item) => sum + estimateSubtaskTokens(item, policy), 0)
 }
 
-// ————————————————————— 期望值选档 —————————————————————
+/* ───────────── 七、期望值选档 ───────────── */
 
 export interface EvInput {
   subtask: Subtask
@@ -339,20 +356,20 @@ export function chooseTierByExpectedValue(input: EvInput): EvDecision {
   }
 }
 
-// ————————————————————— 起跑档（第六次重写新增） —————————————————————
+/* ───────────── 八、起跑档 ───────────── */
 
 /**
  * 起跑档：第一次派活用哪一档。
  *
- * 规则（与施工契约一致）：
- *   1) 候选只从**风险下限**开始，往上一路到计划档为止（风险下限绝不打破）；
+ * 规则：
+ *   1) 候选只从风险下限开始，往上一路到计划档为止（风险下限绝不打破）；
  *   2) 从最低候选往上找第一个"成功率 ≥ 0.85"的档位，它就是起跑档；
  *   3) 一个都找不到 → 原样返回计划档（不猜、不赌）；
  *   4) 自适应被全局关闭（policy.enabled=false）→ 原样返回计划档（关闭自适应就该照计划跑）。
  *
- * 成功率用的是**相对计划档的差距**（`successProbability(kind, 档位序号-计划档序号, stats)`）：
- * 起跑档只会低于或等于计划档，所以差距 ≤ 0；空历史下差距 0 的先验是 0.90 ≥ 0.85，
- * 因此"没有历史 → 起跑档 = 计划档"，只有历史反复证明"低一档也够用"时才会提前降档。
+ * 成功率用的是**相对计划档的差距**：起跑档只会低于或等于计划档，所以差距 ≤ 0；
+ * 空历史下差距 0 的先验是 0.90 ≥ 0.85，因此"没有历史 → 起跑档 = 计划档"，
+ * 只有历史反复证明"低一档也够用"时才会提前降档。
  *
  * 注意：对照模式（uniform）在调用方决定，函数本身不认识 uniform；
  * 调用方必须在 uniform 下直接使用计划档（critical），否则 A/B 对照会退化成自适应。
@@ -377,7 +394,7 @@ export function startTierFor(subtask: Subtask, policy: EffortPolicy, stats: Effo
   return target
 }
 
-// ————————————————————— 历史统计读档/记账 —————————————————————
+/* ───────────── 九、历史统计读档/记账 ───────────── */
 
 export function emptyEffortStats(): EffortStats {
   return { schemaVersion: 1, buckets: {}, updatedAt: Date.now() }
@@ -400,7 +417,8 @@ export function normalizeEffortStats(raw: unknown): EffortStats {
     buckets[key.slice(0, 80)] = { success: Math.floor(success), fail: Math.floor(fail) }
   }
 
-  const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : Date.now()
+  const updatedAt =
+    typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : Date.now()
   return { schemaVersion: 1, buckets, updatedAt }
 }
 
@@ -416,7 +434,9 @@ export function recordOutcome(
   const key = `${kind}|${gap}`
   const buckets = { ...stats.buckets }
   const bucket = buckets[key] ?? { success: 0, fail: 0 }
-  buckets[key] = success ? { success: bucket.success + 1, fail: bucket.fail } : { success: bucket.success, fail: bucket.fail + 1 }
+  buckets[key] = success
+    ? { success: bucket.success + 1, fail: bucket.fail }
+    : { success: bucket.success, fail: bucket.fail + 1 }
 
   const keys = Object.keys(buckets)
   if (keys.length > MAX_BUCKETS) {
@@ -425,7 +445,7 @@ export function recordOutcome(
   return { schemaVersion: 1, buckets, updatedAt: Date.now() }
 }
 
-// ————————————————————— 档位 → 推理等级 —————————————————————
+/* ───────────── 十、档位 → 推理等级 ───────────── */
 
 export function effortForTier(tier: EffortTier, policy: EffortPolicy = DEFAULT_EFFORT_POLICY): ReasoningEffort {
   return policy.map[tier] ?? (tier === 'critical' ? 'max' : tier === 'heavy' ? 'high' : 'low')
@@ -437,6 +457,7 @@ export function escalateTier(tier: EffortTier): EffortTier | null {
   return null
 }
 
+/** 是否落在阈值附近 ±5：这种边界任务值得问一次模型 */
 export function isBorderline(score: number, policy: EffortPolicy = DEFAULT_EFFORT_POLICY): boolean {
   const { heavy, critical } = policy.thresholds
   return (score >= heavy - 5 && score <= heavy + 5) || (score >= critical - 5 && score <= critical + 5)
@@ -463,7 +484,7 @@ export function decideEffort(
   return { tier, effort: effortForTier(tier, policy), score, reason, source }
 }
 
-// ————————————————————— 边界任务批量问模型 —————————————————————
+/* ───────────── 十一、边界任务批量问模型 ───────────── */
 
 export interface RefineDeps {
   callModel: (prompt: string) => Promise<Result<string, Failure>>
@@ -486,7 +507,10 @@ export async function refineEfforts(subtasks: Subtask[], deps: RefineDeps): Prom
   if (borderline.length === 0) return { refined: 0, error: null }
 
   const listing = borderline
-    .map((item) => `- id:${item.id} | 类型:${item.kind} | 工作量:${item.workload} | 验收:${item.acceptance.length}条 | 标题:${clampText(oneLine(item.title, 60), 60)}`)
+    .map(
+      (item) =>
+        `- id:${item.id} | 类型:${item.kind} | 工作量:${item.workload} | 验收:${item.acceptance.length}条 | 标题:${clampText(oneLine(item.title, 60), 60)}`,
+    )
     .join('\n')
 
   let answer: Result<string, Failure>
@@ -499,7 +523,9 @@ export async function refineEfforts(subtasks: Subtask[], deps: RefineDeps): Prom
 
   const parsed = safeJsonParse<{ decisions?: Array<{ id?: unknown; tier?: unknown; reason?: unknown }> }>(answer.value)
   const decisions = Array.isArray(parsed?.decisions) ? parsed.decisions : []
-  if (decisions.length === 0) return { refined: 0, error: failure('MODEL_BAD_OUTPUT', '边界定档没有返回可用结果，保持规则档') }
+  if (decisions.length === 0) {
+    return { refined: 0, error: failure('MODEL_BAD_OUTPUT', '边界定档没有返回可用结果，保持规则档') }
+  }
 
   let refined = 0
   for (const decision of decisions) {
@@ -511,10 +537,12 @@ export async function refineEfforts(subtasks: Subtask[], deps: RefineDeps): Prom
     target.effortHint = { tier, confidence: 0.6 }
     refined += 1
   }
-  return refined > 0 ? { refined, error: null } : { refined: 0, error: failure('MODEL_BAD_OUTPUT', '边界定档结果无法匹配子任务，保持规则档') }
+  return refined > 0
+    ? { refined, error: null }
+    : { refined: 0, error: failure('MODEL_BAD_OUTPUT', '边界定档结果无法匹配子任务，保持规则档') }
 }
 
-// ————————————————————— 展示 —————————————————————
+/* ───────────── 十二、展示 ───────────── */
 
 export function describeEffort(subtask: Subtask): string {
   const tier = tierOf(subtask)
@@ -542,6 +570,7 @@ export function effortLineForPlan(subtasks: readonly Subtask[]): string {
   return `难度分布：轻 ${counts.light} / 重 ${counts.heavy} / 关键 ${counts.critical}`
 }
 
+/** 兼容别名：旧调用方可能按这几个名字导入 */
 export const effortTokenEstimate = estimateSubtaskTokens
 export const effortTokensOf = estimatePlanTokens
 export const effortOfTier = effortForTier

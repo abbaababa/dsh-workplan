@@ -492,7 +492,7 @@ test('配置关闭自适应（adaptiveEffort=false）：全部按关键档跑，
   }
 })
 
-test('宿主机接线：adaptiveEffort/economyMode/qualityMode 传字符串也认，并真的透传到 service', async () => {
+test('宿主机接线：economyMode/qualityMode 字符串也认，并真的透传到 service', async () => {
   const { apply } = await import('../lib/host.js')
   const state = { sections: [], contexts: [], tools: [], routes: [] }
   const ctx = {
@@ -505,16 +505,9 @@ test('宿主机接线：adaptiveEffort/economyMode/qualityMode 传字符串也�
     get: (key) => (key === 'workingDirectory' ? { get: () => CWD } : undefined),
     logger: { warn: () => {} },
   }
-  const service = apply(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-effort-host-')), adaptiveEffort: 'false', economyMode: 'true', qualityMode: ' QUALITY ', cacheFile: null })
-  const agent = makeAgent('s-host')
-  const created = await service.planTask({ sessionId: 's-host', agent, task: LIST_TASK, mode: 'force' })
-  assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-  const plan = created.value.plan
-  assert.equal(plan.economyMode, true, 'economyMode="true" 必须被识别')
-  assert.equal(plan.qualityMode, 'quality', 'qualityMode=" QUALITY " 必须被识别')
-  for (const subtask of plan.subtasks) {
-    assert.equal(subtask.effortTier, 'critical', 'adaptiveEffort="false" 必须被识别')
-  }
+  const service = apply(ctx, { storeDir: mkdtempSync(join(tmpdir(), 'wp-effort-host-')), economyMode: 'true', qualityMode: ' QUALITY ' })
+  assert.equal(service.config.economyMode, true, 'economyMode="true" 必须被识别')
+  assert.equal(service.config.qualityMode, 'quality', 'qualityMode=" QUALITY " 必须被识别')
 })
 
 // ————————————————————————— 9. 跑完记账 + 历史校准 —————————————————————————

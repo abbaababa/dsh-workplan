@@ -1,4 +1,4 @@
-// 原子性检查（9.1.0 第六次全量重写）。
+// 原子性检查（兼容层源码重写，判定顺序与文案不变）。
 //
 // 本文件只回答一件事：这个子任务是不是"拆到位"了？
 // 拆到位 = 下面四条同时成立：
@@ -7,15 +7,13 @@
 //   ③ 验收能逐条核验（acceptance 至少一条非空；条数/字数过多只提示）；
 //   ④ 工作量单趟扛得住（workload 不能是 large）。
 //
-// 两条纪律沿用上一版（9.0.0 的病根）：
+// 两条纪律：
 //   - error 只给真拆不动的问题。"同时/以及/分别/；"这类日常并列词只给 warn；
 //     否则"统计同时在线人数"这种正常标题会被误杀，整份拆解跟着作废。
 //   - 阈值一律用原始值判定。先截断再判长度，规则就永远触发不了。
 //
-// 第六次重写的组织方式：每个检查项各自是一个纯函数、自己产出一组 issue，
-// 再由 checkAtomic 按**固定顺序**汇总。判定规则、提示文案、阈值与 issue 顺序
-// 与上一版逐字一致——调用方（拆解自纠、任务书提醒、核验缺口）依赖的正是
-// 这些可读文案与原顺序，任何顺序变化都会改变"第一个报出来的原因"。
+// 组织方式：每个检查项是独立纯函数、各产出一组 issue，再由 checkAtomic 按固定顺序汇总。
+// 顺序与文案就是调用方契约（拆解自纠、任务书提醒、核验缺口都依赖"第一个报出来的原因"）。
 
 import { failure } from '../core/errors.js'
 import type { Failure } from '../core/errors.js'
@@ -85,7 +83,7 @@ export function isFileDeliverable(deliverable: string): boolean {
   return FILE_DELIVERABLE.test(String(deliverable ?? '').trim())
 }
 
-// ————————————————————— 文本切分与"两件事"判定 —————————————————————
+/* ───────────── 一、文本切分与"两件事"判定 ───────────── */
 
 /** 按并列词/分号切小句（切完去掉空段：连续分隔符不产生"空的一件"） */
 function splitClauses(text: string): string[] {
@@ -123,7 +121,7 @@ function looksLikeTwoJobs(text: string): boolean {
   return halves.length >= 2 && halves.every((half) => ACTION_VERB.test(half) && half.length >= 3)
 }
 
-// ————————————————————— 单个检查项（按 checkAtomic 的固定顺序排列） —————————————————————
+/* ───────────── 二、单个检查项（按 checkAtomic 的固定顺序排列） ───────────── */
 
 function newIssue(code: AtomicityCode, severity: AtomicitySeverity, message: string): AtomicityIssue {
   return { code, severity, message }
@@ -131,14 +129,12 @@ function newIssue(code: AtomicityCode, severity: AtomicitySeverity, message: str
 
 /** 缺目标：子代理不知道该干什么 */
 function goalIssues(goal: string): AtomicityIssue[] {
-  if (goal !== '') return []
-  return [newIssue('NO_GOAL', 'error', '缺少单一目标（goal 为空）')]
+  return goal === '' ? [newIssue('NO_GOAL', 'error', '缺少单一目标（goal 为空）')] : []
 }
 
 /** 缺主产物：做完了没有可交付的东西 */
 function deliverableIssues(deliverable: string): AtomicityIssue[] {
-  if (deliverable !== '') return []
-  return [newIssue('NO_DELIVERABLE', 'error', '缺少主产物（deliverable 为空）')]
+  return deliverable === '' ? [newIssue('NO_DELIVERABLE', 'error', '缺少主产物（deliverable 为空）')] : []
 }
 
 /** 缺验收：没法判断算不算做完；空白字符串等于没写 */
@@ -161,8 +157,9 @@ function titleIssues(title: string): AtomicityIssue[] {
 
 /** 工作量：large 表示单个子代理一趟干不完，必须继续拆 */
 function workloadIssues(subtask: Subtask): AtomicityIssue[] {
-  if (subtask.workload !== 'large') return []
-  return [newIssue('WORKLOAD_LARGE', 'error', '工作量超出单个子代理一趟能做完的范围（workload=large），必须继续拆小')]
+  return subtask.workload === 'large'
+    ? [newIssue('WORKLOAD_LARGE', 'error', '工作量超出单个子代理一趟能做完的范围（workload=large），必须继续拆小')]
+    : []
 }
 
 /** 多目标：只拦"两件要分别动手、各自带产物"的真问题；并列词只提示 */
@@ -186,11 +183,15 @@ function readOnlyConflictIssues(deliverable: string, readOnly: boolean): Atomici
 function acceptanceShapeIssues(subtask: Subtask): AtomicityIssue[] {
   const issues: AtomicityIssue[] = []
   if (subtask.acceptance.length > ACCEPTANCE_MAX) {
-    issues.push(newIssue('TOO_MANY_ACCEPTANCE', 'warn', `验收项偏多（${subtask.acceptance.length} 条），建议并成 ${ACCEPTANCE_MAX} 条以内`))
+    issues.push(
+      newIssue('TOO_MANY_ACCEPTANCE', 'warn', `验收项偏多（${subtask.acceptance.length} 条），建议并成 ${ACCEPTANCE_MAX} 条以内`),
+    )
   }
   for (const item of subtask.acceptance) {
     if (item.text.length > ACCEPTANCE_TEXT_MAX) {
-      issues.push(newIssue('ACCEPTANCE_TOO_LONG', 'warn', `验收 ${item.id} 的文字偏长（${item.text.length} 字），建议压到 ${ACCEPTANCE_TEXT_MAX} 字内`))
+      issues.push(
+        newIssue('ACCEPTANCE_TOO_LONG', 'warn', `验收 ${item.id} 的文字偏长（${item.text.length} 字），建议压到 ${ACCEPTANCE_TEXT_MAX} 字内`),
+      )
     }
   }
   return issues
@@ -206,7 +207,7 @@ function dependencyIssues(dependsOn: readonly string[], ids: readonly string[]):
   return issues
 }
 
-// ————————————————————— 对外入口 —————————————————————
+/* ───────────── 三、对外入口 ───────────── */
 
 /**
  * 检查一个子任务是否原子。

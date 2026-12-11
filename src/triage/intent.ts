@@ -1,4 +1,4 @@
-// 意图解析与校验（9.1.0 第六次全量重写）。
+// 意图解析与校验（兼容层源码重写，判定顺序与过滤口径不变）。
 //
 // 四类结论：
 //   ask    —— 需要先向用户确认（用户明确要求先问，或任务信息确实不足）
@@ -12,13 +12,12 @@
 //   2) 校验模型生成的问题确实是"具体、能回答、能对上任务"的问题；
 //   3) 保留独立的 classifyIntent 入口，供单测与工具复用（不参与主流程）。
 //
-// 第六次的组织方式（与第五次逐条对应）：
+// 组织方式：
 //   ── QUESTION_GATES：一条问题被判"不合格"的全部理由，命中任一即拒收；
 //   ── GROUNDING：两字片段 + 数字/英文锚点，判断问题是否扎根在任务里；
 //   ── KIND_MATCHERS：kind 同义写法的有序匹配表，先命中先算；
 //   ── 三个入口：validateQuestions 只走过滤表，parseIntentPayload 只走收窄表，
 //      classifyIntent 负责"模型调用 → 收窄 → 兜底"的顺序。
-// 判定顺序、过滤口径、兜底文字与第五次完全一致，行为差异应为零。
 
 import type { Failure } from '../core/errors.js'
 import { clampText } from '../core/text.js'
@@ -34,7 +33,7 @@ export interface IntentResult {
   source: 'model' | 'fallback'
 }
 
-/** 意图提示词：原文与第五次逐字一致（提示词改了就等于改了行为） */
+/** 意图提示词：原文逐字保持稳定（提示词改了就等于改了行为） */
 export const INTENT_INSTRUCTION = [
   '判断这条用户消息属于哪一类，只输出一个 JSON：',
   '{"kind":"ask|meta|clear|ignore","questions":["需要问用户的具体问题"],"reason":"不超过30字"}',
@@ -46,7 +45,7 @@ export const INTENT_INSTRUCTION = [
   '不许问"你要我问什么""哪些地方需要确认"这种空话，也不许问"是/否"废话题。',
 ].join('\n')
 
-/* ── 一、问题过滤口径 ─────────────────────────────────────────────── */
+/* ───────────── 一、问题过滤口径 ───────────── */
 
 /** 空话问题：等于把"该问什么"又丢回给用户，问了也补不出信息 */
 const FILLER_QUESTION =
@@ -85,7 +84,7 @@ function isRejectedQuestion(question: string): boolean {
   return QUESTION_GATES.some((gate) => gate.reject(question))
 }
 
-/* ── 二、问题是否"扎根"在任务里 ───────────────────────────────────── */
+/* ───────────── 二、问题是否"扎根"在任务里 ───────────── */
 
 /** 两字片段：中文里最小的、能表达含义的比对单位 */
 const GRAM_SIZE = 2
@@ -135,7 +134,7 @@ export function validateQuestions(questions: readonly string[], task: string): s
   return accepted
 }
 
-/* ── 三、kind 收窄 ─────────────────────────────────────────────────── */
+/* ───────────── 三、kind 收窄 ───────────── */
 
 type KindMatcher = { readonly kind: IntentKind; readonly hit: (value: string, has: (word: string) => boolean) => boolean }
 
@@ -178,7 +177,7 @@ export function parseIntentPayload(text: string): IntentResult | null {
   return { kind, questions, reason, source: 'model' }
 }
 
-/* ── 四、独立入口（兼容用） ────────────────────────────────────────── */
+/* ───────────── 四、独立入口（兼容用） ───────────── */
 
 export interface IntentDeps {
   callModel?: (prompt: string) => Promise<{ ok: true; text: string } | { ok: false; error: Failure }>

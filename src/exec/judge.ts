@@ -1,4 +1,4 @@
-// 独立评审（9.1.0 第六次全量重写；输入口径与第二次至第五次完全一致，只重排实现与措辞）。
+// 独立评审（兼容层源码重写；输入口径与对外契约不变）。
 //
 // 病根：把子代理自己的话当评审依据，等于让被评审者自己写证词；子代理越会写，评审越容易过。
 //
@@ -54,6 +54,8 @@ export interface ParsedJudge {
   reason: string
 }
 
+/* ── 一、解析阈值 ─────────────────────────────────────────────────── */
+
 /** 评审缺口最多 5 条：太多会淹没"最该先补的那一条" */
 const MAX_JUDGE_GAPS = 5
 const MAX_GAP_CHARS = 200
@@ -63,9 +65,10 @@ const DEFAULT_SCORE_PASSED = 80
 const DEFAULT_SCORE_FAILED = 30
 /** 机器核验没过却判"通过"时，评审分被压到这个上限 */
 const CEILING_WHEN_MACHINE_FAILED = 40
-
 /** 任务原文进提示词前的截断长度：够看懂目标，不把整段长文塞进评审 */
 const MAX_TASK_CHARS = 240
+
+/* ── 二、解析：输出不合规就是"没有结论" ───────────────────────────── */
 
 /** 分数归一：四舍五入后夹到 0-100，外面再传脏值也只会在合法区间里 */
 function clampScore(raw: number): number {
@@ -80,14 +83,11 @@ export function parseJudgePayload(text: string): ParsedJudge | null {
   const fallback = record.pass ? DEFAULT_SCORE_PASSED : DEFAULT_SCORE_FAILED
   const score = clampScore(readNumber(record.score, fallback))
   const gaps = readStringArray(pickArray(record, ['gaps', 'issues', 'problems']), MAX_JUDGE_GAPS, MAX_GAP_CHARS)
-  const reason = (pickString(record, ['reason', 'why', 'conclusion'], MAX_REASON_CHARS) ?? '').slice(
-    0,
-    MAX_REASON_CHARS,
-  )
+  const reason = (pickString(record, ['reason', 'why', 'conclusion'], MAX_REASON_CHARS) ?? '').slice(0, MAX_REASON_CHARS)
   return { passed: record.pass, score, gaps, reason }
 }
 
-// ——————————————————————— 提示词素材：每一行都来自机器事实 ———————————————————————
+/* ── 三、提示词素材：每一行都来自机器事实 ─────────────────────────── */
 
 /** 验收标准：来自计划原文（子代理改写的一律不采信） */
 function acceptanceLines(subtask: Subtask): string {
@@ -174,18 +174,33 @@ export function buildJudgePrompt(input: JudgeInput): string {
   return [...header, ...machineFactsBlock(subtask, verify), ...declarationBlock(report), ...footer].join('\n')
 }
 
-// ——————————————————————— 判定：机器事实优先 ———————————————————————
+/* ── 四、判定：机器事实优先 ───────────────────────────────────────── */
 
 /** 机器核验没通过时，评审声称的"通过"一律作废，缺口用机器缺口顶上 */
 function overridePassing(parsed: ParsedJudge, verify: VerifyOutcome): JudgeOutcome {
-  const gaps =
-    verify.gaps.length > 0 ? verify.gaps.slice(0, MAX_JUDGE_GAPS) : ['机器核验未通过，评审不能判通过']
+  const gaps = verify.gaps.length > 0 ? verify.gaps.slice(0, MAX_JUDGE_GAPS) : ['机器核验未通过，评审不能判通过']
   return {
     passed: false,
     score: Math.min(parsed.score, CEILING_WHEN_MACHINE_FAILED),
     gaps,
     reason: '机器核验未通过，评审不能判通过',
   }
+}
+
+/** 解析失败：按不通过处理，绝不默认通过（0 分是为了让看板一眼看出"没评审成"） */
+function unparsableOutcome(): JudgeOutcome {
+  return {
+    passed: false,
+    score: 0,
+    gaps: ['评审输出不是合法 JSON（按不通过处理）'],
+    reason: '评审输出不可解析',
+  }
+}
+
+/** 评审明确判不通过：缺口优先用评审给的，没给就用理由兜底 */
+function rejectedOutcome(parsed: ParsedJudge): JudgeOutcome {
+  const gaps = parsed.gaps.length > 0 ? parsed.gaps : [parsed.reason || '评审没有给出具体缺口']
+  return { passed: false, score: parsed.score, gaps, reason: parsed.reason || '评审未通过' }
 }
 
 /**
@@ -202,22 +217,12 @@ export async function judgeReport(
   if (!answer.ok) return fail(answer.error)
 
   const parsed = parseJudgePayload(answer.value)
-  if (!parsed) {
-    return ok({
-      passed: false,
-      score: 0,
-      gaps: ['评审输出不是合法 JSON（按不通过处理）'],
-      reason: '评审输出不可解析',
-    })
-  }
+  if (!parsed) return ok(unparsableOutcome())
 
   const machinePassed = input.verify.passed && input.verify.evidenceOk
   if (!machinePassed && parsed.passed) return ok(overridePassing(parsed, input.verify))
 
-  if (!parsed.passed) {
-    const gaps = parsed.gaps.length > 0 ? parsed.gaps : [parsed.reason || '评审没有给出具体缺口']
-    return ok({ passed: false, score: parsed.score, gaps, reason: parsed.reason || '评审未通过' })
-  }
+  if (!parsed.passed) return ok(rejectedOutcome(parsed))
 
   return ok({ passed: true, score: parsed.score, gaps: [], reason: parsed.reason || '通过' })
 }
