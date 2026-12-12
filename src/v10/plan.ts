@@ -23,6 +23,7 @@ import type {
 import { DEFAULT_BUDGET, MAX_PACKAGES, SCHEMA_VERSION, numOf } from './types.js';
 import { acceptanceId, laneId, mergeId, newNonce, newPlanId, packageId, stableId } from './ids.js';
 import { defaultNodeBudget, estimateNodeTokens } from './ledger.js';
+import { applyConsensusEffort } from './effort.js';
 import { validateExpansion, validateGraph } from './graph.js';
 
 /** 包草稿：规划器的输出，展开前的形态 */
@@ -68,6 +69,10 @@ export interface MergeDraft {
   deliverable: string;
   acceptance: string[];
   quality: string[];
+  /** 确定性装配策略；缺省时按产出内容自动判断（JSON 合并 / 文本拼接） */
+  assemble?: { mode: 'auto' | 'concat' | 'json' | 'none'; separator?: string };
+  /** 共享常量表：车道任务书与归并一致性都按它统一口径 */
+  constants?: Record<string, string>;
 }
 
 /** 建计划入参 */
@@ -161,7 +166,7 @@ function normalizeDeps(deps: readonly number[], count: number): string[] {
 
 /** 包草稿 → 顶层 package 节点 */
 export function packageToNode(draft: PackageDraft, index: number, total: number): WorkNode {
-  return {
+  const node: WorkNode = {
     id: packageId(index),
     kind: 'package',
     parentId: null,
@@ -192,6 +197,9 @@ export function packageToNode(draft: PackageDraft, index: number, total: number)
     failure: null,
     nonce: newNonce(),
   };
+  // 智能选档：模型票 + 规则票 + 风险下限合成最终档位，如实标注来源（问题 6/12）
+  applyConsensusEffort(node, draft.effortHint?.tier ?? draft.effort);
+  return node;
 }
 
 /** 计划级默认预算：节点上限随包数放大，token 上限保持默认，预留不超过总额 */
@@ -419,6 +427,11 @@ export function expandPackage(
   if (lanesDraft.length < 2 || lanesDraft.length > 6) {
     throw new Error(`车道数必须在 2-6 之间（收到 ${lanesDraft.length}）`);
   }
+  // 节点数上限：拆过头就拒绝（问题 8），绝不静默放行把整张图撑爆
+  const wouldBeNodes = plan.nodes.length + lanesDraft.length + 1;
+  if (wouldBeNodes > plan.budget.maxNodes) {
+    throw new Error(`展开后将达 ${wouldBeNodes} 个节点，超过计划上限 ${plan.budget.maxNodes}`);
+  }
   const match = /^P(\d+)$/.exec(packageNodeId);
   const packageIndex = match?.[1] ? Number(match[1]) : Number.NaN;
   if (!Number.isInteger(packageIndex) || packageIndex < 1) {
@@ -449,7 +462,10 @@ export function expandPackage(
 
   pkg.laneIds = laneNodes.map((lane) => lane.id);
   pkg.mergeId = mergeNode.id;
-  pkg.state = 'expanding';
+  // 走状态机迁移（ready→expanding），不直接赋值（问题 13）
+  if (!setNodeState(pkg, 'expanding', now)) {
+    throw new Error(`package ${pkg.id} 无法从 ${pkg.state} 进入 expanding`);
+  }
   // 父包不再自己花钱：清掉本层占额/用量，预算留给 lane/merge
   pkg.budget = { ...pkg.budget, reserved: 0, used: 0, requests: 0 };
   plan.nodes.push(...laneNodes, mergeNode);
@@ -478,7 +494,7 @@ function laneToNode(
     laneDeps.push(laneId(packageIndex, value));
   }
   const inherited = [...pkg.dependsOn];
-  return {
+  const lane: WorkNode = {
     id: allLaneIds[laneIndex - 1] ?? laneId(packageIndex, laneIndex),
     kind: 'lane',
     parentId: pkg.id,
@@ -509,6 +525,9 @@ function laneToNode(
     failure: null,
     nonce: newNonce(),
   };
+  // 车道同样走智能选档，避免车道把父包模型票直接当最终档（问题 6/12）
+  applyConsensusEffort(lane, draft.effort);
+  return lane;
 }
 
 /** 归并草稿 → merge 节点：依赖全部车道，主产物无显式声明时继承父包 */
@@ -550,6 +569,8 @@ function mergeToNode(
     verify: null,
     failure: null,
     nonce: newNonce(),
+    ...(draft.assemble ? { assemble: { ...draft.assemble } } : {}),
+    ...(draft.constants && Object.keys(draft.constants).length > 0 ? { constants: { ...draft.constants } } : {}),
   };
 }
 
@@ -571,9 +592,11 @@ export function resetForRetry(plan: Plan10): string[] {
     }
     if (node.state === 'running' || node.state === 'judging' || node.state === 'merging') continue;
     if (node.kind === 'package' && node.mergeId) {
-      node.state = 'expanding';
-      node.failure = null;
-      changed.push(node.id);
+      // 走状态机迁移，不直接赋值（问题 13）；blocked/skipped/waiting 都可合法回到 expanding
+      if (setNodeState(node, 'expanding')) {
+        node.failure = null;
+        changed.push(node.id);
+      }
       continue;
     }
     if (setNodeState(node, 'pending')) {

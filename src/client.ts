@@ -1,41 +1,34 @@
-/* dsh-workplan 10.1.0 · 浏览器看板（10.1 全量重写）
+/* dsh-workplan 11.0.0 · 浏览器看板（界面全量重写｜暖色可爱风）
  *
- * 这个文件只负责一件事：把宿主里正在跑的工作计划，翻译成“人一眼能看懂”的进度页。
+ * 这次重写只做一件事：把「正在跑的工作计划」翻译成一张**谁都能看懂**的进度页。
  *
- * 三条设计底线（评审时按这三条判断好坏）：
- *   1) 首屏只回答四个问题：这是什么计划、现在什么状态、现在在做什么、需要我做什么；
- *   2) 任何时刻只有一个主按钮，按状态出现（执行中也有暂停），不让用户猜该点哪个；
- *   3) 技术词（package / lane / merge / axis / expandPolicy / effort / nonce）只出现在
- *      最底部的“技术详情”里，首屏一律说人话。
- *
- * 文件结构（自上而下，每一段都能单独读）：
- *   宿主契约 → 常量 → 词典与状态表 → 视图类型 → 基础取值 →
- *   数据收窄 → 派生计算 → 格式化 → 外观状态机 → 图标与控件 →
- *   列表 → 首屏 → 证据/环节/阶段 → 结果 → 折叠详情 → 对话框 →
- *   主容器 → 样式 → 样式注入与注册
+ * 四条设计底线：
+ *   1) 首屏只回答四句话：这是什么活、现在到哪了、现在在做什么、你只需要做什么；
+ *   2) 页面上永远只有一个「最大的按钮」，它随状态自动变成：开始 / 暂停 / 继续 / 重试 / 复制问题 / 看结果；
+ *   3) 改额度、重新拆解、看技术细节这类不常用的操作，全部收进「更多」里，不吓到新手；
+ *   4) 默认就是暖色可爱风；喜欢干净的用户仍可一键切回「素雅」。
  *
  * 对外契约（宿主与单测都依赖，不得删改）：
  *   module.id = 'dsh-workplan'
  *   inject    = ['slots', 'locale', 'layout']
- *   components 见文件末尾（Dashboard / HeroCard / PlanListItem / PlanList / PackageCard /
- *              NodeCard / ResultsSection / StatePill / StateBadge / EmptyState /
- *              LoadingSkeleton / ErrorState / ConfirmDialog / BudgetDialog /
- *              HelpDialog / ArtifactDialog）
+ *   components: Dashboard / HeroCard / PlanListItem / PlanList / PackageCard / NodeCard /
+ *               ResultsSection / StatePill / StateBadge / EmptyState / LoadingSkeleton /
+ *               ErrorState / ConfirmDialog / BudgetDialog / HelpDialog / ArtifactDialog
  *   locales.zh / locales.en
  *   internals 见文件末尾导出表
  *   apply(ctx) 注册 main 与 sidebar.panellist 两个槽位
  *
- * 宿主数据接口（10.x 提供）：
+ * 宿主数据接口：
  *   GET  /dsh-workplan/v11/plans                      列表
  *   GET  /dsh-workplan/v11/plans?planId=…             详情
  *   GET  /dsh-workplan/v11/artifact?planId=…&path=…   产出文件正文
- *   POST /dsh-workplan/v11/control?planId=…&action=run|hold|resume|cancel|budget&value=…
+ *   POST /dsh-workplan/v11/control?planId=…&action=run|hold|resume|cancel|budget|replan&value=…
  *
  * 约束：
- *   - 不引入任何依赖；React 由宿主 require('react') 提供；
- *   - 不替换 DSH 根页面；只占 main / sidebar.panellist 两个槽位；
- *   - 颜色优先使用宿主 --dsw-alias-* 主题变量，回退值自带深色；
- *   - 不读取别的插件 DOM；不写全局 :root 样式；所有资源在 apply 里清理。
+ *   - 不引入任何第三方依赖；React 由宿主 require('react') 提供；
+ *   - 只占 main / sidebar.panellist 两个槽位，不替换 DSH 根页面；
+ *   - 颜色优先用宿主 --dsw-alias-* 主题变量，回退值自带暖色浅色/深色；
+ *   - 不读别的插件 DOM，不写全局 :root，所有资源在 apply 里清理。
  */
 
 /* ═══════════════════════ 一、宿主契约 ═══════════════════════ */
@@ -87,15 +80,15 @@ const h = (type: any, props?: AnyProps | null, ...children: any[]): any => {
 
 const MODULE_ID = 'dsh-workplan'
 const NAMESPACE = 'dsh-workplan'
-const STYLE_ID = 'dsh-workplan-v10-styles'
+const STYLE_ID = 'dsh-workplan-v11-styles'
 
 const PLANS_ENDPOINT = '/dsh-workplan/v11/plans'
 const CONTROL_ENDPOINT = '/dsh-workplan/v11/control'
 const ARTIFACT_ENDPOINT = '/dsh-workplan/v11/artifact'
 
-/** 列表与详情共用同一个轮询节拍：5 秒一次，既不浪费请求也不会让人干等。 */
+/** 列表与详情共用同一个轮询节拍：5 秒一次（用户确认保持 5 秒）。 */
 const POLL_MS = 5000
-/** 骨架屏那句提示语；单测和宿主都按这个文案验收。 */
+/** 骨架屏那句提示语；单测与宿主都按这个文案验收。 */
 const LOADING_LABEL = '正在读取计划…'
 /** 相对时间（“刚刚”“几分钟前”）每 30 秒刷新一次。 */
 const CLOCK_MS = 30_000
@@ -108,7 +101,7 @@ const BUDGET_PRESETS: readonly number[] = [50_000, 120_000, 300_000]
 /** 用户回答在旧宿主里只会写进备注，格式固定：`用户回答：问题 → 回答`。 */
 const ANSWER_NOTE_PATTERN = /^用户回答：(.+?)\s*→\s*(.+)$/
 
-/* ═══════════════════════ 三、词典与状态表 ═══════════════════════ */
+/* ═══════════════════════ 三、词典 ═══════════════════════ */
 
 type WpAppearance = 'plain' | 'cute'
 type MobileView = 'list' | 'detail' | 'results'
@@ -117,70 +110,208 @@ type ToastKind = 'ok' | 'err' | 'info'
 
 const LOCALE: Record<'zh' | 'en', Record<string, string>> = {
   zh: {
-    panel: '任务进度', title: '工作计划', subtitle: '复杂任务会自动拆成几步，这里看进度', listTitle: '计划',
-    refresh: '刷新', auto: '自动刷新中', help: '怎么读', helpTitle: '这个页面怎么读', helpClose: '知道了', loading: '正在读取计划…', emptyTitle: '还没有工作计划',
+    panel: '任务进度',
+    title: '工作计划',
+    subtitle: '复杂任务会自动拆成几步，这里看进度',
+    listTitle: '计划',
+    refresh: '刷新',
+    auto: '自动刷新中',
+    help: '怎么读',
+    helpTitle: '这个页面怎么读',
+    helpClose: '知道啦',
+    loading: '正在读取计划…',
+    emptyTitle: '还没有工作计划',
     emptyBody: '当你在对话里发起一个比较复杂的任务，这里会自动出现阶段、进度和结果。',
-    emptyExample: '例如：调研三个来源，整理成一份报告', retry: '重试', failed: '暂时读不到计划',
+    emptyExample: '例如：调研三个来源，整理成一份报告',
+    retry: '重试',
+    failed: '暂时读不到计划',
     failedBody: '可能是网络波动或插件正在重启；下面是上次读到的内容，可能已经过期。',
-    currentPlan: '当前计划', noDetail: '选择一个计划查看详情', back: '返回列表',
-    progress: '进度', doneLabel: '已完成', doingLabel: '正在进行', waitingLabel: '在等前面', blockedLabel: '卡住了',
-    skippedLabel: '已跳过', totalSteps: '个环节', steps: '环节', needYou: '你需要做什么',
-    nowDoing: '现在在做什么', nextUp: '接下来', evidence: '检查结果', tech: '技术详情（给排查问题用）',
-    usage: '用量与额度', decisions: '操作记录', notes: '过程记录', pause: '暂停', resume: '继续执行',
-    run: '开始执行', retryStep: '重试没通过的环节', cancel: '取消计划', confirmCancel: '确认取消',
-    keep: '先不取消', copyQuestion: '复制问题', copied: '问题已复制，请切回对话窗口粘贴',
-    cancelTitle: '取消这个计划？', cancelBody: '取消后会马上停止，已经做好的部分会保留。之后可以在「已结束」里找到它。',
-    actionOk: '操作完成', actionFail: '这次没有成功，请再试一次', loadFailed: '这个计划暂时打不开',
-    legacy: '旧版本记录', legacyBody: '这是旧版本留下的记录，只能查看，不能暂停或取消。',
-    budgetTitle: '调整额度', budgetBody: '额度越大，能做的越多，花的时间也越长。', save: '保存',
-    more: '更多', viewResults: '查看结果', cancelled: '已取消', cancelledBody: '没做完的部分不会再执行，已经做完的环节保留着。',
-    waiting: '等待中', prepared: '已准备好', preparing: '正在准备', unknown: '状态未知',
-    appearanceLabel: '界面外观', appearancePlain: '素雅', appearanceCute: '可爱',
-    appearanceToCute: '一键切换到可爱风格', appearanceToPlain: '一键切换到素雅风格',
-    appearanceHint: '一键切换界面外观；素雅和可爱都会自动适配深色/浅色模式',
-    appearanceHelp: '点右上角的小开关，可以在“素雅”和“可爱”之间一键切换；两种外观都会自动跟着深色/浅色模式变。',
-    step: '第 {n} 阶段', lanesCount: '{n} 个可以同时做的小任务', mergeTitle: '汇总结果',
-    checksAllPass: '检查全部通过', checksSummary: '{pass} 项通过，{fail} 项未通过',
-    noChecks: '还没有检查结果', artifacts: '产出文件', showDetails: '展开查看', hideDetails: '收起',
-    planId: '计划编号', updatedAt: '最后更新', finishedAt: '完成时间', createdAt: '创建时间',
-    budgetPresetLow: '少一点（5 万）', budgetPresetDefault: '默认（12 万）', budgetPresetHigh: '多一点（30 万）',
-    budgetMin: '最少 2000 tokens', budgetSaved: '额度已保存，下次刷新生效', tokens: 'tokens',
-    refreshHint: '每 5 秒自动刷新', noQuestions: '没有需要你回答的问题', failureReason: '为什么没做成',
-    fallbackTask: '未命名计划', unnamed: '（未命名）',
+    currentPlan: '当前计划',
+    noDetail: '在左边选一个计划，就能看到详情',
+    back: '返回',
+    progress: '进度',
+    doneLabel: '已完成',
+    doingLabel: '正在进行',
+    waitingLabel: '在等前面',
+    blockedLabel: '卡住了',
+    skippedLabel: '已跳过',
+    totalSteps: '个环节',
+    steps: '环节',
+    needYou: '你只需要做',
+    nowDoing: '现在在做什么',
+    nextUp: '接下来',
+    evidence: '检查结果',
+    tech: '技术细节（排查问题用）',
+    usage: '用量与额度',
+    decisions: '操作记录',
+    notes: '过程记录',
+    pause: '暂停',
+    resume: '继续执行',
+    run: '开始执行',
+    retryStep: '重试没通过的环节',
+    cancel: '取消计划',
+    confirmCancel: '确认取消',
+    keep: '先不取消',
+    copyQuestion: '复制问题',
+    copied: '问题已复制，请切回对话窗口粘贴',
+    cancelTitle: '确定要取消这个计划吗？',
+    cancelBody: '取消后会马上停止，已经做好的部分会保留。之后可以在「已结束」里找到它。',
+    actionOk: '操作完成',
+    actionFail: '这次没有成功，请再试一次',
+    loadFailed: '这个计划暂时打不开',
+    legacy: '旧版本记录',
+    legacyBody: '这是旧版本留下的记录，只能查看，不能暂停或取消。',
+    budgetTitle: '调整额度',
+    budgetBody: '额度越大，能做的越多，花的时间也越长。',
+    save: '保存',
+    more: '更多',
+    moreHint: '不常用的操作都在这里',
+    viewResults: '查看结果',
+    cancelled: '已取消',
+    cancelledBody: '没做完的部分不会再执行，已经做完的环节保留着。',
+    waiting: '等待中',
+    prepared: '已准备好',
+    preparing: '正在准备',
+    unknown: '状态未知',
+    appearanceLabel: '界面外观',
+    appearancePlain: '素雅',
+    appearanceCute: '暖可爱',
+    appearanceToCute: '一键切换到暖色可爱风',
+    appearanceToPlain: '一键切换到素雅风',
+    appearanceHint: '一键切换界面外观；两种外观都会自动适配深色/浅色模式',
+    appearanceHelp: '点右上角的小开关，可以在「素雅」和「暖可爱」之间一键切换。',
+    step: '第 {n} 阶段',
+    lanesCount: '{n} 个可以同时做的小任务',
+    mergeTitle: '汇总结果',
+    checksAllPass: '检查全部通过',
+    checksSummary: '{pass} 项通过，{fail} 项未通过',
+    noChecks: '还没有检查结果',
+    artifacts: '产出文件',
+    showDetails: '展开查看',
+    hideDetails: '收起',
+    planId: '计划编号',
+    updatedAt: '最后更新',
+    finishedAt: '完成时间',
+    createdAt: '创建时间',
+    budgetPresetLow: '少一点（5 万）',
+    budgetPresetDefault: '默认（12 万）',
+    budgetPresetHigh: '多一点（30 万）',
+    budgetMin: '最少 2000 tokens',
+    budgetSaved: '额度已保存，下次刷新生效',
+    tokens: 'tokens',
+    refreshHint: '每 5 秒自动刷新',
+    noQuestions: '没有需要你回答的问题',
+    failureReason: '为什么没做成',
+    fallbackTask: '未命名计划',
+    unnamed: '（未命名）',
+    replan: '重新拆解',
+    replanHint: '结构不合适时才会用到；已完成的部分不会重跑',
+    confirmReplan: '确认重新拆解',
+    confirmReplanBody: '会按原任务重新拆分计划，已经完成的环节会尽量保留，不会白跑。',
   },
   en: {
-    panel: 'Task progress', title: 'Workplan', subtitle: 'Complex tasks are split into steps; progress appears here', listTitle: 'Plans',
-    refresh: 'Refresh', auto: 'Auto-refresh', help: 'How to read', helpTitle: 'How to read this page', helpClose: 'Got it', loading: 'Loading plan…', emptyTitle: 'No plan yet',
+    panel: 'Task progress',
+    title: 'Workplan',
+    subtitle: 'Complex tasks are split into steps; progress appears here',
+    listTitle: 'Plans',
+    refresh: 'Refresh',
+    auto: 'Auto-refresh',
+    help: 'How to read',
+    helpTitle: 'How to read this page',
+    helpClose: 'Got it',
+    loading: 'Loading plan…',
+    emptyTitle: 'No plan yet',
     emptyBody: 'Start a complex task in the chat; steps, progress and results will appear here.',
-    emptyExample: 'Example: research three sources and write a report', retry: 'Retry', failed: 'Cannot load plans',
+    emptyExample: 'Example: research three sources and write a report',
+    retry: 'Retry',
+    failed: 'Cannot load plans',
     failedBody: 'Network or plugin restart in progress. Below is the last loaded content, possibly stale.',
-    currentPlan: 'Current plan', noDetail: 'Select a plan on the left', back: 'Back',
-    progress: 'Progress', doneLabel: 'Done', doingLabel: 'In progress', waitingLabel: 'Waiting', blockedLabel: 'Blocked',
-    skippedLabel: 'Skipped', totalSteps: 'steps', steps: 'Steps', needYou: 'What you need to do',
-    nowDoing: 'Happening now', nextUp: 'Next', evidence: 'Checks', tech: 'Technical details',
-    usage: 'Usage & budget', decisions: 'Activity', notes: 'Notes', pause: 'Pause', resume: 'Resume',
-    run: 'Start', retryStep: 'Retry failed step', cancel: 'Cancel plan', confirmCancel: 'Confirm cancel',
-    keep: 'Keep plan', copyQuestion: 'Copy question', copied: 'Copied. Paste it back in the chat.',
-    cancelTitle: 'Cancel this plan?', cancelBody: 'It stops immediately; completed work is kept. You can find it under Ended later.',
-    actionOk: 'Done', actionFail: 'Action failed. Please try again.', loadFailed: 'This plan cannot be opened',
-    legacy: 'Legacy record', legacyBody: 'This is a legacy record: read-only, cannot pause or cancel.',
-    budgetTitle: 'Adjust budget', budgetBody: 'A larger budget allows more work and takes longer.', save: 'Save',
-    more: 'More', viewResults: 'View results', cancelled: 'Cancelled', cancelledBody: 'Unfinished steps will not run; completed steps are kept.',
-    waiting: 'Waiting', prepared: 'Ready', preparing: 'Preparing', unknown: 'Unknown state',
-    appearanceLabel: 'Appearance', appearancePlain: 'Plain', appearanceCute: 'Cute',
-    appearanceToCute: 'Switch to the cute style', appearanceToPlain: 'Switch to the plain style',
+    currentPlan: 'Current plan',
+    noDetail: 'Pick a plan on the left',
+    back: 'Back',
+    progress: 'Progress',
+    doneLabel: 'Done',
+    doingLabel: 'In progress',
+    waitingLabel: 'Waiting',
+    blockedLabel: 'Blocked',
+    skippedLabel: 'Skipped',
+    totalSteps: 'steps',
+    steps: 'Steps',
+    needYou: 'What you need to do',
+    nowDoing: 'Happening now',
+    nextUp: 'Next',
+    evidence: 'Checks',
+    tech: 'Technical details',
+    usage: 'Usage & budget',
+    decisions: 'Activity',
+    notes: 'Notes',
+    pause: 'Pause',
+    resume: 'Resume',
+    run: 'Start',
+    retryStep: 'Retry failed step',
+    cancel: 'Cancel plan',
+    confirmCancel: 'Confirm cancel',
+    keep: 'Keep plan',
+    copyQuestion: 'Copy question',
+    copied: 'Copied. Paste it back in the chat.',
+    cancelTitle: 'Cancel this plan?',
+    cancelBody: 'It stops immediately; completed work is kept. You can find it under Ended later.',
+    actionOk: 'Done',
+    actionFail: 'Action failed. Please try again.',
+    loadFailed: 'This plan cannot be opened',
+    legacy: 'Legacy record',
+    legacyBody: 'This is a legacy record: read-only, cannot pause or cancel.',
+    budgetTitle: 'Adjust budget',
+    budgetBody: 'A larger budget allows more work and takes longer.',
+    save: 'Save',
+    more: 'More',
+    moreHint: 'Less common actions live here',
+    viewResults: 'View results',
+    cancelled: 'Cancelled',
+    cancelledBody: 'Unfinished steps will not run; completed steps are kept.',
+    waiting: 'Waiting',
+    prepared: 'Ready',
+    preparing: 'Preparing',
+    unknown: 'Unknown state',
+    appearanceLabel: 'Appearance',
+    appearancePlain: 'Plain',
+    appearanceCute: 'Warm',
+    appearanceToCute: 'Switch to the warm cute style',
+    appearanceToPlain: 'Switch to the plain style',
     appearanceHint: 'One-click appearance switch; both styles adapt to dark and light mode',
-    appearanceHelp: 'Use the switch at the top right to flip between “Plain” and “Cute” in one click; both follow dark and light mode automatically.',
-    step: 'Step {n}', lanesCount: '{n} parallel tasks', mergeTitle: 'Merge results',
-    checksAllPass: 'All checks passed', checksSummary: '{pass} passed, {fail} failed',
-    noChecks: 'No checks yet', artifacts: 'Artifacts', showDetails: 'Show details', hideDetails: 'Hide',
-    planId: 'Plan ID', updatedAt: 'Updated', finishedAt: 'Finished', createdAt: 'Created',
-    budgetPresetLow: 'Lower (50k)', budgetPresetDefault: 'Default (120k)', budgetPresetHigh: 'Higher (300k)',
-    budgetMin: 'Minimum 2000 tokens', budgetSaved: 'Budget saved; effective after refresh', tokens: 'tokens',
-    refreshHint: 'Refreshes every 5s', noQuestions: 'No questions for you', failureReason: 'Why it failed',
-    fallbackTask: 'Untitled plan', unnamed: '(untitled)',
+    appearanceHelp: 'Use the switch at the top right to flip between “Plain” and “Warm” in one click.',
+    step: 'Step {n}',
+    lanesCount: '{n} parallel tasks',
+    mergeTitle: 'Merge results',
+    checksAllPass: 'All checks passed',
+    checksSummary: '{pass} passed, {fail} failed',
+    noChecks: 'No checks yet',
+    artifacts: 'Artifacts',
+    showDetails: 'Show details',
+    hideDetails: 'Hide',
+    planId: 'Plan ID',
+    updatedAt: 'Updated',
+    finishedAt: 'Finished',
+    createdAt: 'Created',
+    budgetPresetLow: 'Lower (50k)',
+    budgetPresetDefault: 'Default (120k)',
+    budgetPresetHigh: 'Higher (300k)',
+    budgetMin: 'Minimum 2000 tokens',
+    budgetSaved: 'Budget saved; effective after refresh',
+    tokens: 'tokens',
+    refreshHint: 'Refreshes every 5s',
+    noQuestions: 'No questions for you',
+    failureReason: 'Why it failed',
+    fallbackTask: 'Untitled plan',
+    unnamed: '(untitled)',
+    replan: 'Re-split',
+    replanHint: 'Only when the structure is wrong; completed work is not re-run',
+    confirmReplan: 'Confirm re-split',
+    confirmReplanBody: 'The plan will be split again from the same task; finished steps are kept when possible.',
   },
 }
+
+/* ═══════════════════════ 四、状态表 ═══════════════════════ */
 
 interface StateMeta {
   label: string
@@ -189,19 +320,17 @@ interface StateMeta {
   icon: string
 }
 
-/** 计划级状态：标签就是首屏那一行大字，hint 是下面那句解释。 */
 const PLAN_STATES: Record<string, StateMeta> = {
   'awaiting-confirm': { label: '需要你确认', hint: '有一个关键问题需要你先回答，计划才能继续。', tone: 'warn', icon: 'alert' },
-  ready: { label: '已准备好', hint: '计划已经生成，可以开始执行。', tone: 'accent', icon: 'play' },
-  running: { label: '正在执行', hint: '正在按计划做事；不需要一直盯着，有问题会提示你。', tone: 'busy', icon: 'clock' },
-  paused: { label: '已暂停', hint: '计划停在当前进度；继续后会从断点接着做。', tone: 'idle', icon: 'pause' },
+  ready: { label: '已准备好', hint: '计划已经生成，点一下「开始执行」就开工。', tone: 'accent', icon: 'play' },
+  running: { label: '正在执行', hint: '正在按计划做事；不用一直盯着，有问题会提示你。', tone: 'busy', icon: 'clock' },
+  paused: { label: '已暂停', hint: '计划停在当前进度；点「继续执行」会从断点接着做。', tone: 'idle', icon: 'pause' },
   blocked: { label: '卡住了', hint: '有环节没有通过；重试只会补没通过的，不会重跑已完成的。', tone: 'bad', icon: 'alert' },
-  done: { label: '已完成', hint: '全部环节都通过检查，结果可以查看了。', tone: 'ok', icon: 'check' },
+  done: { label: '已完成', hint: '全部环节都通过检查，结果可以看了。', tone: 'ok', icon: 'check' },
   cancelled: { label: '已取消', hint: '没做完的部分不会再执行。', tone: 'skip', icon: 'cancel' },
   draft: { label: '正在准备', hint: '正在拆解计划，请稍等。', tone: 'busy', icon: 'clock' },
 }
 
-/** 环节级状态：只出现在阶段卡片内部，措辞更短。 */
 const NODE_STATES: Record<string, StateMeta> = {
   pending: { label: '还没开始', hint: '', tone: 'idle', icon: 'circle' },
   ready: { label: '准备执行', hint: '', tone: 'accent', icon: 'play' },
@@ -217,7 +346,6 @@ const NODE_STATES: Record<string, StateMeta> = {
 
 const UNKNOWN_META: StateMeta = { label: '状态未知', hint: '', tone: 'idle', icon: 'circle' }
 
-/** 决策日志里的动作 → 人话。看不懂的词就写“做了一次操作”，不硬编造。 */
 const ACTION_LABELS: Record<string, string> = {
   expand: '把这个阶段拆成了几步',
   'skip-expand': '这个阶段不需要再拆',
@@ -229,9 +357,8 @@ const ACTION_LABELS: Record<string, string> = {
   judge: '独立复核',
 }
 
-/* ═══════════════════════ 四、视图类型 ═══════════════════════ */
+/* ═══════════════════════ 五、视图类型 ═══════════════════════ */
 
-/** 列表里的一行：只留渲染要用的字段，服务端多给的不带进界面。 */
 interface PlanRow {
   planId: string
   sessionId: string | null
@@ -357,7 +484,7 @@ interface DashboardToast {
   text: string
 }
 
-/* ═══════════════════════ 五、基础取值 ═══════════════════════ */
+/* ═══════════════════════ 六、基础取值与数据收窄 ═══════════════════════ */
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -379,12 +506,7 @@ function stringListOf(value: unknown): string[] {
   return Array.isArray(value) ? value.map(textOf).filter(Boolean) : []
 }
 
-/* ═══════════════════════ 六、数据收窄 ═══════════════════════ */
-
-/**
- * 列表收窄：坏行直接丢掉（宁可少一行，也不要渲染半条数据），
- * 按更新时间倒序，最近动过的排最前。
- */
+/** 列表收窄：坏行直接丢掉，按更新时间倒序。 */
 function normalizeList(raw: unknown): PlanRow[] {
   if (!isRecord(raw) || !Array.isArray(raw.plans)) return []
   const rows: PlanRow[] = []
@@ -431,7 +553,6 @@ function commandViewOf(raw: Record<string, unknown>): CommandView {
   }
 }
 
-/** 报告收窄：只保留界面真正会画出来的字段；缺字段就是空数组/空对象，不猜。 */
 function reportViewOf(raw: unknown): NodeReportView | null {
   if (!isRecord(raw)) return null
   return {
@@ -495,11 +616,6 @@ function decisionViewOf(entry: Record<string, unknown>): { at: number; nodeId: s
   }
 }
 
-/**
- * 已确认口径：10.1 以后宿主会给结构化的 answers；
- * 旧宿主没有这个字段，只把回答写进备注，所以从备注里按固定格式读回来。
- * 两处都有时以结构化 answers 为准，避免同一句回答重复两遍。
- */
 function answersOf(plan: Record<string, unknown>, notes: readonly string[]): PlanAnswerView[] {
   const structured = Array.isArray(plan.answers)
     ? plan.answers
@@ -531,7 +647,6 @@ function usageOf(raw: unknown): PlanDetailView['usage'] {
   }
 }
 
-/** 详情收窄：根上没有 planId 就当作坏数据返回 null，界面会走“打不开”分支。 */
 function normalizeDetail(raw: unknown): PlanDetailView | null {
   if (!isRecord(raw)) return null
   const plan = isRecord(raw.plan) ? raw.plan : raw
@@ -601,13 +716,7 @@ function groupNodes(nodes: readonly PlanNodeView[]): NodeGroups {
   return groups
 }
 
-/**
- * 总进度只统计“真正派了子代理的叶子环节”：
- *   - 归并（merge）是阶段内部的汇总动作，不是一次独立派活，不计数；
- *   - 已经展开成子环节的父包不计数，否则一个包和它的 3 条车道会被算成 4 件事；
- *   - 没展开的包本身就是一次派活，照常计数。
- * 这样分母才会和用户看到的“环节”数量对得上。
- */
+/** 总进度只统计“真正派了子代理的叶子环节”：归并和已展开的父包都不重复计数。 */
 function countsOf(nodes: readonly PlanNodeView[]): PlanCounts {
   const expandedParentIds = new Set<string>()
   for (const node of nodes) {
@@ -630,7 +739,6 @@ function countsOf(nodes: readonly PlanNodeView[]): PlanCounts {
   return counts
 }
 
-/** 百分比：宿主给了进度条数据就用它，没给就用我们自己的叶子统计算。 */
 function percentOf(detail: PlanDetailView): number {
   if (detail.progress.total > 0) {
     return detail.progress.percent || Math.round((detail.progress.done / detail.progress.total) * 100)
@@ -648,15 +756,11 @@ function blockedNodes(detail: PlanDetailView): PlanNodeView[] {
   return detail.nodes.filter((node) => node.state === 'blocked')
 }
 
-/** 失败原因按可信度排序：公开说法 > 内部说法 > 检查缺口 > 报告结论。 */
 function failureText(node: PlanNodeView): string {
   return node.failure?.publicMessage || node.failure?.message || node.verify?.gaps?.[0] || node.report?.summary || ''
 }
 
-/**
- * 主按钮：一个状态只有一个，且一定和“现在最该做的事”一致。
- * 执行中即使宿主没给 next，也必须有暂停，不能让用户以为卡死了。
- */
+/** 主按钮：一个状态只有一个，且一定和“现在最该做的事”一致。 */
 function primaryActionOf(detail: PlanDetailView): PrimaryAction | null {
   if (detail.legacy) return null
   switch (detail.state) {
@@ -690,7 +794,6 @@ function nodeDisplayTitle(node: PlanNodeView): string {
   return node.title || node.goal || node.deliverable || '未命名环节'
 }
 
-/** “现在在做什么”：执行中不能退化成“还没有开始”，否则用户会以为没跑。 */
 function nowDoingText(detail: PlanDetailView, running: readonly PlanNodeView[]): string {
   if (running.length > 0) return running.slice(0, 2).map(nodeDisplayTitle).join('、')
   switch (detail.state) {
@@ -705,7 +808,7 @@ function nowDoingText(detail: PlanDetailView, running: readonly PlanNodeView[]):
     case 'awaiting-confirm':
       return '在等你的回答，回答完会自动继续。'
     case 'ready':
-      return '还没有开始，点“开始执行”就会开始。'
+      return '还没有开始，点「开始执行」就会开始。'
     case 'draft':
       return '正在拆解计划，请稍等。'
     case 'cancelled':
@@ -715,7 +818,6 @@ function nowDoingText(detail: PlanDetailView, running: readonly PlanNodeView[]):
   }
 }
 
-/** “你需要做什么”：只写一句，不需要做事就明确写“不需要”。 */
 function needYouText(detail: PlanDetailView): string {
   switch (detail.state) {
     case 'awaiting-confirm': {
@@ -725,24 +827,20 @@ function needYouText(detail: PlanDetailView): string {
         : '先回答下面的问题；回答之后计划会自动继续。'
     }
     case 'blocked':
-      return '可以点“重试没通过的环节”再试一次；一直不行就取消，回对话里换方法。'
+      return '点「重试没通过的环节」再试一次；一直不行就取消，回对话里换方法。'
     case 'done':
       return '不需要你做什么，结果已经可以看了。'
     case 'cancelled':
       return '这个计划已经取消，不需要你做什么。'
     case 'paused':
-      return '想继续就点“继续执行”；不想做了可以取消。'
+      return '想继续就点「继续执行」；不想做了可以取消。'
     case 'ready':
-      return '点“开始执行”就可以。'
+      return '点「开始执行」就可以。'
     default:
       return '不需要你做什么，有问题我会在这里提示你。'
   }
 }
 
-/**
- * 骨架屏判定：只有“还没有任何详情”时才显示。
- * 关键修复：后台每 5 秒刷新会让 loading 变 true，若已有详情还切骨架屏，整页会每 5 秒闪一次。
- */
 function shouldShowDetailSkeleton(loading: boolean, detail: PlanDetailView | null, error: string | null, rowCount: number): boolean {
   if (detail) return false
   if (error) return false
@@ -778,7 +876,6 @@ function formatClock(value: number): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
-/** 产物/事实里的值可能是字符串、数字或对象：统一转成可读文本，不吞数据。 */
 function factText(value: unknown): string {
   if (typeof value === 'string') return value
   if (value === null || value === undefined) return ''
@@ -800,10 +897,6 @@ function artifactUrl(planId: string, path: string): string {
   return `${ARTIFACT_ENDPOINT}?planId=${encodeURIComponent(planId)}&path=${encodeURIComponent(path)}`
 }
 
-/**
- * 请求统一入口：非 2xx 时优先把服务端的人话错误（error/note）带出来，
- * 只有服务端没写才退回 “HTTP 409”，避免用户看到一个裸状态码。
- */
 async function requestJson(url: string, options?: RequestInit): Promise<unknown> {
   const response = await fetch(url, { credentials: 'same-origin', ...options })
   if (!response.ok) {
@@ -820,21 +913,26 @@ async function requestJson(url: string, options?: RequestInit): Promise<unknown>
   return response.json()
 }
 
-/* ═══════════════════════ 十、外观状态机 ═══════════════════════ */
+/* ═══════════════════════ 十、外观状态机（默认可爱） ═══════════════════════ */
 
 const APPEARANCE_KEY = 'dsh-workplan:appearance:v1'
 const APPEARANCE_PLAIN: WpAppearance = 'plain'
 const APPEARANCE_CUTE: WpAppearance = 'cute'
+/** 默认外观：暖色可爱（用户明确选择「保留切换、默认可爱」）。 */
+const APPEARANCE_DEFAULT: WpAppearance = APPEARANCE_CUTE
 
 const appearanceListeners = new Set<(value: WpAppearance) => void>()
 
-/** 读取上次选的外观；隐私模式/禁用存储时安静地回到“素雅”。 */
+/** 读取上次选的外观；隐私模式/禁用存储时安静地回到默认「暖可爱」。 */
 function readAppearance(): WpAppearance {
   try {
-    if (typeof window === 'undefined') return APPEARANCE_PLAIN
-    return window.localStorage?.getItem(APPEARANCE_KEY) === APPEARANCE_CUTE ? APPEARANCE_CUTE : APPEARANCE_PLAIN
+    if (typeof window === 'undefined') return APPEARANCE_DEFAULT
+    const saved = window.localStorage?.getItem(APPEARANCE_KEY)
+    if (saved === APPEARANCE_CUTE) return APPEARANCE_CUTE
+    if (saved === APPEARANCE_PLAIN) return APPEARANCE_PLAIN
+    return APPEARANCE_DEFAULT
   } catch {
-    return APPEARANCE_PLAIN
+    return APPEARANCE_DEFAULT
   }
 }
 
@@ -860,7 +958,7 @@ function persistAppearance(value: WpAppearance): void {
 }
 
 function applyAppearance(value: WpAppearance, persist = true): WpAppearance {
-  const next = value === APPEARANCE_CUTE ? APPEARANCE_CUTE : APPEARANCE_PLAIN
+  const next = value === APPEARANCE_PLAIN ? APPEARANCE_PLAIN : APPEARANCE_CUTE
   appearanceState = next
   if (persist) persistAppearance(next)
   notifyAppearance(next)
@@ -878,7 +976,6 @@ function subscribeAppearance(listener: (value: WpAppearance) => void): () => voi
   }
 }
 
-/** React 侧订阅：面板和侧栏图标会在同一时刻换装。 */
 function useAppearance(): [WpAppearance, () => void] {
   const React = ReactImpl!
   const [value, setValue] = React.useState<WpAppearance>(appearanceState)
@@ -934,6 +1031,14 @@ const ICON_SHAPES: Record<string, IconShape> = {
     ['path', { d: 'M9.6 9.2a2.6 2.6 0 0 1 5 .9c0 1.8-2.6 2-2.6 3.9' }],
     ['path', { d: 'M12 17.4v.2' }],
   ],
+  sliders: [
+    ['path', { d: 'M4 7h10' }],
+    ['path', { d: 'M18 7h2' }],
+    ['path', { d: 'M4 17h4' }],
+    ['path', { d: 'M12 17h8' }],
+    ['circle', { cx: 16, cy: 7, r: 2 }],
+    ['circle', { cx: 10, cy: 17, r: 2 }],
+  ],
 }
 
 const FALLBACK_ICON: IconShape = ICON_SHAPES.circle ?? [['circle', { cx: 12, cy: 12, r: 8 }]]
@@ -980,7 +1085,7 @@ function Button(props: AnyProps): any {
       autoFocus: props.autoFocus === true ? true : undefined,
       'data-wp-primary': props.primary ? 'true' : undefined,
     },
-    props.icon ? h(Icon, { name: props.icon, size: 16 }) : null,
+    props.icon ? h(Icon, { name: props.icon, size: 18 }) : null,
     props.children,
   )
 }
@@ -999,7 +1104,7 @@ function StatePill(props: { state: string; kind?: 'plan' | 'node' }): any {
   )
 }
 
-/** 一键切换界面外观：素雅 ⇄ 可爱。视觉是开关，行为是切换，状态对读屏也可见。 */
+/** 一键切换界面外观：暖可爱 ⇄ 素雅。视觉是开关，行为是切换，状态对读屏也可见。 */
 function AppearanceToggle(props: { appearance: WpAppearance; onToggle: () => void; t: TranslateFn }): any {
   const cute = props.appearance === APPEARANCE_CUTE
   const nextAction = cute ? props.t('appearanceToPlain') : props.t('appearanceToCute')
@@ -1021,13 +1126,13 @@ function AppearanceToggle(props: { appearance: WpAppearance; onToggle: () => voi
       h(
         'span',
         { className: 'wp-appearance-label is-plain' },
-        h(Icon, { name: 'sparkle', size: 14 }),
+        h(Icon, { name: 'sparkle', size: 13 }),
         h('span', { className: 'wp-appearance-text' }, props.t('appearancePlain')),
       ),
       h(
         'span',
         { className: 'wp-appearance-label is-cute' },
-        h(Icon, { name: 'heart', size: 14 }),
+        h(Icon, { name: 'heart', size: 13 }),
         h('span', { className: 'wp-appearance-text' }, props.t('appearanceCute')),
       ),
       h('span', { className: 'wp-appearance-thumb', 'aria-hidden': 'true' }),
@@ -1085,7 +1190,7 @@ function ErrorState(props: { message: string; staleAt?: number; onRetry: () => v
   )
 }
 
-/* ═══════════════════════ 十四、进度与统计 ═══════════════════════ */
+/* ═══════════════════════ 十四、进度 ═══════════════════════ */
 
 function StatChip(props: { label: string; value: number; tone: string; icon: string }): any {
   return h(
@@ -1110,7 +1215,7 @@ function ProgressBlock(props: { counts: PlanCounts; percent: number }): any {
   ]
   return h(
     'div',
-    null,
+    { className: 'wp-progress-block' },
     h(
       'div',
       { className: 'wp-progress-head' },
@@ -1222,9 +1327,8 @@ function PlanList(props: { rows: PlanRow[]; selected: string | null; onSelect: (
   )
 }
 
-/* ═══════════════════════ 十六、首屏大卡片 ═══════════════════════ */
+/* ═══════════════════════ 十六、首屏大卡片（大按钮 + 更多） ═══════════════════════ */
 
-/** 长任务标题默认折三行，想看全文再点“展开全文”——不把首屏撑到看不见状态。 */
 function TaskTitle(props: { text: string }): any {
   const React = ReactImpl!
   const [expanded, setExpanded] = React.useState(false)
@@ -1250,12 +1354,51 @@ function primaryButtonIcon(action: string): string {
   return 'check'
 }
 
+/** 「更多」：不常用操作收在这里，首屏只留一个大按钮。 */
+function MorePanel(props: {
+  detail: PlanDetailView
+  t: TranslateFn
+  onAction: (action: string) => void
+  onCancel: () => void
+  onReplan: () => void
+  onBudget: () => void
+  onShowTech: () => void
+  onRefresh: () => void
+}): any {
+  const detail = props.detail
+  const canManage = !detail.legacy && detail.state !== 'done' && detail.state !== 'cancelled'
+  return h(
+    'details',
+    { className: 'wp-more' },
+    h(
+      'summary',
+      { className: 'wp-more-summary' },
+      h(Icon, { name: 'sliders', size: 16 }),
+      h('span', null, props.t('more')),
+      h('span', { className: 'wp-more-hint' }, props.t('moreHint')),
+    ),
+    h(
+      'div',
+      { className: 'wp-more-body' },
+      canManage ? h(Button, { variant: 'outline', icon: 'sliders', onClick: props.onBudget, className: 'wp-more-btn' }, props.t('budgetTitle')) : null,
+      canManage ? h(Button, { variant: 'outline', icon: 'refresh', onClick: props.onReplan, className: 'wp-more-btn' }, props.t('replan')) : null,
+      h(Button, { variant: 'outline', icon: 'list', onClick: props.onShowTech, className: 'wp-more-btn' }, props.t('tech')),
+      h(Button, { variant: 'ghost', icon: 'refresh', onClick: props.onRefresh, className: 'wp-more-btn' }, props.t('refresh')),
+      canManage ? h(Button, { variant: 'danger-ghost', onClick: props.onCancel, className: 'wp-more-btn wp-more-danger' }, props.t('cancel')) : null,
+    ),
+  )
+}
+
 function HeroCard(props: {
   detail: PlanDetailView
   t: TranslateFn
   onAction: (action: string) => void
-  busy: boolean
   onCancel: () => void
+  onReplan?: () => void
+  onBudget?: () => void
+  onShowTech?: () => void
+  onRefresh?: () => void
+  busy: boolean
 }): any {
   const detail = props.detail
   const meta = stateMeta(detail.state)
@@ -1265,10 +1408,8 @@ function HeroCard(props: {
   const running = runningNodes(detail)
   const blocked = blockedNodes(detail)
   const stageCount = detail.nodes.filter((node) => node.kind === 'package').length
-  // 宿主的旧详情没有 answers / pendingQuestions 字段时按“没有”处理，不能让首屏整块崩掉
   const answers = detail.answers ?? []
   const pendingQuestions = detail.pendingQuestions ?? []
-  const showCancel = !detail.legacy && detail.state !== 'done' && detail.state !== 'cancelled'
 
   return h(
     'section',
@@ -1276,7 +1417,7 @@ function HeroCard(props: {
     h(
       'div',
       { className: 'wp-hero-lead' },
-      h('div', { className: `wp-state-orb tone-${meta.tone}`, 'aria-hidden': 'true' }, h(Icon, { name: meta.icon, size: 22 })),
+      h('div', { className: `wp-state-orb tone-${meta.tone}`, 'aria-hidden': 'true' }, h(Icon, { name: meta.icon, size: 24 })),
       h(
         'div',
         { className: 'wp-hero-lead-main' },
@@ -1297,6 +1438,27 @@ function HeroCard(props: {
           detail.legacy ? h('span', null, '只读') : null,
         ),
       ),
+    ),
+    // ★ 大按钮：整张卡片最显眼的东西，随状态自动变化
+    h(
+      'div',
+      { className: 'wp-primary-zone' },
+      primary
+        ? h(
+            Button,
+            {
+              variant: 'primary',
+              primary: true,
+              className: 'wp-primary-big',
+              busy: props.busy,
+              disabled: props.busy,
+              icon: primaryButtonIcon(primary.action),
+              onClick: () => props.onAction(primary.action),
+            },
+            h('span', { className: 'wp-primary-big-label' }, primary.label),
+          )
+        : h('div', { className: 'wp-primary-note' }, nowDoingText(detail, running)),
+      primary ? h('span', { className: 'wp-action-help' }, primary.help) : null,
     ),
     answers.length > 0
       ? h(
@@ -1356,27 +1518,17 @@ function HeroCard(props: {
           h('p', { className: 'wp-callout-text' }, props.t('legacyBody')),
         )
       : null,
-    h(
-      'div',
-      { className: 'wp-actions' },
-      primary
-        ? h(
-            Button,
-            {
-              variant: 'primary',
-              primary: true,
-              busy: props.busy,
-              disabled: props.busy,
-              icon: primaryButtonIcon(primary.action),
-              onClick: () => props.onAction(primary.action),
-            },
-            primary.label,
-          )
-        : null,
-      primary ? h('span', { className: 'wp-action-help' }, primary.help) : null,
-      h('span', { className: 'wp-actions-spacer' }),
-      showCancel ? h(Button, { variant: 'danger-ghost', onClick: props.onCancel }, props.t('cancel')) : null,
-    ),
+    // ★ 更多：高级操作收进来
+    h(MorePanel, {
+      detail,
+      t: props.t,
+      onAction: props.onAction,
+      onCancel: props.onCancel,
+      onReplan: props.onReplan ?? (() => {}),
+      onBudget: props.onBudget ?? (() => {}),
+      onShowTech: props.onShowTech ?? (() => {}),
+      onRefresh: props.onRefresh ?? (() => {}),
+    }),
   )
 }
 
@@ -1389,7 +1541,6 @@ function EvidenceDetails(props: { node: PlanNodeView; t: TranslateFn }): any {
   const fail = checks.filter((check) => check.result === 'fail').length
   const artifacts = props.node.report?.artifacts ?? []
 
-  // 没有检查结果时给中性灰字：不能借“全通过”的绿色对勾，让用户误以为验过了。
   if (checks.length === 0) {
     return h('div', { className: 'wp-evidence-empty' }, h(Icon, { name: 'circle', size: 14 }), props.t('noChecks'))
   }
@@ -1456,11 +1607,6 @@ function NodeCard(props: { node: PlanNodeView; t: TranslateFn }): any {
   )
 }
 
-/**
- * 阶段卡片：一个阶段 = 一个包。
- * 卡片上“几个小任务 / 完成几个”只数并行车道：归并是阶段内部的汇总动作，不是一次独立派活，
- * 把它算进分母会让用户看到“3/3 完成”却只派出过 2 个子代理。
- */
 function PackageCard(props: { pkg: PlanNodeView; lanes: PlanNodeView[]; merge: PlanNodeView | null; t: TranslateFn; index?: number; open?: boolean }): any {
   const pkg = props.pkg
   const meta = stateMeta(pkg.state, 'node')
@@ -1570,10 +1716,6 @@ function ResultEvidence(props: { node: PlanNodeView }): any {
   )
 }
 
-/**
- * 结果区：独立成块，按“先看产出文件，再看每个环节结论”的顺序排。
- * 用户不必滚动找结果；结果页顶部永远有返回，手机上也不会被遮挡。
- */
 function ResultsSection(props: {
   detail: PlanDetailView
   t: TranslateFn
@@ -1621,12 +1763,12 @@ function ResultsSection(props: {
       h('h2', { className: 'wp-section-title' }, '结果'),
       h('span', { className: 'wp-section-sub' }, subParts.length > 0 ? `已经做出来的东西 · ${subParts.join(' · ')}` : '已经做出来的东西'),
     ),
-    empty ? null : h('p', { className: 'wp-results-guide' }, '先看产出文件（点“查看内容”能读到完整正文），再看每个环节的结论和检查凭据。'),
+    empty ? null : h('p', { className: 'wp-results-guide' }, '先看产出文件（点「查看内容」能读到完整正文），再看每个环节的结论和检查凭据。'),
     artifacts.length > 0
       ? h(
           'div',
           { className: 'wp-result-files' },
-          h('div', { className: 'wp-result-files-title' }, '产出文件（点“查看内容”直接看正文）'),
+          h('div', { className: 'wp-result-files-title' }, '产出文件（点「查看内容」直接看正文）'),
           artifacts.map((artifact, index) =>
             h(
               'div',
@@ -1668,7 +1810,7 @@ function ResultsSection(props: {
     h(
       'div',
       { className: 'wp-result-end' },
-      h('span', null, `以上是全部结果：${artifacts.length} 个文件 · ${summaries.length} 个环节；下面是执行过程和技术详情`),
+      h('span', null, `以上是全部结果：${artifacts.length} 个文件 · ${summaries.length} 个环节；下面是执行过程和技术细节`),
       props.onBack ? h(Button, { variant: 'outline', icon: 'back', onClick: props.onBack }, props.backLabel ?? '返回详情') : null,
     ),
   )
@@ -1704,7 +1846,6 @@ function StepsSection(props: { detail: PlanDetailView; t: TranslateFn }): any {
         merge: mergeByParent.get(pkg.id) ?? null,
         t: props.t,
         index,
-        // 第一个阶段、正在跑的和卡住的默认展开：用户最需要看这几处
         open: index === 0 || pkg.state === 'running' || pkg.state === 'blocked',
       }),
     ),
@@ -1769,12 +1910,11 @@ function ActivityDetails(props: { detail: PlanDetailView; t: TranslateFn }): any
   )
 }
 
-/** 技术详情：所有原始字段都收在这里，首屏不出现；排查问题时才打开。 */
-function TechDetails(props: { detail: PlanDetailView; t: TranslateFn }): any {
+function TechDetails(props: { detail: PlanDetailView; t: TranslateFn; open?: boolean }): any {
   const detail = props.detail
   return h(
     'details',
-    { className: 'wp-section wp-fold wp-tech' },
+    { className: 'wp-section wp-fold wp-tech', open: props.open ? true : undefined },
     h('summary', null, props.t('tech')),
     h(
       'div',
@@ -1826,10 +1966,6 @@ function TechDetails(props: { detail: PlanDetailView; t: TranslateFn }): any {
 
 /* ═══════════════════════ 二十、对话框与提示 ═══════════════════════ */
 
-/**
- * 产出文件阅读器：桌面是宽弹层，手机是全屏可滚动阅读器（CSS 里 .wp-modal-wide 负责）。
- * 打开先显示“正在读取文件”，读到正文再显示；文件大时只给前 64KB 并明确提示。
- */
 function ArtifactDialog(props: { planId: string; path: string; onClose: () => void }): any {
   const React = ReactImpl!
   const [state, setState] = React.useState<{ loading: boolean; text: string; error: string; truncated: boolean }>({
@@ -1860,7 +1996,6 @@ function ArtifactDialog(props: { planId: string; path: string; onClose: () => vo
           loading: false,
           text: '',
           truncated: false,
-          // 老宿主没挂这个路由时返回 404：说清楚“重启后生效”，不假装文件丢了
           error: message.includes('404') ? '文件内容预览需要重启一次 DSH 后才会生效；上面的文件清单已经完整。' : message,
         })
       })
@@ -1916,9 +2051,9 @@ function HelpDialog(props: { t: TranslateFn; onClose: () => void }): any {
         'ol',
         { className: 'wp-help-list' },
         h('li', null, h('strong', null, '先看最上面的大字。'), '它告诉你：完成了、正在做、卡住了，还是需要你回答。'),
-        h('li', null, h('strong', null, '再看“你需要做什么”。'), '不需要你做事时，会明确写“不需要”；需要时只有一句话。'),
         h('li', null, h('strong', null, '只点那个最大的按钮。'), '它会随状态变化：开始、暂停、继续、重试、复制问题或查看结果。'),
-        h('li', null, h('strong', null, '其他都是辅助。'), '进度、阶段、检查结果帮你了解细节；技术详情给排查问题用，正常不用看。'),
+        h('li', null, h('strong', null, '「你只需要做」会写清楚要做什么。'), '不需要你做事时，会明确写「不需要」。'),
+        h('li', null, h('strong', null, '其他都是辅助。'), '改额度、重新拆解、技术细节都收在「更多」里，正常不用看。'),
         h('li', null, h('strong', null, '想换界面风格？'), props.t('appearanceHelp')),
       ),
       h('div', { className: 'wp-modal-actions' }, h(Button, { variant: 'primary', onClick: props.onClose, autoFocus: true }, props.t('helpClose'))),
@@ -1940,6 +2075,25 @@ function ConfirmDialog(props: { t: TranslateFn; onConfirm: () => void; onClose: 
         { className: 'wp-modal-actions' },
         h(Button, { variant: 'outline', onClick: props.onClose, autoFocus: true }, props.t('keep')),
         h(Button, { variant: 'danger', onClick: props.onConfirm }, props.t('confirmCancel')),
+      ),
+    ),
+  )
+}
+
+function ReplanDialog(props: { t: TranslateFn; onConfirm: () => void; onClose: () => void }): any {
+  return h(
+    'div',
+    { className: 'wp-modal-backdrop', role: 'presentation', onClick: props.onClose },
+    h(
+      'div',
+      { className: 'wp-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wp-replan-title', onClick: (event: any) => event.stopPropagation() },
+      h('h2', { className: 'wp-modal-title', id: 'wp-replan-title' }, props.t('replan')),
+      h('p', { className: 'wp-modal-body' }, props.t('confirmReplanBody')),
+      h(
+        'div',
+        { className: 'wp-modal-actions' },
+        h(Button, { variant: 'outline', onClick: props.onClose, autoFocus: true }, props.t('keep')),
+        h(Button, { variant: 'danger', onClick: props.onConfirm }, props.t('confirmReplan')),
       ),
     ),
   )
@@ -2020,8 +2174,10 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
   const [busy, setBusy] = React.useState(false)
   const [toast, setToast] = React.useState<DashboardToast | null>(null)
   const [confirming, setConfirming] = React.useState(false)
+  const [replanning, setReplanning] = React.useState(false)
   const [budgetOpen, setBudgetOpen] = React.useState(false)
   const [helpOpen, setHelpOpen] = React.useState(false)
+  const [techOpen, setTechOpen] = React.useState(false)
   const [artifactPath, setArtifactPath] = React.useState<string | null>(null)
   const [mobileView, setMobileView] = React.useState<MobileView>('list')
   const [lastFetched, setLastFetched] = React.useState(0)
@@ -2045,7 +2201,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     [showToast],
   )
 
-  /** 列表刷新：保留用户当前选中的计划；没有选中时优先停在“还没结束”的那条。 */
   const loadList = React.useCallback(async () => {
     try {
       const raw = await requestJson(PLANS_ENDPOINT)
@@ -2078,7 +2233,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     }
   }, [])
 
-  // 列表每 5 秒自动刷新；组件卸载必须清掉定时器，否则切走页面还在发请求
   React.useEffect(() => {
     void loadList()
     const timer = setInterval(() => {
@@ -2087,7 +2241,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     return () => clearInterval(timer)
   }, [loadList])
 
-  // 详情跟随选中项轮询：换计划时先清掉旧详情，避免把上一个计划的阶段显示到新计划名下
   React.useEffect(() => {
     if (!selected) {
       setDetail(null)
@@ -2100,7 +2253,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     return () => clearInterval(timer)
   }, [selected, loadDetail])
 
-  // 相对时间自己走秒，不靠轮询
   React.useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), CLOCK_MS)
     return () => clearInterval(timer)
@@ -2109,6 +2261,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
   const selectPlan = (planId: string): void => {
     setMobileView('detail')
     setConfirming(false)
+    setReplanning(false)
     setBudgetOpen(false)
     setArtifactPath(null)
     if (planId === selected) return
@@ -2117,7 +2270,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     setDetailError(null)
   }
 
-  /** 所有控制动作的唯一出口：复制类动作只在前端处理，其余走 POST 再刷新。 */
   const perform = async (action: string, value?: number): Promise<void> => {
     if (!detail) return
     if (action === 'copy') {
@@ -2125,7 +2277,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
       return
     }
     if (action === 'results') {
-      // 不再靠页面滚动找结果：直接切到独立结果页，顶部栏返回永远可见
       setMobileView('results')
       return
     }
@@ -2150,6 +2301,11 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     await perform('cancel')
   }
 
+  const replanPlan = async (): Promise<void> => {
+    setReplanning(false)
+    await perform('replan')
+  }
+
   const saveBudget = async (value: number): Promise<void> => {
     setBudgetOpen(false)
     await perform('budget', value)
@@ -2162,7 +2318,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
   const bottomPrimary = visibleDetail ? primaryActionOf(visibleDetail) : null
   const bottomCancel = Boolean(visibleDetail && !visibleDetail.legacy && visibleDetail.state !== 'done' && visibleDetail.state !== 'cancelled')
 
-  // 顶部返回按“结果 → 详情 → 列表 → 对话”回退，三态在手机上始终有明确出口
   const backLabel = showResults ? '返回详情' : showDetail ? props.t('back') : '返回对话'
   const onBack = (): void => {
     if (showResults) setMobileView('detail')
@@ -2172,7 +2327,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
 
   return h(
     'div',
-    { className: 'wp-root', 'data-wp-theme': appearance },
+    { className: 'wp-root', 'data-wp-theme': appearance, 'data-wp-cute': cute ? 'true' : 'false' },
     h(
       'header',
       { className: `wp-topbar ${mobileView === 'detail' ? 'has-detail' : ''}` },
@@ -2180,7 +2335,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
       h(
         'div',
         { className: 'wp-brand' },
-        h('span', { className: 'wp-brand-mark' }, h(Icon, { name: cute ? 'heart' : 'list', size: 20 })),
+        h('span', { className: 'wp-brand-mark' }, h(Icon, { name: cute ? 'heart' : 'list', size: 22 })),
         h('div', null, h('div', { className: 'wp-brand-title' }, props.t('title')), h('p', { className: 'wp-brand-sub' }, props.t('subtitle'))),
       ),
       h(
@@ -2191,7 +2346,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
         h(
           Button,
           { variant: 'ghost', className: 'wp-help-btn', onClick: () => setHelpOpen(true), ariaLabel: props.t('help') },
-          h('span', { className: 'wp-help-icon', 'aria-hidden': 'true' }, h(Icon, { name: 'help', size: 17 })),
+          h('span', { className: 'wp-help-icon', 'aria-hidden': 'true' }, h(Icon, { name: 'help', size: 18 })),
           h('span', { className: 'wp-btn-label' }, props.t('help')),
         ),
         h(
@@ -2274,9 +2429,14 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                           detail: visibleDetail,
                           t: props.t,
                           onAction: (action: string) => { void perform(action) },
-                          busy,
                           onCancel: () => setConfirming(true),
+                          onReplan: () => setReplanning(true),
+                          onBudget: () => setBudgetOpen(true),
+                          onShowTech: () => setTechOpen(true),
+                          onRefresh: () => { void loadList(); if (selected) void loadDetail(selected) },
+                          busy,
                         }),
+                        techOpen ? h(TechDetails, { detail: visibleDetail, t: props.t, open: true }) : null,
                         visibleDetail.state === 'done' || visibleDetail.nodes.some((node) => (node.report?.artifacts ?? []).length > 0)
                           ? h(ResultsSection, {
                               detail: visibleDetail,
@@ -2296,7 +2456,6 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                       ),
           ),
     ),
-    // 手机底部操作条：主按钮在拇指够得到的位置，和首屏里的主按钮是同一个动作
     visibleDetail && showDetail && (bottomPrimary || bottomCancel)
       ? h(
           'div',
@@ -2322,6 +2481,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     helpOpen ? h(HelpDialog, { t: props.t, onClose: () => setHelpOpen(false) }) : null,
     artifactPath && visibleDetail ? h(ArtifactDialog, { planId: visibleDetail.planId, path: artifactPath, onClose: () => setArtifactPath(null) }) : null,
     confirming ? h(ConfirmDialog, { t: props.t, onConfirm: () => { void cancelPlan() }, onClose: () => setConfirming(false) }) : null,
+    replanning ? h(ReplanDialog, { t: props.t, onConfirm: () => { void replanPlan() }, onClose: () => setReplanning(false) }) : null,
     budgetOpen && visibleDetail
       ? h(BudgetDialog, {
           t: props.t,
@@ -2334,143 +2494,218 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
   )
 }
 
-/* ═══════════════════════ 二十二、样式 ═══════════════════════ */
+/* ═══════════════════════ 二十二、样式（默认暖色可爱；素雅可一键切） ═══════════════════════ */
 
 const STYLE_TEXT = `
-.wp-root { --wp-bg: var(--dsw-alias-bg-base, #f6f7f9); --wp-surface: var(--dsw-alias-bg-layer-1, #ffffff); --wp-surface-2: var(--dsw-alias-bg-layer-2, #f1f4f8); --wp-text: var(--dsw-alias-label-primary, #17212b); --wp-text-2: var(--dsw-alias-label-secondary, #4f5f70); --wp-text-3: var(--dsw-alias-label-secondary, #64748b); --wp-border: var(--dsw-alias-border-l2, #e2e6ec); --wp-border-strong: var(--dsw-alias-border-l3, #cfd6df); --wp-accent: var(--dsw-alias-state-business-primary, #2f6fed); --wp-primary: var(--dsw-alias-button-primary-fill, #0f1115); --wp-on-primary: var(--dsw-alias-label-primary-foreground, #ffffff); --wp-accent-weak: var(--dsw-alias-state-business-tertiary, #eaf1ff); --wp-ok: var(--dsw-alias-state-success-primary, #0f6b47); --wp-ok-weak: var(--dsw-alias-state-success-tertiary, #e8f6ef); --wp-warn: var(--dsw-alias-state-warn-primary, #8a4b00); --wp-warn-weak: var(--dsw-alias-state-warn-tertiary, #fff4df); --wp-bad: var(--dsw-alias-state-error-primary, #b3261e); --wp-bad-weak: var(--dsw-static-red-100, #fdecea); --wp-idle: var(--dsw-alias-label-tertiary, #6f5bd3); --wp-idle-weak: var(--dsw-alias-bg-layer-2, #f0edff); --wp-skip: var(--dsw-alias-label-caption, #8794a4); --wp-skip-weak: var(--dsw-alias-bg-layer-2, #f1f3f6); --wp-radius: 14px; --wp-font: var(--dsw-font-family-text, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif); --wp-code: var(--dsw-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); }
-body[data-ds-dark-theme] .wp-root { --wp-bg: var(--dsw-alias-bg-base, #0f141b); --wp-surface: var(--dsw-alias-bg-layer-1, #171e27); --wp-surface-2: var(--dsw-alias-bg-layer-2, #1d2732); --wp-text: var(--dsw-alias-label-primary, #eef3f8); --wp-text-2: var(--dsw-alias-label-secondary, #a8b5c3); --wp-text-3: var(--dsw-alias-label-secondary, #a8b5c3); --wp-border: var(--dsw-alias-border-l2, #2a3745); --wp-border-strong: var(--dsw-alias-border-l3, #3a4a5b); --wp-accent: var(--dsw-alias-state-business-primary, #7aa2ff); --wp-primary: var(--dsw-alias-button-primary-fill, #f9fafb); --wp-on-primary: var(--dsw-alias-label-primary-foreground, #0f1115); --wp-accent-weak: var(--dsw-alias-state-business-tertiary, #1d2b45); --wp-ok: var(--dsw-alias-state-success-primary, #46d39a); --wp-ok-weak: var(--dsw-alias-state-success-tertiary, #13291f); --wp-warn: var(--dsw-alias-state-warn-primary, #ffb454); --wp-warn-weak: var(--dsw-alias-state-warn-tertiary, #2b2113); --wp-bad: var(--dsw-alias-state-error-primary, #ff7a6e); --wp-bad-weak: var(--dsw-static-red-900, #2d1a19); --wp-idle: var(--dsw-alias-label-tertiary, #b3a6ff); --wp-idle-weak: var(--dsw-alias-bg-layer-3, #25213a); --wp-skip: var(--dsw-alias-label-caption, #8492a2); --wp-skip-weak: var(--dsw-alias-bg-layer-2, #202a35); }
-/* 深色/浅色只认宿主 theme 服务写在 body 上的 data-ds-dark-theme（切主题时实时更新）。
-   不再使用裸 prefers-color-scheme：用户明确选“浅色”但系统是深色时，媒体查询会把页面错染成深色。 */
-.wp-root[data-wp-theme="cute"] {
-  --wp-bg: #fff5fb; --wp-surface: #fffcfd; --wp-surface-2: #fff0f7;
-  --wp-text: #3b2438; --wp-text-2: #674c63; --wp-text-3: #7c5f79;
-  --wp-border: #f6cfe1; --wp-border-strong: #edaac9;
-  --wp-accent: #b83278; --wp-primary: linear-gradient(135deg, #ffa5cd 0%, #ffb9a8 46%, #d6b2ff 100%);
-  --wp-on-primary: #361024; --wp-accent-weak: #ffe5f2;
-  --wp-ok: #147a52; --wp-ok-weak: #e1fbee; --wp-ok-soft: #6fd3a5;
-  --wp-warn: #9a5a00; --wp-warn-weak: #fff2d9; --wp-warn-soft: #ffcf8a;
-  --wp-doing: #f0a04b; --wp-doing-soft: #ffd8a6;
-  --wp-bad: #b92f4d; --wp-bad-weak: #ffe3e9; --wp-bad-soft: #ff9cae;
-  --wp-idle: #6f46bd; --wp-idle-weak: #f2e8ff;
-  --wp-skip: #77616f; --wp-skip-weak: #f6eef4; --wp-skip-soft: #c9b6c6;
+/* ── 暖色可爱（默认）：奶油底、蜜桃卡片、珊瑚主色 ── */
+.wp-root {
+  --wp-bg: #fff6ec; --wp-surface: #fffdf9; --wp-surface-2: #fff1e3;
+  --wp-text: #4a3327; --wp-text-2: #6f5546; --wp-text-3: #96796a;
+  --wp-border: #f6dfc9; --wp-border-strong: #ecc8a6;
+  --wp-accent: #e0704a; --wp-accent-weak: #ffe9d6;
+  --wp-primary: linear-gradient(135deg, #ffb877 0%, #ff9566 55%, #ffb0a0 100%);
+  --wp-on-primary: #4a2312;
+  --wp-ok: #2f8a5b; --wp-ok-weak: #e4f7ec;
+  --wp-warn: #b26a00; --wp-warn-weak: #fff2d6;
+  --wp-bad: #c0402f; --wp-bad-weak: #ffe6e0;
+  --wp-idle: #8a6bc0; --wp-idle-weak: #f3ecff;
+  --wp-skip: #8b7566; --wp-skip-weak: #f6efe8;
   --wp-radius: 22px;
+  --wp-shadow: 0 14px 34px rgba(214, 140, 92, .14), 0 3px 8px rgba(214, 140, 92, .08);
+  --wp-shadow-soft: 0 6px 16px rgba(214, 140, 92, .12);
+  --wp-primary-shadow: 0 8px 20px rgba(232, 132, 78, .30);
+  --wp-highlight: inset 0 1px 0 rgba(255, 255, 255, .7);
+  --wp-sheen: linear-gradient(150deg, #fffdfa 0%, #fff6ec 52%, #fff0e4 100%);
+  --wp-busy: #f0a04b; --wp-on-bad: #ffffff;
+  --wp-stripe-1: #f0a04b; --wp-stripe-2: #ffd8a6;
+  --wp-done-1: #7fd0a4; --wp-blocked-1: #ff9c8f;
+  --wp-icon-grad: linear-gradient(135deg, #ffc9a3, #ffb3c9); --wp-icon-ink: #6a2b18;
+  --wp-backdrop: rgba(74, 45, 30, .32);
+  color-scheme: light;
   --wp-font: ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --wp-cute-glow: rgba(230, 105, 170, .18); --wp-cute-glow-2: rgba(148, 115, 235, .15);
-  --wp-cute-shadow: 0 16px 34px rgba(214, 111, 164, .16), 0 3px 10px rgba(214, 111, 164, .10);
-  --wp-cute-soft-shadow: 0 6px 18px rgba(214, 111, 164, .13);
-  --wp-cute-primary-shadow: 0 6px 18px rgba(226, 100, 170, .32);
-  --wp-cute-highlight: inset 0 1px 0 rgba(255, 255, 255, .65);
-  --wp-cute-sheen: linear-gradient(150deg, #fffdfd 0%, #fff4fa 52%, #f8f0ff 100%);
-  --wp-cute-backdrop: rgba(58, 22, 43, .34);
+  --wp-code: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-body[data-ds-dark-theme] .wp-root[data-wp-theme="cute"] {
-  --wp-bg: #17111e; --wp-surface: #241a2d; --wp-surface-2: #2e2139;
-  --wp-text: #fdf0f8; --wp-text-2: #d7bed2; --wp-text-3: #b49cb1;
-  --wp-border: #493350; --wp-border-strong: #6c4a74;
-  --wp-accent: #ff9ccf; --wp-primary: linear-gradient(135deg, #ffa5cd 0%, #dcb0ff 55%, #b4bdff 100%);
-  --wp-on-primary: #2c0d1f; --wp-accent-weak: #34213f;
-  --wp-ok: #6fe3b0; --wp-ok-weak: #17382c; --wp-ok-soft: #2f9f74;
-  --wp-warn: #ffcb7d; --wp-warn-weak: #382b1b; --wp-warn-soft: #a9762a;
-  --wp-doing: #f6b26b; --wp-doing-soft: #9a642d;
-  --wp-bad: #ff9aae; --wp-bad-weak: #3b1e28; --wp-bad-soft: #a14a5f;
+/* ── 素雅：冷静中性，给喜欢干净的用户 ── */
+.wp-root[data-wp-theme="plain"] {
+  --wp-bg: #f6f7f9; --wp-surface: #ffffff; --wp-surface-2: #f1f4f8;
+  --wp-text: #17212b; --wp-text-2: #4f5f70; --wp-text-3: #64748b;
+  --wp-border: #e2e6ec; --wp-border-strong: #cfd6df;
+  --wp-accent: #2f6fed; --wp-accent-weak: #eaf1ff;
+  --wp-primary: var(--dsw-alias-button-primary-fill, #0f1115);
+  --wp-on-primary: var(--dsw-alias-label-primary-foreground, #ffffff);
+  --wp-ok: #0f6b47; --wp-ok-weak: #e8f6ef;
+  --wp-warn: #8a4b00; --wp-warn-weak: #fff4df;
+  --wp-bad: #b3261e; --wp-bad-weak: #fdecea;
+  --wp-idle: #6f5bd3; --wp-idle-weak: #f0edff;
+  --wp-skip: #8794a4; --wp-skip-weak: #f1f3f6;
+  --wp-radius: 14px;
+  --wp-shadow: 0 1px 2px rgba(0,0,0,.04);
+  --wp-shadow-soft: 0 1px 2px rgba(0,0,0,.04);
+  --wp-primary-shadow: 0 1px 2px rgba(0,0,0,.08);
+  --wp-highlight: none;
+  --wp-sheen: none;
+  --wp-busy: #b26a00; --wp-on-bad: #ffffff;
+  --wp-stripe-1: #b26a00; --wp-stripe-2: #ffd8a6;
+  --wp-done-1: #4fbf86; --wp-blocked-1: #e05a4a;
+  --wp-backdrop: rgba(0,0,0,.35);
+  color-scheme: light;
+  --wp-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+}
+/* ── 深色：暖色可爱 ── */
+body[data-ds-dark-theme] .wp-root {
+  --wp-bg: #1d1410; --wp-surface: #2a1e18; --wp-surface-2: #35251d;
+  --wp-text: #fdf0e6; --wp-text-2: #d9bda9; --wp-text-3: #b59a87;
+  --wp-border: #4a352a; --wp-border-strong: #6b4b3a;
+  --wp-accent: #ffa77a; --wp-accent-weak: #3a2820;
+  --wp-primary: linear-gradient(135deg, #ffb877 0%, #ff9566 55%, #ffb0a0 100%);
+  --wp-on-primary: #3a1c0d;
+  --wp-ok: #6fe3b0; --wp-ok-weak: #17382c;
+  --wp-warn: #ffcb7d; --wp-warn-weak: #382b1b;
+  --wp-bad: #ff9a91; --wp-bad-weak: #3b1e1a;
   --wp-idle: #cbb6ff; --wp-idle-weak: #2b2342;
-  --wp-skip: #b6a1b4; --wp-skip-weak: #2a2029; --wp-skip-soft: #5a4857;
-  --wp-cute-glow: rgba(255, 143, 201, .15); --wp-cute-glow-2: rgba(165, 143, 255, .13);
-  --wp-cute-shadow: 0 18px 40px rgba(0, 0, 0, .38), 0 2px 0 rgba(255, 255, 255, .03) inset;
-  --wp-cute-soft-shadow: 0 8px 22px rgba(0, 0, 0, .28);
-  --wp-cute-primary-shadow: 0 6px 20px rgba(255, 150, 205, .24);
-  --wp-cute-highlight: inset 0 1px 0 rgba(255, 255, 255, .06);
-  --wp-cute-sheen: linear-gradient(150deg, #251a2e 0%, #2b1d35 52%, #211a33 100%);
-  --wp-cute-backdrop: rgba(5, 2, 9, .62);
+  --wp-skip: #b6a1b4; --wp-skip-weak: #2a2029;
+  --wp-shadow: 0 18px 40px rgba(0,0,0,.40);
+  --wp-shadow-soft: 0 8px 22px rgba(0,0,0,.30);
+  --wp-primary-shadow: 0 6px 20px rgba(255, 150, 110, .24);
+  --wp-highlight: inset 0 1px 0 rgba(255,255,255,.05);
+  --wp-sheen: linear-gradient(150deg, #2a1e18 0%, #2f2119 52%, #241a15 100%);
+  --wp-busy: #ffb454; --wp-on-bad: #3b1a16;
+  --wp-stripe-1: #b5721f; --wp-stripe-2: #ffcf9a;
+  --wp-done-1: #4fbf86; --wp-blocked-1: #e05a4a;
+  --wp-icon-grad: linear-gradient(135deg, #ffb98a, #ff9fc0); --wp-icon-ink: #3a1408;
+  --wp-backdrop: rgba(5, 2, 1, .62);
+  color-scheme: dark;
+}
+body[data-ds-dark-theme] .wp-root[data-wp-theme="plain"] {
+  --wp-bg: #0f141b; --wp-surface: #171e27; --wp-surface-2: #1d2732;
+  --wp-text: #eef3f8; --wp-text-2: #a8b5c3; --wp-text-3: #a8b5c3;
+  --wp-border: #2a3745; --wp-border-strong: #3a4a5b;
+  --wp-accent: #7aa2ff; --wp-accent-weak: #1d2b45;
+  --wp-primary: var(--dsw-alias-button-primary-fill, #f9fafb);
+  --wp-on-primary: var(--dsw-alias-label-primary-foreground, #0f1115);
+  --wp-ok: #46d39a; --wp-ok-weak: #13291f;
+  --wp-warn: #ffb454; --wp-warn-weak: #2b2113;
+  --wp-bad: #ff7a6e; --wp-bad-weak: #2d1a19;
+  --wp-idle: #b3a6ff; --wp-idle-weak: #25213a;
+  --wp-skip: #8492a2; --wp-skip-weak: #202a35;
+  --wp-busy: #ffb454; --wp-on-bad: #2b1410;
+  --wp-stripe-1: #b5721f; --wp-stripe-2: #ffcf9a;
+  --wp-done-1: #46b27c; --wp-blocked-1: #d9534a;
+  color-scheme: dark;
+  --wp-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
 }
 .wp-root, .wp-root * { box-sizing: border-box; }
 .wp-root { height: 100%; max-height: 100%; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; max-width: 1180px; margin: 0 auto; padding: 20px 22px 40px; color: var(--wp-text); background: var(--wp-bg); font-family: var(--wp-font); font-size: max(15px, var(--dsh-content-font-size, 14px)); line-height: 1.6; -webkit-font-smoothing: antialiased; }
+.wp-root[data-wp-theme="cute"] { background-image: radial-gradient(1100px 520px at 92% -10%, rgba(255, 170, 120, .16), transparent 62%), radial-gradient(900px 460px at -8% 4%, rgba(255, 210, 180, .20), transparent 60%); background-repeat: no-repeat; }
 .wp-root button { font: inherit; }
 .wp-root h1, .wp-root h2, .wp-root h3, .wp-root p { margin: 0; }
-.wp-root :focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--wp-accent)); outline-offset: 2px; border-radius: 6px; }
-.wp-topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 16px; justify-content: space-between; padding: 12px 0 14px; background: var(--wp-bg); border-bottom: 1px solid var(--wp-border); }
+.wp-root :focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--wp-accent)); outline-offset: 2px; border-radius: 8px; }
+.wp-topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 16px; justify-content: space-between; padding: 12px 0 14px; background: var(--wp-bg); border-bottom: 1px dashed var(--wp-border-strong); }
 .wp-topbar-back { display: none; }
 .wp-brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
-.wp-brand-mark { width: 36px; height: 36px; border-radius: 11px; display: inline-flex; align-items: center; justify-content: center; background: var(--wp-primary); color: var(--wp-on-primary); flex: none; }
-.wp-brand-title { font-size: 19px; font-weight: 700; letter-spacing: .01em; }
+.wp-brand-mark { width: 40px; height: 40px; border-radius: 14px; display: inline-flex; align-items: center; justify-content: center; background: var(--wp-primary); color: var(--wp-on-primary); flex: none; box-shadow: var(--wp-primary-shadow), var(--wp-highlight); }
+.wp-brand-title { font-size: 19px; font-weight: 800; letter-spacing: .01em; }
 .wp-brand-sub { font-size: 13px; color: var(--wp-text-3); margin-top: 1px; }
 .wp-topbar-actions { display: flex; align-items: center; gap: 10px; flex: none; }
 .wp-auto { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--wp-text-3); }
-.wp-auto-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--wp-ok); box-shadow: 0 0 0 3px var(--wp-ok-weak); }
-.wp-btn { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 13px; border-radius: 10px; border: 1px solid transparent; background: transparent; color: var(--wp-text); font-size: 14px; font-weight: 550; cursor: pointer; transition: background .18s ease, border-color .18s ease, color .18s ease, transform .18s ease; white-space: nowrap; }
+.wp-auto-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--wp-ok); box-shadow: 0 0 0 3px var(--wp-ok-weak); animation: wp-pulse 2.8s ease-in-out infinite; }
+.wp-btn { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 14px; border-radius: 999px; border: 1px solid transparent; background: transparent; color: var(--wp-text); font-size: 14px; font-weight: 650; cursor: pointer; transition: background .18s ease, border-color .18s ease, color .18s ease, transform .18s ease, box-shadow .18s ease; white-space: nowrap; }
 .wp-btn:hover { background: var(--wp-surface-2); }
 .wp-btn:active { transform: translateY(1px); }
 .wp-btn:disabled { opacity: .5; cursor: not-allowed; transform: none; }
 .wp-btn svg { flex: none; }
-.wp-btn-outline { border-color: var(--wp-border-strong); background: var(--wp-surface); }
-.wp-btn-outline:hover { border-color: var(--wp-accent); background: var(--wp-accent-weak); }
-.wp-btn-primary { background: var(--wp-primary); color: var(--wp-on-primary); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
-.wp-btn-primary:hover { opacity: .9; background: var(--wp-primary); }
-.wp-btn-danger { background: var(--wp-bad); color: var(--wp-on-primary); }
+.wp-btn-outline { border-color: var(--wp-border-strong); background: var(--wp-surface); box-shadow: 0 2px 0 var(--wp-border); }
+.wp-btn-outline:hover { border-color: var(--wp-accent); background: var(--wp-accent-weak); transform: translateY(-1px); }
+.wp-btn-primary { background: var(--wp-primary); color: var(--wp-on-primary); box-shadow: var(--wp-primary-shadow), var(--wp-highlight); }
+.wp-btn-primary:hover { opacity: 1; filter: brightness(1.04) saturate(1.02); transform: translateY(-1px); background: var(--wp-primary); }
+.wp-btn-danger { background: var(--wp-bad); color: var(--wp-on-bad); }
 .wp-btn-danger-ghost { color: var(--wp-bad); border-color: var(--wp-bad); }
 .wp-btn-danger-ghost:hover { background: var(--wp-bad-weak); }
 .wp-btn-ghost { color: var(--wp-text-2); }
+/* 首屏大按钮 */
+.wp-primary-zone { margin-top: 18px; display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
+.wp-primary-big { width: 100%; min-height: 58px; font-size: 18px; font-weight: 800; letter-spacing: .02em; }
+.wp-primary-big-label { display: inline-block; }
+.wp-primary-note { font-size: 14px; color: var(--wp-text-2); background: var(--wp-surface-2); border-radius: 14px; padding: 12px 14px; }
+.wp-action-help { font-size: 12px; color: var(--wp-text-3); }
+/* 更多 */
+.wp-more { margin-top: 14px; border: 1px dashed var(--wp-border-strong); border-radius: 16px; background: var(--wp-surface); overflow: hidden; }
+.wp-more-summary { display: flex; align-items: center; gap: 7px; padding: 11px 14px; cursor: pointer; list-style: none; font-size: 13px; font-weight: 650; color: var(--wp-text-2); }
+.wp-more-summary::-webkit-details-marker { display: none; }
+.wp-more-hint { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--wp-text-3); }
+.wp-more-body { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 14px 14px; border-top: 1px dashed var(--wp-border); padding-top: 12px; }
+.wp-more-btn { flex: 1 1 150px; }
+.wp-more-danger { flex: 1 1 100%; }
+/* 外观开关 */
+.wp-appearance { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; height: 44px; padding: 0; border: 1px solid var(--wp-border-strong); border-radius: 999px; background: var(--wp-surface); color: var(--wp-text); cursor: pointer; box-shadow: 0 2px 0 var(--wp-border); transition: border-color .18s ease, background .18s ease, box-shadow .18s ease, transform .18s ease; }
+.wp-appearance:hover { border-color: var(--wp-accent); transform: translateY(-1px); }
+.wp-appearance-track { position: relative; display: inline-flex; align-items: center; width: 118px; height: 34px; padding: 3px; border-radius: 999px; background: var(--wp-surface-2); box-shadow: inset 0 1px 3px rgba(140, 90, 60, .14); }
+.wp-appearance-label { position: relative; z-index: 2; flex: 1 1 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px; text-align: center; font-size: 12px; font-weight: 700; line-height: 1; color: var(--wp-text-3); letter-spacing: .02em; transition: color .18s ease; }
+.wp-appearance.is-plain .wp-appearance-label.is-plain, .wp-appearance.is-cute .wp-appearance-label.is-cute { color: var(--wp-on-primary); }
+.wp-appearance-thumb { position: absolute; z-index: 1; top: 3px; left: 3px; width: calc(50% - 3px); height: calc(100% - 6px); border-radius: 999px; background: var(--wp-primary); box-shadow: var(--wp-primary-shadow), var(--wp-highlight); transition: transform .24s cubic-bezier(.2,.85,.25,1); }
+.wp-appearance.is-plain .wp-appearance-thumb { transform: translateX(100%); }
+.wp-appearance.is-cute .wp-appearance-thumb { transform: translateX(0); }
+.wp-help-icon { display: none; }
 .wp-layout { display: grid; grid-template-columns: 294px minmax(0, 1fr); gap: 24px; align-items: start; padding-top: 18px; }
 .wp-layout.is-single { display: block; }
 .wp-layout.is-single .wp-list-pane { position: static; max-height: none; }
 .wp-list-pane { position: sticky; top: 74px; max-height: calc(100vh - 96px); overflow: auto; padding-right: 2px; }
-.wp-home-hint { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--wp-accent-weak); border-radius: 12px; background: var(--wp-accent-weak); }
+.wp-home-hint { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; padding: 10px 14px; border: 1px dashed var(--wp-border-strong); border-radius: 16px; background: var(--wp-surface); }
 .wp-home-hint-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12px; color: var(--wp-text-2); line-height: 1.45; }
 .wp-home-hint-text strong { color: var(--wp-text); font-size: 13px; }
 .wp-home-btn { flex: none; }
 .wp-list-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 4px 8px; }
-.wp-list-title { font-size: 14px; font-weight: 650; color: var(--wp-text-2); letter-spacing: .04em; }
+.wp-list-title { font-size: 14px; font-weight: 750; color: var(--wp-text-2); letter-spacing: .04em; }
 .wp-list-count { font-size: 12px; color: var(--wp-text-3); }
 .wp-list-group { font-size: 12px; color: var(--wp-text-3); padding: 14px 4px 7px; letter-spacing: .03em; }
-.wp-plan-row { display: block; width: 100%; text-align: left; padding: 11px 12px; border: 1px solid transparent; border-radius: 12px; background: transparent; color: var(--wp-text); cursor: pointer; margin-bottom: 4px; }
-.wp-plan-row:hover { background: var(--wp-surface-2); }
-.wp-plan-row.is-active { background: var(--wp-surface); border-color: var(--wp-accent); box-shadow: 0 0 0 1px var(--wp-accent) inset; }
+.wp-plan-row { display: block; width: 100%; text-align: left; padding: 12px 13px; border: 1px solid transparent; border-radius: 18px; background: transparent; color: var(--wp-text); cursor: pointer; margin-bottom: 5px; transition: background .16s ease, border-color .16s ease, transform .16s ease; }
+.wp-plan-row:hover { background: var(--wp-surface); transform: translateX(2px); }
+.wp-plan-row.is-active { background: var(--wp-surface); border-color: var(--wp-accent); box-shadow: var(--wp-shadow-soft), inset 0 0 0 1px var(--wp-accent); }
 .wp-plan-row-top { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--wp-text-3); }
-.wp-plan-row-state { font-weight: 600; color: var(--wp-text-2); }
+.wp-plan-row-state { font-weight: 650; color: var(--wp-text-2); }
 .wp-plan-row-time { margin-left: auto; font-size: 12px; white-space: nowrap; }
-.wp-plan-row-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 14px; font-weight: 600; line-height: 1.45; margin: 5px 0 7px; overflow-wrap: anywhere; }
+.wp-plan-row-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 14px; font-weight: 650; line-height: 1.45; margin: 5px 0 7px; overflow-wrap: anywhere; }
 .wp-plan-row-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--wp-text-3); }
-.wp-mini-bar { flex: 1; height: 5px; border-radius: 99px; background: var(--wp-border); overflow: hidden; }
-.wp-mini-bar-fill { display: block; height: 100%; background: var(--wp-accent); border-radius: 99px; }
+.wp-mini-bar { flex: 1; height: 6px; border-radius: 99px; background: var(--wp-border); overflow: hidden; }
+.wp-mini-bar-fill { display: block; height: 100%; background: var(--wp-primary); border-radius: 99px; }
 .wp-current { background: var(--wp-accent-weak); color: var(--wp-text); }
-.wp-tag { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; background: var(--wp-surface-2); color: var(--wp-text-3); font-size: 12px; font-weight: 600; }
+.wp-tag { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; background: var(--wp-surface-2); color: var(--wp-text-3); font-size: 12px; font-weight: 650; }
 .wp-list-ended { margin-top: 6px; }
 .wp-list-ended > summary { padding: 8px 4px; font-size: 12px; color: var(--wp-text-3); cursor: pointer; list-style: none; }
 .wp-list-ended > summary::-webkit-details-marker { display: none; }
 .wp-list-empty { padding: 14px 4px; color: var(--wp-text-3); font-size: 13px; }
 .wp-detail-pane { min-width: 0; }
-.wp-hero { background: var(--wp-surface); border: 1px solid var(--wp-border); border-left: 4px solid var(--wp-border-strong); border-radius: var(--wp-radius); padding: 20px 22px 18px; box-shadow: 0 1px 2px rgba(0,0,0,.03); }
+/* 首屏大卡片 */
+.wp-hero { position: relative; overflow: hidden; border: 1.5px solid var(--wp-border); border-left: 6px solid var(--wp-accent); border-radius: 26px; padding: 22px 24px 18px; background-color: var(--wp-surface); background-image: var(--wp-sheen); box-shadow: var(--wp-shadow); }
 .wp-hero.tone-ok { border-left-color: var(--wp-ok); }
-.wp-hero.tone-busy { border-left-color: var(--wp-warn); }
-.wp-hero.tone-warn { border-left-color: var(--wp-warn); }
+.wp-hero.tone-busy, .wp-hero.tone-warn { border-left-color: var(--wp-busy); }
 .wp-hero.tone-bad { border-left-color: var(--wp-bad); }
 .wp-hero.tone-skip { border-left-color: var(--wp-skip); }
 .wp-hero.tone-idle { border-left-color: var(--wp-idle); }
 .wp-hero.tone-accent { border-left-color: var(--wp-accent); }
-.wp-hero-eyebrow { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; color: var(--wp-text-3); letter-spacing: .04em; }
+.wp-hero::before { content: ""; position: absolute; right: 18px; top: 16px; width: 58px; height: 50px; pointer-events: none; opacity: .7; background-image: radial-gradient(circle at 12% 32%, var(--wp-accent) 0 2.1px, transparent 2.8px), radial-gradient(circle at 54% 8%, var(--wp-idle) 0 1.7px, transparent 2.4px), radial-gradient(circle at 86% 54%, var(--wp-ok) 0 2.4px, transparent 3.1px), radial-gradient(circle at 36% 76%, var(--wp-warn) 0 1.5px, transparent 2.2px); animation: wp-twinkle 3.6s ease-in-out infinite; }
+.wp-hero-eyebrow { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; color: var(--wp-text-3); letter-spacing: .04em; }
 .wp-hero-lead { display: flex; align-items: flex-start; gap: 12px; }
 .wp-hero-lead-main { min-width: 0; flex: 1; }
-.wp-state-orb { width: 42px; height: 42px; border-radius: 13px; display: inline-flex; align-items: center; justify-content: center; flex: none; background: var(--wp-surface-2); color: var(--wp-text-2); margin-top: 2px; }
+.wp-state-orb { width: 46px; height: 46px; border-radius: 17px; display: inline-flex; align-items: center; justify-content: center; flex: none; background: var(--wp-surface-2); color: var(--wp-text-2); margin-top: 2px; box-shadow: var(--wp-highlight); }
 .wp-state-orb.tone-ok { background: var(--wp-ok-weak); color: var(--wp-ok); }
 .wp-state-orb.tone-busy, .wp-state-orb.tone-warn { background: var(--wp-warn-weak); color: var(--wp-warn); }
 .wp-state-orb.tone-bad { background: var(--wp-bad-weak); color: var(--wp-bad); }
 .wp-state-orb.tone-idle, .wp-state-orb.tone-skip { background: var(--wp-idle-weak); color: var(--wp-idle); }
 .wp-state-orb.tone-accent { background: var(--wp-accent-weak); color: var(--wp-accent); }
 .wp-hero-title-wrap { margin: 8px 0 7px; }
-.wp-hero-title { font-size: 22px; font-weight: 700; line-height: 1.42; overflow-wrap: anywhere; }
+.wp-hero-title { font-size: 23px; font-weight: 800; line-height: 1.38; overflow-wrap: anywhere; text-wrap: balance; }
 .wp-hero-title.is-clamped { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.wp-link-btn { appearance: none; border: 0; background: none; padding: 2px 0; color: var(--dsw-alias-label-primary-bluish, var(--wp-accent)); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.wp-link-btn { appearance: none; border: 0; background: none; padding: 2px 0; color: var(--wp-accent); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
 .wp-hero-hint { font-size: 14px; color: var(--wp-text-2); line-height: 1.6; }
 .wp-hero-meta { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 9px; font-size: 12px; color: var(--wp-text-3); }
 .wp-hero-eyebrow .wp-pill { font-size: 13px; padding: 4px 10px; }
-.wp-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; border: 1px solid transparent; background: var(--wp-surface-2); color: var(--wp-text-2); font-size: 12px; font-weight: 650; }
+.wp-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--wp-border); background: var(--wp-surface); color: var(--wp-text-2); font-size: 12px; font-weight: 700; box-shadow: var(--wp-highlight); }
 .wp-pill-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .wp-pill.tone-ok { background: var(--wp-ok-weak); color: var(--wp-text); }
 .wp-pill.tone-ok .wp-pill-dot { background: var(--wp-ok); }
-.wp-pill.tone-busy { background: var(--wp-warn-weak); color: var(--wp-text); }
-.wp-pill.tone-busy .wp-pill-dot { background: var(--wp-warn); }
-.wp-pill.tone-warn { background: var(--wp-warn-weak); color: var(--wp-text); }
-.wp-pill.tone-warn .wp-pill-dot { background: var(--wp-warn); }
+.wp-pill.tone-busy, .wp-pill.tone-warn { background: var(--wp-warn-weak); color: var(--wp-text); }
+.wp-pill.tone-busy .wp-pill-dot, .wp-pill.tone-warn .wp-pill-dot { background: var(--wp-warn); }
 .wp-pill.tone-bad { background: var(--wp-bad-weak); color: var(--wp-text); }
 .wp-pill.tone-bad .wp-pill-dot { background: var(--wp-bad); }
 .wp-pill.tone-idle { background: var(--wp-idle-weak); color: var(--wp-text); }
@@ -2480,128 +2715,111 @@ body[data-ds-dark-theme] .wp-root[data-wp-theme="cute"] {
 .wp-pill.tone-accent { background: var(--wp-accent-weak); color: var(--wp-text); }
 .wp-pill.tone-accent .wp-pill-dot { background: var(--wp-accent); }
 .wp-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--wp-border-strong); flex: none; }
-.wp-dot.tone-ok { background: var(--wp-ok); }
-.wp-dot.tone-busy, .wp-dot.tone-warn { background: var(--wp-warn); }
-.wp-dot.tone-bad { background: var(--wp-bad); }
-.wp-dot.tone-idle { background: var(--wp-idle); }
-.wp-dot.tone-skip { background: var(--wp-skip); }
-.wp-dot.tone-accent { background: var(--wp-accent); }
-.wp-confirmed { margin: 12px 0 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--wp-ok) 26%, transparent); border-radius: 12px; background: var(--wp-ok-weak); }
-.wp-confirmed-title { display: flex; align-items: center; gap: 6px; color: var(--wp-ok); font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+.wp-dot.tone-ok { background: var(--wp-ok); } .wp-dot.tone-busy, .wp-dot.tone-warn { background: var(--wp-warn); } .wp-dot.tone-bad { background: var(--wp-bad); } .wp-dot.tone-idle { background: var(--wp-idle); } .wp-dot.tone-skip { background: var(--wp-skip); } .wp-dot.tone-accent { background: var(--wp-accent); }
+.wp-confirmed { margin: 12px 0 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--wp-ok) 26%, transparent); border-radius: 14px; background: var(--wp-ok-weak); }
+.wp-confirmed-title { display: flex; align-items: center; gap: 6px; color: var(--wp-ok); font-size: 12px; font-weight: 750; margin-bottom: 4px; }
 .wp-confirmed-item { color: var(--wp-text-2); font-size: 12px; line-height: 1.55; padding-left: 21px; text-indent: -12px; }
 .wp-progress-head { display: flex; align-items: baseline; gap: 8px; margin-top: 18px; }
 .wp-progress-label { font-size: 13px; color: var(--wp-text-3); }
-.wp-progress-value { font-size: 15px; font-weight: 700; }
-.wp-progress-percent { margin-left: auto; font-size: 20px; font-weight: 700; color: var(--wp-accent); font-variant-numeric: tabular-nums; }
-.wp-progress { display: flex; height: 10px; border-radius: 99px; overflow: hidden; background: var(--wp-border); margin-top: 7px; gap: 2px; }
-.wp-progress-part { display: block; height: 100%; min-width: 2px; }
-.wp-progress-part.is-done { background: var(--wp-ok); }
-.wp-progress-part.is-doing { background: var(--wp-warn); }
-.wp-progress-part.is-blocked { background: var(--wp-bad); }
+.wp-progress-value { font-size: 15px; font-weight: 800; }
+.wp-progress-percent { margin-left: auto; font-size: 20px; font-weight: 800; color: var(--wp-accent); font-variant-numeric: tabular-nums; }
+.wp-progress { display: flex; height: 12px; padding: 2px; gap: 3px; border: 1px solid var(--wp-border); border-radius: 999px; overflow: hidden; background: var(--wp-surface-2); margin-top: 7px; box-shadow: inset 0 1px 2px rgba(140, 90, 60, .10); }
+.wp-progress-part { display: block; height: 100%; min-width: 3px; border-radius: 999px; box-shadow: inset 0 1px 0 rgba(255,255,255,.35); }
+.wp-progress-part.is-done { background: linear-gradient(90deg, var(--wp-done-1), var(--wp-ok)); }
+.wp-progress-part.is-doing { background-image: repeating-linear-gradient(135deg, var(--wp-stripe-1) 0 7px, var(--wp-stripe-2) 7px 14px); background-size: 20px 20px; animation: wp-stripes 1.1s linear infinite; }
+.wp-progress-part.is-blocked { background: linear-gradient(90deg, var(--wp-blocked-1), var(--wp-bad)); }
 .wp-progress-part.is-skipped { background: var(--wp-skip); }
 .wp-progress-part.is-pending { background: var(--wp-border-strong); }
 .wp-stats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.wp-stat { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; background: var(--wp-surface-2); color: var(--wp-text-2); font-size: 12px; }
+.wp-stat { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--wp-border); background: var(--wp-surface); color: var(--wp-text-2); font-size: 12px; box-shadow: var(--wp-highlight); }
 .wp-stat-icon { display: inline-flex; color: var(--wp-text-3); }
-.wp-stat-value { font-weight: 700; color: var(--wp-text); }
-.wp-stat.tone-ok .wp-stat-icon { color: var(--wp-ok); }
-.wp-stat.tone-bad .wp-stat-icon { color: var(--wp-bad); }
-.wp-stat.tone-busy .wp-stat-icon { color: var(--wp-warn); }
+.wp-stat-value { font-weight: 800; color: var(--wp-text); }
+.wp-stat.tone-ok .wp-stat-icon { color: var(--wp-ok); } .wp-stat.tone-bad .wp-stat-icon { color: var(--wp-bad); } .wp-stat.tone-busy .wp-stat-icon { color: var(--wp-warn); }
 .wp-hero-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 18px; }
-.wp-hero-cell { background: var(--wp-surface-2); border-radius: 12px; padding: 11px 13px; min-width: 0; }
-.wp-cell-title { font-size: 12px; font-weight: 650; color: var(--wp-text-3); margin-bottom: 4px; }
+.wp-hero-cell { background: var(--wp-surface); border: 1px solid var(--wp-border); border-radius: 16px; padding: 11px 13px; min-width: 0; box-shadow: var(--wp-highlight); }
+.wp-cell-title { font-size: 12px; font-weight: 750; color: var(--wp-accent); margin-bottom: 4px; }
 .wp-cell-text { font-size: 14px; color: var(--wp-text); line-height: 1.55; overflow-wrap: anywhere; }
-.wp-callout { border-radius: 12px; padding: 12px 14px; margin-top: 14px; border: 1px solid var(--wp-border); background: var(--wp-surface-2); }
+.wp-callout { border-radius: 18px; padding: 12px 14px; margin-top: 14px; border: 1.5px solid var(--wp-border); background: var(--wp-surface); }
 .wp-callout.tone-warn { background: var(--wp-warn-weak); border-color: var(--wp-warn); }
 .wp-callout.tone-bad { background: var(--wp-bad-weak); border-color: var(--wp-bad); }
 .wp-callout.tone-idle { background: var(--wp-skip-weak); border-color: var(--wp-border); }
-.wp-callout-title { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; color: var(--wp-text); }
+.wp-callout-title { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 800; color: var(--wp-text); }
 .wp-callout-text { font-size: 14px; margin-top: 5px; line-height: 1.55; }
 .wp-callout-hint { font-size: 12px; color: var(--wp-text-3); margin-top: 6px; }
 .wp-callout-actions { margin-top: 8px; }
 .wp-questions { margin: 7px 0 0; padding-left: 18px; font-size: 14px; line-height: 1.6; }
-.wp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-.wp-action-help { font-size: 12px; color: var(--wp-text-3); }
-.wp-actions-spacer { flex: 1; }
 .wp-section { margin-top: 22px; }
 .wp-section-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
-.wp-section-title { font-size: 15px; font-weight: 700; }
+.wp-section-title { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 800; }
+.wp-section-title::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--wp-accent); box-shadow: 0 0 0 3px var(--wp-accent-weak); }
 .wp-section-sub { font-size: 12px; color: var(--wp-text-3); }
-.wp-stage { border: 1px solid var(--wp-border); border-radius: 13px; background: var(--wp-surface); margin-bottom: 9px; overflow: hidden; }
-.wp-stage-summary { display: flex; align-items: center; gap: 10px; padding: 12px 14px; cursor: pointer; list-style: none; }
+.wp-stage { border: 1px solid var(--wp-border); border-radius: 18px; background: var(--wp-surface); margin-bottom: 9px; overflow: hidden; box-shadow: var(--wp-highlight); }
+.wp-stage-summary { display: flex; align-items: center; gap: 10px; padding: 13px 15px; cursor: pointer; list-style: none; }
 .wp-stage-summary::-webkit-details-marker { display: none; }
-.wp-stage-index { width: 26px; height: 26px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--wp-surface-2); color: var(--wp-text-2); font-size: 12px; font-weight: 700; flex: none; }
+.wp-stage-index { width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--wp-primary); color: var(--wp-on-primary); font-size: 12px; font-weight: 800; flex: none; box-shadow: var(--wp-highlight); }
 .wp-stage-main { min-width: 0; flex: 1; }
-.wp-stage-title { display: block; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.wp-stage-title { display: block; font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
 .wp-stage-meta { display: block; font-size: 12px; color: var(--wp-text-3); margin-top: 1px; }
 .wp-stage-chevron { color: var(--wp-text-3); transition: transform .2s ease; }
 .wp-stage[open] .wp-stage-chevron { transform: rotate(90deg); }
-.wp-stage-body { padding: 0 14px 14px; border-top: 1px solid var(--wp-border); padding-top: 12px; }
+.wp-stage-body { padding: 0 14px 14px; border-top: 1px dashed var(--wp-border); padding-top: 12px; }
 .wp-stage-goal { font-size: 13px; color: var(--wp-text-2); margin-bottom: 8px; line-height: 1.55; }
 .wp-lanes { display: flex; flex-direction: column; gap: 7px; }
-.wp-step { border: 1px solid var(--wp-border); border-left: 3px solid var(--wp-border-strong); border-radius: 11px; padding: 10px 12px; background: var(--wp-surface-2); }
-.wp-step.tone-ok { border-left-color: var(--wp-ok); }
-.wp-step.tone-busy, .wp-step.tone-warn { border-left-color: var(--wp-warn); }
-.wp-step.tone-bad { border-left-color: var(--wp-bad); }
-.wp-step.tone-idle { border-left-color: var(--wp-idle); }
-.wp-step.tone-skip { border-left-color: var(--wp-skip); }
-.wp-step.tone-accent { border-left-color: var(--wp-accent); }
+.wp-step { border: 1px solid var(--wp-border); border-left: 4px solid var(--wp-border-strong); border-radius: 15px; padding: 10px 12px; background: var(--wp-surface); box-shadow: 0 1px 0 var(--wp-border); }
+.wp-step.tone-ok { border-left-color: var(--wp-ok); } .wp-step.tone-busy, .wp-step.tone-warn { border-left-color: var(--wp-busy); } .wp-step.tone-bad { border-left-color: var(--wp-bad); } .wp-step.tone-idle { border-left-color: var(--wp-idle); } .wp-step.tone-skip { border-left-color: var(--wp-skip); } .wp-step.tone-accent { border-left-color: var(--wp-accent); }
 .wp-step-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.wp-step-state { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 650; color: var(--wp-text-2); }
+.wp-step-state { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 700; color: var(--wp-text-2); }
 .wp-step-state-icon { display: inline-flex; color: var(--wp-text-3); }
-.wp-step-state-icon.tone-ok { color: var(--wp-ok); }
-.wp-step-state-icon.tone-bad { color: var(--wp-bad); }
-.wp-step-state-icon.tone-busy, .wp-step-state-icon.tone-warn { color: var(--wp-warn); }
-.wp-step-state-icon.tone-idle { color: var(--wp-idle); }
-.wp-step-attempts { margin-left: auto; color: var(--wp-warn); font-size: 11px; font-weight: 650; white-space: nowrap; }
-.wp-step-title { font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
+.wp-step-state-icon.tone-ok { color: var(--wp-ok); } .wp-step-state-icon.tone-bad { color: var(--wp-bad); } .wp-step-state-icon.tone-busy, .wp-step-state-icon.tone-warn { color: var(--wp-warn); } .wp-step-state-icon.tone-idle { color: var(--wp-idle); }
+.wp-step-attempts { margin-left: auto; color: var(--wp-warn); font-size: 11px; font-weight: 700; white-space: nowrap; }
+.wp-step-title { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
 .wp-step-summary { font-size: 13px; color: var(--wp-text-2); margin-top: 5px; line-height: 1.55; overflow-wrap: anywhere; }
 .wp-step-meta { font-size: 12px; color: var(--wp-text-3); margin-top: 4px; }
 .wp-step-fail { font-size: 12px; color: var(--wp-bad); margin-top: 6px; line-height: 1.5; }
 .wp-evidence { margin-top: 7px; font-size: 12px; }
 .wp-evidence-empty { display: flex; align-items: center; gap: 5px; margin-top: 7px; font-size: 12px; color: var(--wp-text-3); }
-.wp-results { border: 1px solid var(--wp-border); border-radius: var(--wp-radius); background: var(--wp-surface); padding: 14px; scroll-margin-top: 92px; }
+.wp-evidence > summary { display: flex; align-items: center; gap: 5px; color: var(--wp-text-3); cursor: pointer; list-style: none; min-height: 28px; }
+.wp-evidence > summary::-webkit-details-marker { display: none; }
+.wp-evidence > summary svg, .wp-result-evidence > summary svg { transition: transform .18s ease; }
+.wp-evidence[open] > summary svg, .wp-result-evidence[open] > summary svg { transform: rotate(90deg); }
+.wp-results { border: 1px solid var(--wp-border); border-radius: 22px; background-color: var(--wp-surface); background-image: var(--wp-sheen); padding: 14px; box-shadow: var(--wp-shadow); scroll-margin-top: 92px; }
 .wp-result-list { display: flex; flex-direction: column; gap: 8px; }
-.wp-result-item { background: var(--wp-surface-2); border-radius: 10px; padding: 9px 11px; }
-.wp-result-title { font-size: 13px; font-weight: 650; }
+.wp-result-item { background: var(--wp-surface-2); border-radius: 14px; padding: 9px 11px; }
+.wp-result-title { font-size: 13px; font-weight: 700; }
 .wp-result-summary { font-size: 13px; color: var(--wp-text-2); margin-top: 2px; }
 .wp-result-missing { font-size: 12px; color: var(--wp-bad); margin-top: 4px; line-height: 1.5; }
 .wp-result-files { margin-top: 10px; }
 #wp-results, #wp-steps { scroll-margin-top: 92px; }
 .wp-result-files-title { font-size: 12px; color: var(--wp-text-3); margin-bottom: 4px; }
-.wp-result-file { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--wp-border); }
+.wp-result-file { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px dashed var(--wp-border); }
 .wp-result-file-main { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
 .wp-result-file-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .wp-result-path { flex: 1; min-width: 0; font-family: var(--wp-code); font-size: 12px; color: var(--wp-text-2); overflow-wrap: anywhere; }
 .wp-result-bytes { font-size: 11px; color: var(--wp-text-3); white-space: nowrap; }
-.wp-result-file .wp-btn { min-height: 30px; padding: 4px 8px; font-size: 12px; }
+.wp-result-file .wp-btn { min-height: 32px; padding: 4px 10px; font-size: 12px; }
 .wp-result-screen { min-width: 0; }
-.wp-result-end { display: flex; align-items: center; gap: 10px; justify-content: space-between; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--wp-border); color: var(--wp-text-3); font-size: 12px; }
+.wp-result-end { display: flex; align-items: center; gap: 10px; justify-content: space-between; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--wp-border); color: var(--wp-text-3); font-size: 12px; }
 .wp-results-guide { font-size: 13px; color: var(--wp-text-2); line-height: 1.55; margin: 9px 0 2px; }
 .wp-result-evidence { margin-top: 7px; font-size: 12px; }
 .wp-result-evidence > summary { cursor: pointer; color: var(--wp-text-3); min-height: 30px; display: flex; align-items: center; gap: 4px; }
-.wp-result-evidence > summary svg, .wp-evidence > summary svg { transition: transform .18s ease; }
-.wp-result-evidence[open] > summary svg, .wp-evidence[open] > summary svg { transform: rotate(90deg); }
-.wp-result-facts { display: grid; grid-template-columns: minmax(80px, 0.35fr) minmax(0, 1fr); gap: 4px 10px; margin-top: 7px; padding: 8px 10px; border-radius: 8px; background: var(--wp-surface); border: 1px solid var(--wp-border); }
+.wp-result-facts { display: grid; grid-template-columns: minmax(80px, 0.35fr) minmax(0, 1fr); gap: 4px 10px; margin-top: 7px; padding: 8px 10px; border-radius: 12px; background: var(--wp-surface); border: 1px solid var(--wp-border); }
 .wp-result-fact { display: contents; }
 .wp-result-fact-key { color: var(--wp-text-3); font-family: var(--wp-code); font-size: 11px; overflow-wrap: anywhere; }
 .wp-result-fact-value { color: var(--wp-text-2); overflow-wrap: anywhere; }
 .wp-result-commands { margin-top: 8px; }
 .wp-artifact-path { font-family: var(--wp-code); font-size: 12px; color: var(--wp-text-2); margin-top: 5px; overflow-wrap: anywhere; }
 .wp-artifact-loading { padding: 18px 0; color: var(--wp-text-3); font-size: 13px; }
-.wp-artifact-pre { margin-top: 10px; max-height: 55vh; overflow: auto; padding: 12px; border-radius: 10px; background: var(--wp-surface-2); border: 1px solid var(--wp-border); color: var(--wp-text); font-family: var(--wp-code); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wp-artifact-pre { margin-top: 10px; max-height: 55vh; overflow: auto; padding: 12px; border-radius: 12px; background: var(--wp-surface-2); border: 1px solid var(--wp-border); color: var(--wp-text); font-family: var(--wp-code); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wp-artifact-note { font-size: 12px; color: var(--wp-warn); margin-top: 6px; }
 .wp-modal-wide { width: min(760px, 100%); }
-.wp-evidence > summary { display: flex; align-items: center; gap: 5px; color: var(--wp-text-3); cursor: pointer; list-style: none; min-height: 28px; }
-.wp-evidence > summary::-webkit-details-marker { display: none; }
 .wp-checks { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
-.wp-check { display: flex; gap: 7px; padding: 6px 8px; border-radius: 8px; background: var(--wp-surface); border: 1px solid var(--wp-border); }
+.wp-check { display: flex; gap: 7px; padding: 6px 8px; border-radius: 10px; background: var(--wp-surface); border: 1px solid var(--wp-border); }
 .wp-check-icon { color: var(--wp-text-3); margin-top: 2px; flex: none; }
 .wp-check.is-pass .wp-check-icon { color: var(--wp-ok); }
 .wp-check.is-fail { border-color: var(--wp-bad); background: var(--wp-bad-weak); }
 .wp-check.is-fail .wp-check-icon { color: var(--wp-bad); }
 .wp-check-body { min-width: 0; }
-.wp-check-title { font-size: 12px; font-weight: 600; color: var(--wp-text); }
+.wp-check-title { font-size: 12px; font-weight: 650; color: var(--wp-text); }
 .wp-check-evidence { font-size: 12px; color: var(--wp-text-2); margin-top: 2px; overflow-wrap: anywhere; }
 .wp-artifacts { font-size: 12px; color: var(--wp-text-3); margin-top: 5px; }
 .wp-gaps { font-size: 12px; color: var(--wp-bad); margin-top: 5px; }
@@ -2610,53 +2828,52 @@ body[data-ds-dark-theme] .wp-root[data-wp-theme="cute"] {
 .wp-activity { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
 .wp-activity li { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 13px; line-height: 1.5; }
 .wp-activity-time { color: var(--wp-text-3); font-variant-numeric: tabular-nums; }
-.wp-activity-text { font-weight: 600; }
+.wp-activity-text { font-weight: 650; }
 .wp-activity-reason { flex-basis: 100%; color: var(--wp-text-2); font-size: 12px; }
-.wp-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .wp-tech-line { font-family: var(--wp-code); font-size: 11px; color: var(--wp-text-3); overflow-wrap: anywhere; }
 .wp-merge { margin-top: 9px; }
-.wp-merge-label { font-size: 12px; font-weight: 650; color: var(--wp-text-3); margin-bottom: 5px; }
-.wp-fold { border: 1px solid var(--wp-border); border-radius: 12px; background: var(--wp-surface); overflow: hidden; }
-.wp-fold > summary { padding: 11px 14px; cursor: pointer; font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; list-style: none; }
+.wp-merge-label { font-size: 12px; font-weight: 750; color: var(--wp-text-3); margin-bottom: 5px; }
+.wp-fold { border: 1px solid var(--wp-border); border-radius: 16px; background: var(--wp-surface); overflow: hidden; box-shadow: var(--wp-highlight); }
+.wp-fold > summary { padding: 11px 14px; cursor: pointer; font-size: 13px; font-weight: 650; display: flex; align-items: center; gap: 8px; list-style: none; }
 .wp-fold > summary::-webkit-details-marker { display: none; }
 .wp-fold-hint { margin-left: auto; font-size: 12px; color: var(--wp-text-3); font-weight: 400; }
-.wp-fold-body { padding: 0 14px 14px; border-top: 1px solid var(--wp-border); padding-top: 12px; font-size: 13px; }
-.wp-usage-bar { height: 7px; border-radius: 99px; background: var(--wp-border); overflow: hidden; margin-bottom: 8px; }
-.wp-usage-bar > span { display: block; height: 100%; background: var(--wp-accent); }
+.wp-fold-body { padding: 0 14px 14px; border-top: 1px dashed var(--wp-border); padding-top: 12px; font-size: 13px; }
+.wp-usage-bar { height: 8px; border-radius: 99px; background: var(--wp-border); overflow: hidden; margin-bottom: 8px; }
+.wp-usage-bar > span { display: block; height: 100%; background: var(--wp-primary); }
 .wp-kv-list { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--wp-text-2); font-size: 12px; margin-bottom: 9px; }
 .wp-tech-body { max-width: 100%; }
 .wp-tech-nodes { display: flex; flex-direction: column; gap: 3px; margin: 7px 0; }
-.wp-tech-sub { font-size: 12px; font-weight: 650; color: var(--wp-text-2); margin-top: 9px; }
+.wp-tech-sub { font-size: 12px; font-weight: 750; color: var(--wp-text-2); margin-top: 9px; }
 .wp-tech-list { margin: 4px 0 0; padding-left: 18px; font-size: 12px; color: var(--wp-text-2); line-height: 1.55; }
 .wp-footer { margin-top: 16px; text-align: center; font-size: 11px; color: var(--wp-text-3); }
-.wp-empty { text-align: center; padding: 54px 24px; border: 1px dashed var(--wp-border-strong); border-radius: var(--wp-radius); background: var(--wp-surface); }
-.wp-empty-icon { width: 62px; height: 62px; border-radius: 18px; display: inline-flex; align-items: center; justify-content: center; background: var(--wp-accent-weak); color: var(--wp-accent); margin-bottom: 13px; }
-.wp-empty-title { font-size: 19px; font-weight: 700; }
+.wp-empty { text-align: center; padding: 54px 24px; border: 1.5px dashed var(--wp-border-strong); border-radius: 28px; background-color: var(--wp-surface); background-image: var(--wp-sheen); box-shadow: var(--wp-shadow-soft); }
+.wp-empty-icon { position: relative; width: 78px; height: 74px; border-radius: 30px 30px 27px 27px; display: inline-flex; align-items: center; justify-content: center; background-color: var(--wp-accent-weak); background-image: var(--wp-primary); color: var(--wp-on-primary); margin-bottom: 13px; box-shadow: var(--wp-primary-shadow), var(--wp-highlight); animation: wp-float 4.8s ease-in-out infinite; }
+.wp-empty-icon::after { content: ""; position: absolute; right: -6px; bottom: -6px; width: 22px; height: 20px; border-radius: 50%; background: var(--wp-surface); box-shadow: 0 2px 6px rgba(214, 140, 92, .28); }
+.wp-empty-title { font-size: 21px; font-weight: 800; }
 .wp-empty-body { font-size: 14px; color: var(--wp-text-2); margin-top: 7px; line-height: 1.6; }
-.wp-empty-hint { display: inline-flex; align-items: center; gap: 6px; margin-top: 12px; padding: 7px 11px; border-radius: 999px; background: var(--wp-surface-2); color: var(--wp-text-2); font-size: 12px; }
+.wp-empty-hint { display: inline-flex; align-items: center; gap: 6px; margin-top: 12px; padding: 7px 12px; border-radius: 999px; border: 1px solid var(--wp-border); background: var(--wp-surface); color: var(--wp-text-2); font-size: 12px; }
 .wp-empty-steps { list-style: none; padding: 0; margin: 18px auto 0; max-width: 430px; display: grid; gap: 7px; text-align: left; color: var(--wp-text-2); font-size: 13px; }
-.wp-empty-steps li { padding: 8px 10px; border-radius: 9px; background: var(--wp-surface-2); }
+.wp-empty-steps li { padding: 8px 11px; border-radius: 14px; border: 1px dashed var(--wp-border); background: var(--wp-surface); }
 .wp-empty-slim { padding: 40px 10px; text-align: center; color: var(--wp-text-3); }
 .wp-skeleton-wrap { padding: 10px 0; }
 .wp-skeleton-label { font-size: 13px; color: var(--wp-text-3); padding: 2px 2px 10px; }
-.wp-skeleton { background: linear-gradient(90deg, var(--wp-surface-2) 25%, var(--wp-border) 37%, var(--wp-surface-2) 63%); background-size: 400% 100%; animation: wp-shimmer 1.4s ease infinite; border-radius: 12px; }
+.wp-skeleton { background: linear-gradient(90deg, var(--wp-surface-2) 25%, var(--wp-border) 37%, var(--wp-surface-2) 63%); background-size: 400% 100%; animation: wp-shimmer 1.4s ease infinite; border-radius: 18px; }
 .wp-skeleton-hero { height: 236px; margin-bottom: 14px; }
 .wp-skeleton-line { height: 14px; margin-bottom: 8px; }
 .wp-skeleton-line.short { width: 55%; }
 .wp-skeleton-card { height: 74px; margin-top: 10px; }
-@keyframes wp-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
-.wp-error { display: flex; gap: 10px; align-items: flex-start; padding: 13px 14px; border: 1px solid var(--wp-border); border-radius: 12px; background: var(--wp-surface); margin-bottom: 12px; }
+.wp-error { display: flex; gap: 10px; align-items: flex-start; padding: 13px 14px; border: 1px solid var(--wp-border); border-radius: 16px; background: var(--wp-surface); margin-bottom: 12px; }
 .wp-error-icon { color: var(--wp-warn); margin-top: 2px; }
 .wp-error-body { flex: 1; min-width: 0; }
-.wp-error-title { font-size: 14px; font-weight: 650; }
+.wp-error-title { font-size: 14px; font-weight: 700; }
 .wp-error-text { font-size: 12px; color: var(--wp-text-2); margin-top: 3px; }
 .wp-error-meta { font-size: 11px; color: var(--wp-text-3); margin-top: 3px; }
-.wp-stale { padding: 9px 12px; border-radius: 10px; background: var(--wp-warn-weak); color: var(--wp-text); border: 1px solid var(--wp-warn); font-size: 13px; margin: 10px 0; }
+.wp-stale { padding: 9px 12px; border-radius: 14px; background: var(--wp-warn-weak); color: var(--wp-text); border: 1px solid var(--wp-warn); font-size: 13px; margin: 10px 0; }
 .wp-tech { font-size: 12px; }
 .wp-tech > summary { cursor: pointer; color: var(--wp-text-3); margin-top: 5px; }
-.wp-modal-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); padding: 18px; }
-.wp-modal { width: min(430px, 100%); background: var(--wp-surface); border: 1px solid var(--wp-border); border-radius: 16px; padding: 20px; box-shadow: 0 18px 50px rgba(0,0,0,.22); }
-.wp-modal-title { font-size: 17px; font-weight: 700; }
+.wp-modal-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; background: var(--wp-backdrop); padding: 18px; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.wp-modal { width: min(430px, 100%); background: var(--wp-surface); border: 1.5px solid var(--wp-border); border-radius: 26px; padding: 20px; box-shadow: var(--wp-shadow); }
+.wp-modal-title { font-size: 19px; font-weight: 800; }
 .wp-modal-body { font-size: 13px; color: var(--wp-text-2); margin-top: 7px; line-height: 1.6; }
 .wp-help-list { margin: 12px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.7; color: var(--wp-text-2); }
 .wp-help-list li { margin-bottom: 5px; }
@@ -2664,21 +2881,28 @@ body[data-ds-dark-theme] .wp-root[data-wp-theme="cute"] {
 .wp-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .wp-budget-presets { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 12px; }
 .wp-budget-field { display: flex; align-items: center; gap: 7px; margin-top: 12px; font-size: 12px; color: var(--wp-text-2); }
-.wp-budget-field input { flex: 1; min-height: 42px; padding: 8px 10px; border: 1px solid var(--wp-border-strong); border-radius: 9px; background: var(--wp-surface-2); color: var(--wp-text); font-size: 16px; }
+.wp-budget-field input { flex: 1; min-height: 42px; padding: 8px 10px; border: 1px solid var(--wp-border-strong); border-radius: 12px; background: var(--wp-surface-2); color: var(--wp-text); font-size: 16px; }
 .wp-budget-unit { font-size: 11px; color: var(--wp-text-3); }
 .wp-field-error { color: var(--wp-bad); font-size: 12px; margin-top: 5px; }
-.wp-toast { position: fixed; left: 50%; top: 76px; transform: translateX(-50%); z-index: 70; padding: 10px 16px; border-radius: 999px; font-size: 13px; font-weight: 600; box-shadow: 0 8px 24px rgba(0,0,0,.18); background: var(--wp-text); color: var(--wp-bg); max-width: calc(100vw - 32px); text-align: center; }
-.wp-toast.is-err { background: var(--wp-bad); color: var(--wp-on-primary); }
+.wp-toast { position: fixed; left: 50%; top: 76px; transform: translateX(-50%); z-index: 70; padding: 10px 16px; border-radius: 999px; font-size: 13px; font-weight: 700; box-shadow: var(--wp-shadow-soft); background: var(--wp-text); color: var(--wp-bg); max-width: calc(100vw - 32px); text-align: center; }
+.wp-toast.is-err { background: var(--wp-bad); color: var(--wp-on-bad); }
 .wp-toast.is-info { background: var(--wp-text-2); color: var(--wp-bg); }
-.wp-sidebar-icon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px; background: var(--wp-accent-weak, #eaf1ff); color: var(--wp-accent, #2f6fed); }
+.wp-sidebar-icon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 7px; background: var(--wp-icon-grad); color: var(--wp-icon-ink); box-shadow: 0 2px 8px rgba(232, 140, 90, .28); transition: background .24s ease, color .24s ease, box-shadow .24s ease; }
+.wp-sidebar-icon.is-plain { background: var(--dsw-alias-state-business-tertiary, #eaf1ff); color: var(--dsw-alias-state-business-primary, #2f6fed); box-shadow: none; }
+body[data-ds-dark-theme] .wp-sidebar-icon.is-plain { background: var(--dsw-alias-state-business-tertiary, #1d2b45); color: var(--dsw-alias-state-business-primary, #7aa2ff); }
 .wp-mobile-back { display: none; margin-bottom: 8px; }
 .wp-bottom-bar { display: none; }
+@keyframes wp-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .7; transform: scale(.88); } }
+@keyframes wp-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+@keyframes wp-twinkle { 0%, 100% { opacity: .42; transform: scale(.94); } 50% { opacity: .82; transform: scale(1.04); } }
+@keyframes wp-stripes { to { background-position: 20px 0; } }
+@keyframes wp-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
 @media (max-width: 760px) {
   .wp-root { padding: 12px 12px calc(12px + env(safe-area-inset-bottom)); font-size: max(15px, var(--dsh-content-font-size, 14px)); }
   .wp-topbar { padding: 8px 0 10px; gap: 8px; }
   .wp-brand-sub, .wp-auto { display: none; }
   .wp-brand-title { font-size: 18px; }
-  .wp-brand-mark { width: 32px; height: 32px; border-radius: 10px; }
+  .wp-brand-mark { width: 34px; height: 34px; border-radius: 12px; }
   .wp-topbar-back { display: inline-flex; flex: none; }
   .wp-topbar.has-detail .wp-brand-mark { display: none; }
   .wp-topbar.has-detail .wp-brand-sub { display: none; }
@@ -2686,25 +2910,22 @@ body[data-ds-dark-theme] .wp-root[data-wp-theme="cute"] {
   .wp-layout { display: block; padding-top: 12px; }
   .wp-list-pane { position: static; max-height: none; padding: 0; }
   .wp-list-pane.is-mobile-hidden, .wp-detail-pane.is-mobile-hidden { display: none; }
-  .wp-result-screen { display: block; }
   .wp-detail-pane { padding-bottom: 96px; }
   .wp-list-pane.is-mobile-visible, .wp-detail-pane.is-mobile-visible { display: block; }
-  .wp-plan-row { min-height: 62px; padding: 11px 10px; background: var(--wp-surface); border-color: var(--wp-border); margin-bottom: 7px; }
-  .wp-plan-row.is-active { border-color: var(--wp-accent); }
+  .wp-plan-row { min-height: 62px; background: var(--wp-surface); border-color: var(--wp-border); margin-bottom: 8px; }
   .wp-mobile-back { display: block; }
-  .wp-hero { padding: 16px 15px 14px; border-radius: 13px; }
-  .wp-hero-title { font-size: 20px; line-height: 1.38; }
+  .wp-hero { padding: 16px 15px 14px; border-radius: 22px; border-left-width: 5px; }
+  .wp-hero::before { width: 44px; height: 38px; right: 10px; top: 10px; }
+  .wp-hero-title { font-size: 21px; }
   .wp-hero-lead { gap: 9px; }
-  .wp-state-orb { width: 36px; height: 36px; border-radius: 11px; }
+  .wp-state-orb { width: 38px; height: 38px; border-radius: 14px; }
   .wp-help-list { font-size: 14px; }
   .wp-hero-grid { grid-template-columns: 1fr; gap: 8px; }
   .wp-hero-cell { padding: 10px 11px; }
-  .wp-actions { display: none; }
-  .wp-actions-spacer { display: none; }
-  .wp-bottom-bar { display: flex; align-items: center; gap: 8px; position: sticky; bottom: 0; z-index: 40; margin: 12px -12px 0; padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); background: var(--wp-bg); border-top: 1px solid var(--wp-border); transition: opacity .18s ease, transform .18s ease; }
-  .wp-bottom-bar .wp-btn { flex: 1; min-height: 48px; }
+  .wp-primary-big { min-height: 52px; font-size: 17px; }
+  .wp-bottom-bar { display: flex; align-items: center; gap: 8px; position: sticky; bottom: 0; z-index: 40; margin: 12px -12px 0; padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); background: var(--wp-bg); border-top: 1px dashed var(--wp-border-strong); }
+  .wp-bottom-bar .wp-btn { flex: 1; min-height: 50px; }
   .wp-bottom-bar .wp-btn-danger-ghost { flex: 0 0 auto; min-width: 86px; }
-  .wp-btn { min-height: 44px; }
   .wp-section { margin-top: 16px; }
   .wp-stage-summary { min-height: 58px; padding: 10px 12px; }
   .wp-stage-body { padding: 0 12px 12px; }
@@ -2724,118 +2945,11 @@ body[data-ds-dark-theme] .wp-root[data-wp-theme="cute"] {
   .wp-step-tech { font-size: 13px; }
   .wp-fold > summary { min-height: 46px; }
   .wp-toast { top: calc(64px + env(safe-area-inset-top)); bottom: auto; }
-  .wp-modal { align-self: flex-end; margin-bottom: env(safe-area-inset-bottom); border-radius: 16px 16px 0 0; }
+  .wp-modal { align-self: flex-end; margin-bottom: env(safe-area-inset-bottom); border-radius: 24px 24px 0 0; }
   .wp-empty { padding: 38px 16px; }
 }
-@media (prefers-reduced-motion: reduce) { .wp-root *, .wp-root *::before, .wp-root *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
-
-/* ───────────────────────── 外观切换（素雅 ⇄ 可爱） ───────────────────────── */
-.wp-appearance { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; height: 44px; padding: 0; border: 1px solid var(--wp-border-strong); border-radius: 999px; background: var(--wp-surface-2); color: var(--wp-text); cursor: pointer; transition: border-color .18s ease, background .18s ease, box-shadow .18s ease, transform .18s ease; }
-.wp-appearance:hover { border-color: var(--wp-accent); box-shadow: 0 2px 10px rgba(0,0,0,.10); }
-.wp-appearance:active { transform: translateY(1px); }
-.wp-appearance-track { position: relative; display: inline-flex; align-items: center; width: 112px; height: 34px; padding: 3px; border-radius: 999px; background: var(--wp-bg); box-shadow: inset 0 1px 2px rgba(0,0,0,.08); }
-.wp-appearance-label { position: relative; z-index: 2; flex: 1 1 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px; text-align: center; font-size: 12px; font-weight: 700; line-height: 1; color: var(--wp-text-3); letter-spacing: .02em; transition: color .18s ease; }
-.wp-appearance.is-plain .wp-appearance-label.is-plain, .wp-appearance.is-cute .wp-appearance-label.is-cute { color: var(--wp-on-primary); }
-.wp-appearance-thumb { position: absolute; z-index: 1; top: 3px; left: 3px; width: calc(50% - 3px); height: calc(100% - 6px); border-radius: 999px; background: var(--wp-primary); box-shadow: 0 2px 6px rgba(0,0,0,.16), inset 0 1px 0 rgba(255,255,255,.18); transition: transform .24s cubic-bezier(.2,.85,.25,1), background .24s ease, box-shadow .24s ease; }
-.wp-appearance.is-cute .wp-appearance-thumb { transform: translateX(100%); }
-.wp-help-icon { display: none; }
-
-/* 可爱风格：只换皮肤，不改信息结构；颜色、阴影、装饰全部走变量，浅色/深色各一套。 */
-.wp-root[data-wp-theme="cute"] { background-color: var(--wp-bg); background-image: radial-gradient(1100px 520px at 92% -10%, var(--wp-cute-glow), transparent 62%), radial-gradient(900px 460px at -8% 4%, var(--wp-cute-glow-2), transparent 60%); background-repeat: no-repeat; }
-.wp-root[data-wp-theme="cute"] .wp-topbar { border-bottom: 1px dashed var(--wp-border-strong); }
-.wp-root[data-wp-theme="cute"] .wp-brand-mark { width: 42px; height: 42px; border-radius: 15px; background: var(--wp-primary); color: var(--wp-on-primary); box-shadow: var(--wp-cute-primary-shadow), var(--wp-cute-highlight); animation: wp-cute-bob 4.4s ease-in-out infinite; }
-.wp-root[data-wp-theme="cute"] .wp-brand-title { font-size: 20px; font-weight: 800; letter-spacing: .02em; }
-.wp-root[data-wp-theme="cute"] .wp-brand-sub { color: var(--wp-text-2); }
-.wp-root[data-wp-theme="cute"] .wp-auto-dot { animation: wp-cute-pulse 2.8s ease-in-out infinite; }
-.wp-root[data-wp-theme="cute"] .wp-btn { border-radius: 999px; font-weight: 700; }
-.wp-root[data-wp-theme="cute"] .wp-btn-outline { border-width: 1.5px; border-color: var(--wp-border-strong); background: var(--wp-surface); box-shadow: 0 2px 0 var(--wp-border); }
-.wp-root[data-wp-theme="cute"] .wp-btn-outline:hover { border-color: var(--wp-accent); background: var(--wp-accent-weak); transform: translateY(-1px); box-shadow: 0 3px 0 var(--wp-border); }
-.wp-root[data-wp-theme="cute"] .wp-btn-primary { background: var(--wp-primary); color: var(--wp-on-primary); box-shadow: var(--wp-cute-primary-shadow), var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-btn-primary:hover { opacity: 1; filter: brightness(1.03) saturate(1.02); transform: translateY(-1px); }
-.wp-root[data-wp-theme="cute"] .wp-btn-primary:active { transform: translateY(1px) scale(.995); }
-.wp-root[data-wp-theme="cute"] .wp-btn-danger { color: var(--wp-bg); }
-.wp-root[data-wp-theme="cute"] .wp-appearance { background: var(--wp-surface); border-color: var(--wp-border-strong); box-shadow: 0 2px 0 var(--wp-border); }
-.wp-root[data-wp-theme="cute"] .wp-appearance:hover { border-color: var(--wp-accent); box-shadow: 0 3px 0 var(--wp-border), 0 4px 14px var(--wp-cute-glow); }
-.wp-root[data-wp-theme="cute"] .wp-appearance-track { background: var(--wp-bg); box-shadow: inset 0 1px 3px rgba(120, 60, 100, .12); }
-.wp-root[data-wp-theme="cute"] .wp-appearance-thumb { background: var(--wp-primary); color: var(--wp-on-primary); box-shadow: var(--wp-cute-primary-shadow), var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-plan-row { border-radius: 18px; }
-.wp-root[data-wp-theme="cute"] .wp-plan-row:hover { transform: translateX(2px); }
-.wp-root[data-wp-theme="cute"] .wp-plan-row.is-active { border-width: 1.5px; border-color: var(--wp-accent); background: var(--wp-surface); box-shadow: var(--wp-cute-soft-shadow), inset 0 0 0 1px var(--wp-accent); }
-.wp-root[data-wp-theme="cute"] .wp-list-title { letter-spacing: .06em; }
-.wp-root[data-wp-theme="cute"] .wp-hero { position: relative; overflow: hidden; border-width: 1.5px; border-left-width: 6px; border-radius: 24px; background-color: var(--wp-surface); background-image: var(--wp-cute-sheen); box-shadow: var(--wp-cute-shadow); }
-.wp-root[data-wp-theme="cute"] .wp-hero::before { content: ""; position: absolute; right: 16px; top: 14px; width: 58px; height: 50px; pointer-events: none; opacity: .7; background-image: radial-gradient(circle at 12% 32%, var(--wp-accent) 0 2.1px, transparent 2.8px), radial-gradient(circle at 54% 8%, var(--wp-idle) 0 1.7px, transparent 2.4px), radial-gradient(circle at 86% 54%, var(--wp-ok) 0 2.4px, transparent 3.1px), radial-gradient(circle at 36% 76%, var(--wp-warn) 0 1.5px, transparent 2.2px); animation: wp-cute-twinkle 3.6s ease-in-out infinite; }
-.wp-root[data-wp-theme="cute"] .wp-hero-title { font-size: 23px; font-weight: 800; line-height: 1.38; text-wrap: balance; }
-.wp-root[data-wp-theme="cute"] .wp-hero-eyebrow { letter-spacing: .02em; }
-.wp-root[data-wp-theme="cute"] .wp-hero.tone-busy, .wp-root[data-wp-theme="cute"] .wp-hero.tone-warn { border-left-color: var(--wp-doing); }
-.wp-root[data-wp-theme="cute"] .wp-state-orb { border-radius: 16px; box-shadow: var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-pill { border-color: var(--wp-border); box-shadow: var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-stat { border: 1px solid var(--wp-border); background: var(--wp-surface); box-shadow: var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-progress { height: 12px; padding: 2px; gap: 3px; border: 1px solid var(--wp-border); background: var(--wp-surface-2); box-shadow: inset 0 1px 2px rgba(120, 60, 100, .10); }
-.wp-root[data-wp-theme="cute"] .wp-progress-part { border-radius: 999px; box-shadow: inset 0 1px 0 rgba(255,255,255,.35); }
-.wp-root[data-wp-theme="cute"] .wp-progress-part.is-done { background: linear-gradient(90deg, var(--wp-ok-soft), var(--wp-ok)); }
-.wp-root[data-wp-theme="cute"] .wp-progress-part.is-doing { background-image: repeating-linear-gradient(135deg, var(--wp-doing) 0 7px, var(--wp-doing-soft) 7px 14px); background-size: 20px 20px; animation: wp-cute-stripes 1.1s linear infinite; }
-.wp-root[data-wp-theme="cute"] .wp-progress-part.is-blocked { background: linear-gradient(90deg, var(--wp-bad-soft), var(--wp-bad)); }
-.wp-root[data-wp-theme="cute"] .wp-progress-part.is-skipped { background: var(--wp-skip-soft); }
-.wp-root[data-wp-theme="cute"] .wp-progress-percent { padding: 1px 10px 2px; border-radius: 999px; background: var(--wp-accent-weak); color: var(--wp-accent); font-weight: 800; }
-.wp-root[data-wp-theme="cute"] .wp-hero-cell { border: 1px solid var(--wp-border); border-radius: 16px; background: var(--wp-surface); box-shadow: var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-cell-title { color: var(--wp-accent); }
-.wp-root[data-wp-theme="cute"] .wp-callout { border-width: 1.5px; border-radius: 18px; }
-.wp-root[data-wp-theme="cute"] .wp-section-title { display: inline-flex; align-items: center; gap: 8px; }
-.wp-root[data-wp-theme="cute"] .wp-section-title::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--wp-accent); box-shadow: 0 0 0 3px var(--wp-accent-weak); }
-.wp-root[data-wp-theme="cute"] .wp-stage { border-radius: 18px; background: var(--wp-surface); box-shadow: var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-stage-summary { padding: 13px 15px; }
-.wp-root[data-wp-theme="cute"] .wp-stage-index { background: var(--wp-primary); color: var(--wp-on-primary); box-shadow: var(--wp-cute-highlight); }
-.wp-root[data-wp-theme="cute"] .wp-stage-body { border-top-style: dashed; }
-.wp-root[data-wp-theme="cute"] .wp-step { border-width: 1px; border-left-width: 4px; border-radius: 15px; background: var(--wp-surface); box-shadow: 0 1px 0 var(--wp-border); }
-.wp-root[data-wp-theme="cute"] .wp-step.tone-busy, .wp-root[data-wp-theme="cute"] .wp-step.tone-warn { border-left-color: var(--wp-doing); }
-.wp-root[data-wp-theme="cute"] .wp-results { border-radius: 22px; background-color: var(--wp-surface); background-image: var(--wp-cute-sheen); box-shadow: var(--wp-cute-shadow); }
-.wp-root[data-wp-theme="cute"] .wp-result-item { border-radius: 14px; background: var(--wp-surface-2); }
-.wp-root[data-wp-theme="cute"] .wp-result-file { border-top-style: dashed; }
-.wp-root[data-wp-theme="cute"] .wp-result-facts { border-radius: 12px; }
-.wp-root[data-wp-theme="cute"] .wp-fold { border-radius: 16px; }
-.wp-root[data-wp-theme="cute"] .wp-evidence > summary { color: var(--wp-text-2); }
-.wp-root[data-wp-theme="cute"] .wp-check { border-radius: 10px; }
-.wp-root[data-wp-theme="cute"] .wp-empty { border-width: 1.5px; border-style: dashed; border-color: var(--wp-border-strong); border-radius: 28px; background-color: var(--wp-surface); background-image: var(--wp-cute-sheen); box-shadow: var(--wp-cute-soft-shadow); }
-.wp-root[data-wp-theme="cute"] .wp-empty-icon { position: relative; width: 78px; height: 74px; border-radius: 30px 30px 27px 27px; background-color: var(--wp-accent-weak); background-image: radial-gradient(circle at 33% 48%, var(--wp-text) 0 3.4px, transparent 4.2px), radial-gradient(circle at 67% 48%, var(--wp-text) 0 3.4px, transparent 4.2px), radial-gradient(circle at 23% 66%, var(--wp-accent) 0 5px, transparent 5.8px), radial-gradient(circle at 77% 66%, var(--wp-accent) 0 5px, transparent 5.8px), var(--wp-primary); color: transparent; box-shadow: var(--wp-cute-primary-shadow), var(--wp-cute-highlight); animation: wp-cute-float 4.8s ease-in-out infinite; }
-.wp-root[data-wp-theme="cute"] .wp-empty-icon svg { display: none; }
-.wp-root[data-wp-theme="cute"] .wp-empty-icon::before { content: ""; position: absolute; top: -7px; left: 50%; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%; background: var(--wp-accent); box-shadow: 0 0 0 3px var(--wp-accent-weak); }
-.wp-root[data-wp-theme="cute"] .wp-empty-icon::after { content: ""; position: absolute; left: 50%; bottom: 16px; width: 13px; height: 7px; margin-left: -6.5px; border-bottom: 2.5px solid var(--wp-text); border-radius: 0 0 10px 10px; }
-.wp-root[data-wp-theme="cute"] .wp-empty-title { font-size: 21px; font-weight: 800; }
-.wp-root[data-wp-theme="cute"] .wp-empty-hint { border: 1px solid var(--wp-border); background: var(--wp-surface); }
-.wp-root[data-wp-theme="cute"] .wp-empty-steps li { border: 1px dashed var(--wp-border); border-radius: 14px; background: var(--wp-surface); }
-.wp-root[data-wp-theme="cute"] .wp-skeleton { border-radius: 18px; }
-.wp-root[data-wp-theme="cute"] .wp-modal-backdrop { background: var(--wp-cute-backdrop); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
-.wp-root[data-wp-theme="cute"] .wp-modal { border-width: 1.5px; border-radius: 26px; box-shadow: var(--wp-cute-shadow); }
-.wp-root[data-wp-theme="cute"] .wp-modal-title { font-size: 19px; font-weight: 800; }
-.wp-root[data-wp-theme="cute"] .wp-toast { border: 1px solid var(--wp-border); border-radius: 999px; box-shadow: var(--wp-cute-soft-shadow); }
-.wp-root[data-wp-theme="cute"] .wp-toast.is-err { color: var(--wp-bg); }
-.wp-root[data-wp-theme="cute"] .wp-error { border-radius: 16px; }
-.wp-root[data-wp-theme="cute"] .wp-stale { border-radius: 14px; }
-.wp-root[data-wp-theme="cute"] .wp-footer { color: var(--wp-text-3); }
-@keyframes wp-cute-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
-@keyframes wp-cute-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
-@keyframes wp-cute-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .7; transform: scale(.88); } }
-@keyframes wp-cute-twinkle { 0%, 100% { opacity: .42; transform: scale(.94); } 50% { opacity: .82; transform: scale(1.04); } }
-@keyframes wp-cute-stripes { to { background-position: 20px 0; } }
-
-/* 侧栏图标独立于面板存在，用宿主 token 保证深色模式不发白；可爱模式用心形+糖果底。 */
-.wp-sidebar-icon { transition: background .24s ease, color .24s ease, box-shadow .24s ease; }
-body[data-ds-dark-theme] .wp-sidebar-icon { background: var(--dsw-alias-state-business-tertiary, #1d2b45); color: var(--dsw-alias-state-business-primary, #7aa2ff); }
-.wp-sidebar-icon.is-cute { background: linear-gradient(135deg, #ffc1dc, #d9b8ff); color: #5a1b3c; box-shadow: 0 2px 8px rgba(220,120,180,.28); }
-body[data-ds-dark-theme] .wp-sidebar-icon.is-cute { background: linear-gradient(135deg, #ffa9d4, #b99cff); color: #3a1028; box-shadow: 0 2px 10px rgba(255,150,200,.22); }
-
-@media (max-width: 760px) {
-  .wp-appearance { width: auto; height: 44px; }
-  .wp-root[data-wp-theme="cute"] .wp-hero { border-left-width: 5px; border-radius: 20px; }
-  .wp-root[data-wp-theme="cute"] .wp-hero::before { width: 44px; height: 38px; right: 10px; top: 10px; }
-  .wp-root[data-wp-theme="cute"] .wp-hero-title { font-size: 21px; }
-  .wp-root[data-wp-theme="cute"] .wp-plan-row { border-radius: 16px; }
-  .wp-root[data-wp-theme="cute"] .wp-empty-icon { width: 68px; height: 64px; }
-  .wp-root[data-wp-theme="cute"] .wp-empty-icon::after { bottom: 13px; }
-  .wp-root[data-wp-theme="cute"] .wp-modal { border-radius: 24px 24px 0 0; }
-}
 @media (max-width: 540px) {
-  .wp-appearance-track { width: 64px; height: 34px; }
+  .wp-appearance-track { width: 68px; height: 34px; }
   .wp-appearance-text { display: none; }
   .wp-appearance-label { font-size: 0; gap: 0; }
   .wp-topbar-actions { gap: 8px; }
@@ -2843,8 +2957,10 @@ body[data-ds-dark-theme] .wp-sidebar-icon.is-cute { background: linear-gradient(
   .wp-topbar-actions .wp-help-btn .wp-help-icon { display: inline-flex; }
   .wp-topbar-actions .wp-btn { min-width: 44px; padding-left: 10px; padding-right: 10px; }
   .wp-brand-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wp-more-body { flex-direction: column; }
+  .wp-more-btn { flex: 1 1 auto; }
 }
-@media (prefers-reduced-motion: reduce) { .wp-sidebar-icon { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { .wp-root *, .wp-root *::before, .wp-root *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 `;
 
 function injectStyles(): () => void {
@@ -2865,14 +2981,13 @@ function SidebarIcon(): any {
   const cute = appearance === APPEARANCE_CUTE
   return h(
     'span',
-    { className: `wp-sidebar-icon ${cute ? 'is-cute' : ''}`, 'aria-hidden': 'true' },
+    { className: `wp-sidebar-icon ${cute ? 'is-cute' : 'is-plain'}`, 'aria-hidden': 'true' },
     h(Icon, { name: cute ? 'heart' : 'list', size: 18 }),
   )
 }
 
 /* ═══════════════════════ 二十三、注册 ═══════════════════════ */
 
-/** 词典优先用宿主 locale；宿主没注册成功就退回内置中文，界面不会变成一片 key。 */
 function makeTranslator(ctx: PluginContext): TranslateFn {
   const bound = ctx.locale.bind?.(NAMESPACE)
   return (key: string): string => {
@@ -2891,7 +3006,6 @@ window.__ModuleLoader__?.load({
   factory(require: (id: string) => unknown) {
     ReactImpl = require('react') as ReactApi
 
-    /** 渲染期兜底：任何子组件抛错都不让宿主整页白屏，只在本面板里显示一句人话。 */
     const ErrorBoundary: any = class extends (ReactImpl.Component as any) {
       state = { failed: false }
       static getDerivedStateFromError(): { failed: boolean } {
@@ -2929,6 +3043,8 @@ window.__ModuleLoader__?.load({
         BudgetDialog,
         HelpDialog,
         ArtifactDialog,
+        ReplanDialog,
+        AppearanceToggle,
       },
       locales: LOCALE,
       internals: {
@@ -2958,20 +3074,19 @@ window.__ModuleLoader__?.load({
         APPEARANCE_KEY,
         APPEARANCE_PLAIN,
         APPEARANCE_CUTE,
+        APPEARANCE_DEFAULT,
         PLAN_STATES,
         NODE_STATES,
         STYLE_TEXT,
       },
       apply(ctx: PluginContext): void {
-        // 样式注入：卸载时移除，避免热更新重复插入
         ctx.effect(() => injectStyles())
 
-        // 别的标签页切了外观，本页跟着换（storage 事件只在其它文档触发，正好不会自激）
         ctx.effect(() => {
           if (typeof window === 'undefined') return
           const onStorage = (event: StorageEvent): void => {
             if (event.key !== APPEARANCE_KEY) return
-            const next: WpAppearance = event.newValue === APPEARANCE_CUTE ? APPEARANCE_CUTE : APPEARANCE_PLAIN
+            const next: WpAppearance = event.newValue === APPEARANCE_PLAIN ? APPEARANCE_PLAIN : APPEARANCE_CUTE
             if (next !== appearanceState) applyAppearance(next, false)
           }
           window.addEventListener('storage', onStorage)
@@ -2980,7 +3095,6 @@ window.__ModuleLoader__?.load({
           }
         })
 
-        // 中英词典注册：卸载时按注册顺序回收
         ctx.effect(() => {
           const disposers = [
             ctx.locale.register?.(NAMESPACE, 'zh', { ...LOCALE.zh }),

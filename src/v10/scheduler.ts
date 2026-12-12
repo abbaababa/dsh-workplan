@@ -415,11 +415,13 @@ async function runLeaf(
     if (verify.passed && result.report.status === 'done') {
       let judgePassed = true;
       let judgeReason = '';
+      let judgeGaps: string[] = [];
       if (deps.judge) {
         try {
           const judged = await deps.judge.judge(node, result.report, true);
           judgePassed = judged.passed;
           judgeReason = judged.reason;
+          judgeGaps = judged.gaps;
           if (judged.usage) deps.ledger.charge(judged.usage, node);
         } catch (error) {
           // 评审异常按“未通过”处理：宁可多返修一次，也不放行可疑交卷
@@ -434,7 +436,10 @@ async function runLeaf(
         persist(deps);
         return;
       }
-      gaps = [`评审未通过：${judgeReason}`];
+      // 评审没通过时，必须带上评审给的具体缺口（改哪一句/补哪一项），
+      // 而不是只回传一句“评审未通过”，否则返修子代理根本不知道要改什么，
+      // 只能整条车道从头重跑——这正是真机上 L4.3/L4.4 各被重跑一遍的根因。
+      gaps = judgeGaps.length > 0 ? judgeGaps : [`评审未通过：${judgeReason}`];
     } else if (verify.passed) {
       // 核验过了但交卷状态不是 done（partial/blocked）：按未完成处理
       gaps = [result.error ?? `交卷状态是 ${result.report.status}`];
@@ -687,6 +692,7 @@ export async function runPlan10(plan: Plan10, deps: SchedulerDeps): Promise<RunS
   const maxRounds = Math.max(MIN_ROUNDS, Math.floor(deps.maxRounds ?? plan.nodes.length * 6 + 12));
   let rounds = 0;
   let budgetShort = false;
+  let requestShort = false;
 
   while (plan.state === 'running' && rounds < maxRounds) {
     if (isAborted(signal)) {
@@ -708,6 +714,12 @@ export async function runPlan10(plan: Plan10, deps: SchedulerDeps): Promise<RunS
       ),
     );
     if (ready.length === 0) break;
+
+    // 请求数上限：拆得再细也不能无限刷模型请求（问题 8），到顶只暂停不超支
+    if (plan.usage.requests >= plan.budget.maxRequests) {
+      requestShort = true;
+      break;
+    }
 
     // 3) 占额 → 并发派活
     const batch = reserveBatch(deps, ready, capacity);
@@ -736,6 +748,10 @@ export async function runPlan10(plan: Plan10, deps: SchedulerDeps): Promise<RunS
   // 5) 预算不足只暂停：不降档、不超支、不偷偷少验收
   if (budgetShort) {
     setPlanState(plan, 'paused', '预算不足：已暂停，未降档、未超支');
+    return summarize(plan);
+  }
+  if (requestShort) {
+    setPlanState(plan, 'paused', `请求数已达上限 ${plan.budget.maxRequests}：已暂停`);
     return summarize(plan);
   }
   if (rounds >= maxRounds) plan.notes.push('调度达到轮数上限，按当前进度收尾');

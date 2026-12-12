@@ -1,4 +1,4 @@
-// 10.1.0 插件入口：只做接线，不放业务。
+// 11.0.0 插件入口：只做接线，不放业务。
 //
 // 接线清单（每一条都用 effect 包裹，卸载时逐条撤销，绝不留半截注册）：
 //   1) 常驻提示段（≤216 字符、interpolate:false，越短越省 token 且稳定前缀）；
@@ -26,7 +26,7 @@ import { legacyDetail, legacyPayload } from './legacy-ui.js';
 export const name = 'dsh-workplan';
 /** 插件真正依赖的宿主服务；webServer 走 inject 延迟接入，缺失时只少看板路由 */
 export const inject = ['tools', 'systemPrompt', 'llm'] as const;
-export const PLUGIN_VERSION = '10.1.0';
+export const PLUGIN_VERSION = '11.0.0';
 /** 提示段顺序：40 让工作包提示落在通用规则之后、具体工具之前 */
 export const PROMPT_ORDER = 40;
 
@@ -36,7 +36,7 @@ export const PROMPT_ORDER = 40;
  * 这里是每个回合都要付费的固定前缀，任何新增都必须先删等量的旧内容。
  */
 export const PROMPT_SECTION = [
-  'dsh-workplan 10.1.0：复杂任务用「工作包 → 并行车道 → 归并」执行；简单任务不参与。',
+  'dsh-workplan 11.0.0：复杂任务用「工作包 → 并行车道 → 归并」执行；简单任务不参与。',
   '看到【工作计划】时用 dsh_workplan_run 等结果，不要重复做子任务。',
   '计划待确认时用 dsh_workplan_run；卡住需决策时用 dsh_workplan_control action=decide；节点失败先 resume，不要 replan 重跑已完成节点；不要另开提问。',
 ].join('\n');

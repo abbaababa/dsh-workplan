@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { WorkplanService10, cleanTaskText, isGoalRoundText } from '../lib10/v10/service.js'
+import { WorkplanService10, cleanTaskText, isGoalRoundText } from '../lib/v10/service.js'
 
 const planJson = JSON.stringify({
   intent: '做报告',

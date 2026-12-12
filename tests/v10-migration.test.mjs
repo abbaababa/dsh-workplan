@@ -5,8 +5,8 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { migrateLegacyPlan } from '../lib10/v10/migration.js'
-import { Store10 } from '../lib10/v10/store.js'
+import { migrateLegacyPlan } from '../lib/v10/migration.js'
+import { Store10 } from '../lib/v10/store.js'
 
 const legacyPlan = {
   schemaVersion: 10,

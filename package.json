@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "10.1.0",
-  "description": "Auto-split complex tasks, per-task reasoning, token-saving, auto-run.",
+  "version": "11.0.0",
+  "description": "自动把复杂任务拆成小步骤，按难易分配算力，省时省钱；暖色可爱界面，小白一看就会用。 / Auto-splits tasks, saves time and tokens; warm, cute UI, easy for anyone.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -24,7 +24,8 @@
     "workplan",
     "task-decomposition",
     "subagents",
-    "dashboard"
+    "dashboard",
+    "dsh-plugin"
   ],
   "main": "lib/host.js",
   "exports": {
@@ -71,13 +72,10 @@
     "clean": "rm -rf dist dist-tests",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check-layers.mjs && node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && npm run test:legacy && npm run test:v10",
+    "test": "npm run build && node --test --test-reporter=spec tests/v10-*.test.mjs tests/v101-*.test.mjs",
     "verify": "npm run check && npm test",
     "verify:live-catalog": "npm run build && node scripts/verify-live-catalog.mjs",
-    "preview": "node scripts/render-preview.ts --emit",
-    "build:v10": "node scripts/build-v10.mjs",
-    "test:v10": "npm run build:v10 && node --test --test-reporter=spec tests/v10-*.test.mjs tests/v101-*.test.mjs",
-    "test:legacy": "node --test --test-reporter=spec tests/v91-*.test.mjs"
+    "preview": "node scripts/render-preview.ts --emit"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

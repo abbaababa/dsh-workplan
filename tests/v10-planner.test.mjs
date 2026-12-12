@@ -2,8 +2,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { extractJson, parsePlanPayload, parseLanePayload, planWithModel, expandWithModel, plannerPrompt, preflightQuestions } from '../lib10/v10/planner.js'
-import { createPlan10 } from '../lib10/v10/plan.js'
+import { extractJson, parsePlanPayload, parseLanePayload, planWithModel, expandWithModel, plannerPrompt, preflightQuestions } from '../lib/v10/planner.js'
+import { createPlan10 } from '../lib/v10/plan.js'
 
 function triage() {
   return { kind: 'complex', confidence: 0.8, reason: 'test', source: 'rule' }
@@ -118,8 +118,8 @@ test('执行前预检：未来日期必须在第一批问题里问处理方式�
   const now = Date.UTC(2026, 11, 11, 12, 0, 0)
   const questions = preflightQuestions('请做 2026年12月14日到12月31日的每日走势分析报告', now)
   assert.equal(questions.length, 2)
-  assert.ok(questions[0].question.includes('尚未发生'))
-  assert.ok(questions[0].options.includes('按“预测”做'))
+  assert.ok(questions[0].question.includes('还没到'))
+  assert.ok(questions[0].options.includes('按“预测”来做'))
   assert.equal(questions[1].id, 'preflight_forecast_depth')
   const past = preflightQuestions('请分析 2026年11月14日到11月30日的走势', now)
   assert.deepEqual(past, [])

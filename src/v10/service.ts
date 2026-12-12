@@ -37,11 +37,11 @@ import type { HostCapabilities } from './capabilities.js';
 import { resolveConfig } from './config.js';
 import type { ResolvedConfig10, WorkplanConfig10 } from './config.js';
 import { Store10 } from './store.js';
-import { isApprovalOrSmallTalk, isDiscussionOnly, triageTask } from './triage.js';
+import { isApprovalOrSmallTalk, isDiscussionOnly, needsModelReview, reviewTriage, triageTask } from './triage.js';
 import { createPlan10, executableNodes, refreshReady, setNodeState, setPlanState } from './plan.js';
 import type { PackageDraft } from './plan.js';
 import { stableId } from './ids.js';
-import { planWithModel, preflightQuestions } from './planner.js';
+import { extractJson, planWithModel, preflightQuestions } from './planner.js';
 import type { ModelCall } from './planner.js';
 import { maybeExpand } from './expansion.js';
 import { nextReady, runPlan10 } from './scheduler.js';
@@ -52,6 +52,8 @@ import { deliverableGaps, safePath, verifyNode } from './verify.js';
 import type { VerifyContext10 } from './verify.js';
 import { judgeNode } from './judge.js';
 import { mergeLanes } from './merge.js';
+import { analyzeAssemble, planAssemble, writeAssembled } from './assemble.js';
+import { runMergeAcceptance } from './runcheck.js';
 import { buildNodeBrief } from './evidence.js';
 import { callModel10, selectionOf } from './model.js';
 import type { ModelUsage } from './model.js';
@@ -245,10 +247,12 @@ export class WorkplanService10 {
     if (this.handled.has(key)) return;
     this.handled.add(key);
 
-    // 已有活计划：把短补充并进原任务，不重复建
+    // 已有活计划：把短补充并进原任务，不重复建。
+    // 但“卡住（blocked）”的计划不能永久锁死会话（问题 10）：它不算活跃执行，
+    // 遇到新任务应当允许再建一张新计划，否则这个会话永远开不了新计划。
     const live = this.store.liveForSession(sessionId);
     const current = live[0];
-    if (current) {
+    if (current && current.state !== 'blocked') {
       if (text.length <= 200 && !current.task.includes(text)) {
         current.task = `${current.task}\n\n【用户补充】\n${text}`;
         this.store.save(current);
@@ -657,12 +661,26 @@ export class WorkplanService10 {
    */
   async planTask(input: PlanTaskInput10): Promise<PlanDecision10> {
     const text = cleanTaskText(input.task);
-    const triage = triageTask(text);
+    let triage = triageTask(text);
     const mode = input.mode === 'force' ? 'force' : 'auto';
 
     if (!text) {
       return { decision: 'skip', triage, plan: null, note: '任务为空', strategy: 'none' };
     }
+
+    // 低把握时用模型复核一次（问题 9）：规则只查关键词，拿不准就把“复杂/简单”交给模型再判，
+    // 避免复杂任务被漏判成闲聊、或闲聊被误拉进计划。force 模式跳过（用户已明示要建计划）。
+    if (mode !== 'force' && needsModelReview(triage)) {
+      const selection = input.selection ?? selectionOf(input.agent);
+      if (selection && this.caps.llm) {
+        const call = this.modelCall(selection);
+        const reviewed = await reviewTriage(text, (prompt) => call(prompt, 'plan'));
+        if (reviewed) {
+          triage = reviewed;
+        }
+      }
+    }
+
     if (mode !== 'force' && triage.kind === 'simple') {
       return {
         decision: 'skip',
@@ -880,13 +898,78 @@ export class WorkplanService10 {
             return verifyNode(node, report, context);
           },
         },
-        merge: (_mergeNode, pkg, lanes, reports) => mergeLanes(pkg, lanes, reports),
+        merge: async (_mergeNode, pkg, lanes, reports) => {
+          const node = _mergeNode;
+          // 1) 先真读产物，得到事实画像（是 JSON 还是文本，内容说了算，不看文件名猜）
+          const analysis = analyzeAssemble(node, lanes, reports, plan.cwd);
+          // 2) 智能决策：事实优先、尊重模型意见；只有“模型意见与事实冲突”才请模型再确认一次
+          let decision = planAssemble(analysis, node.assemble?.mode ?? 'auto');
+          if (decision.conflict && modelCall) {
+            const confirmed = await this.confirmAssembleMode(decision.question, modelCall);
+            const jsonDeliverable = analysis.deliverableExt === '.json' || analysis.goalMentionsJson;
+            decision = confirmed
+              ? {
+                  ...decision,
+                  mode: confirmed,
+                  reason:
+                    confirmed === 'json'
+                      ? '模型确认按 JSON 合并（原选 concat，事实是合法 JSON）'
+                      : `模型确认按文本拼接${jsonDeliverable ? '（提醒：最终是 .json，文本拼接可能不是合法 JSON，已按模型选择执行）' : ''}`,
+                  conflict: false,
+                }
+              : { ...decision, reason: `${decision.reason}；模型未确认，按事实合并`, conflict: false };
+          }
+          // 3) 按最终决定落地装配
+          const assembled = writeAssembled(analysis, node, plan.cwd, decision.mode, decision.reason);
+          // 4) 跑覆盖矩阵 / 产物 / 事实一致性检查（带共享常量表统一口径）
+          const outcome = mergeLanes(pkg, lanes, reports, {
+            ...(node.constants ? { constants: node.constants } : {}),
+            mergeDeliverable: node.deliverable,
+          });
+          // 5) 装配出的最终文件计入归并产物；把“为什么这样合并”写进检查项，过程透明可复盘
+          if (assembled.artifact) outcome.report.artifacts.push(assembled.artifact);
+          outcome.report.checks.push({
+            id: 'M0',
+            criterion: '归并装配方式',
+            result: 'pass',
+            evidence: `${assembled.mode}：${decision.reason}`,
+          });
+          // 6) 执行归并自带的命令类验收
+          const cmdChecks = runMergeAcceptance(node.acceptance, plan.cwd);
+          for (const check of cmdChecks) {
+            outcome.report.checks.push(check);
+            if (check.result === 'fail') {
+              outcome.ok = false;
+              outcome.gaps.push(`${check.id} ${check.criterion} 未通过（${check.evidence}）`);
+              outcome.report.status = 'blocked';
+            }
+          }
+          if (!assembled.ok) {
+            outcome.ok = false;
+            outcome.gaps.push(...assembled.gaps);
+            outcome.report.status = 'blocked';
+          }
+          return outcome;
+        },
         ledger: new Ledger10(plan),
         capacity,
         maxAttempts: this.config.maxAttempts,
         signal: controller.signal,
-        brief: (node, gaps, attempt) =>
-          buildNodeBrief(node, gaps, attempt, `【共享上下文】${contextPath}`),
+        brief: (node, gaps, attempt) => {
+          // 车道任务书额外带“统一口径表”：让各车道从第一句起就用同一个叫法，
+          // 从源头避免“中性 vs 基准”这类跨车道冲突（问题 4）
+          let extra = `【共享上下文】${contextPath}`;
+          if (node.kind === 'lane' && node.parentId) {
+            const parentMerge = plan.nodes.find(
+              (item) => item.kind === 'merge' && item.parentId === node.parentId,
+            );
+            if (parentMerge?.constants && Object.keys(parentMerge.constants).length > 0) {
+              const lines = Object.entries(parentMerge.constants).map(([key, value]) => `${key}=${value}`);
+              extra += `\n【统一口径（所有车道必须用同一个叫法，不要另起别名）】\n${lines.join('\n')}`;
+            }
+          }
+          return buildNodeBrief(node, gaps, attempt, extra);
+        },
         deliverableGaps: (node) => deliverableGaps(node, verifyContext),
         // 节点状态每次变化都落盘：网页轮询靠它看到真实的 running/done/blocked
         persist: () => this.store.save(plan),
@@ -960,6 +1043,23 @@ export class WorkplanService10 {
     return path;
   }
 
+  /**
+   * 归并装配冲突时请模型确认一次（很小的调用）：把事实摆给模型，让它自己选 json / concat。
+   * 模型失败/返回非法值就返回 null，由调用方按事实决定，绝不卡住归并。
+   */
+  private async confirmAssembleMode(question: string, call: ModelCall): Promise<'json' | 'concat' | null> {
+    try {
+      const result = await call(question, 'lanes');
+      if (!result.ok || !result.text) return null;
+      const json = extractJson(result.text);
+      if (!json) return null;
+      const parsed = JSON.parse(json) as { mode?: unknown };
+      return parsed.mode === 'json' || parsed.mode === 'concat' ? parsed.mode : null;
+    } catch {
+      return null;
+    }
+  }
+
   /* ───────────────────────── 模型调用 ───────────────────────── */
 
   /**
@@ -981,10 +1081,13 @@ export class WorkplanService10 {
       }
       const result = await callModel10({
         ctx: this.ctx,
-        selection: purpose === 'plan' ? planSelection : selection,
+        // 规划与拆车道都是“产出结构化 JSON”的规划类调用，不是最终答案：
+        // 两者都压到 high（或更低），避免 max 档把预算全花在推理上、正文为空后掉进兜底。
+        // 10.1.0 只对 plan 做了这个处理，lanes 仍用原始 max，正是真机上“车道模型没有返回正文”的根因。
+        selection: planSelection,
         prompt,
         purpose: purpose === 'plan' ? 'workplan-plan' : 'workplan-lanes',
-        maxTokens: purpose === 'plan' ? 16_384 : 4_000,
+        maxTokens: purpose === 'plan' ? 16_384 : 8_192,
         timeoutMs: this.config.plannerTimeoutMs,
         expectJson: true,
       });

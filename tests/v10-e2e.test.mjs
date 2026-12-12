@@ -5,9 +5,9 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { WorkplanService10 } from '../lib10/v10/service.js'
-import { apply } from '../lib10/v10/host.js'
-import { createWorkplanTools10 } from '../lib10/v10/tools.js'
+import { WorkplanService10 } from '../lib/v10/service.js'
+import { apply } from '../lib/v10/host.js'
+import { createWorkplanTools10 } from '../lib/v10/tools.js'
 
 const planJson = JSON.stringify({
   intent: '做一份调研报告',
@@ -173,7 +173,7 @@ test('宿主接线：prompt/tools/routes/pre-step/动态上下文都注册', () 
   assert.equal(ctx.sections.length, 1)
   assert.equal(ctx.contexts.length, 1)
   assert.equal(typeof ctx.preStep, 'function')
-  assert.ok(ctx.sections[0].text.includes('dsh-workplan 10.1.0'))
+  assert.ok(ctx.sections[0].text.includes('dsh-workplan 11.0.0'))
 })
 
 test('自动触发：审批/寒暄不建计划；复杂任务建计划', async () => {

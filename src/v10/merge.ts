@@ -18,6 +18,8 @@ export interface MergeOptions {
   checkArtifact?: ArtifactChecker;
   /** 共享常量：键 → 期望值；车道 facts 与它不一致即冲突 */
   constants?: Record<string, string>;
+  /** 最终合并产物路径：父包里检查它的验收算“归并级”，由归并自身覆盖，不算缺口 */
+  mergeDeliverable?: string;
   now?: number;
 }
 
@@ -105,12 +107,17 @@ function laneCovers(parentText: string, parentId: string, lane: WorkNode): boole
   return texts.some((text) => overlap(parentText, text) >= 0.5);
 }
 
-/** 构造覆盖矩阵：父包每条验收 → 覆盖它的车道 */
-function buildCoverage(pkg: WorkNode, lanes: readonly WorkNode[]): CoverageRow[] {
+/** 构造覆盖矩阵：父包每条验收 → 覆盖它的车道；引用最终合并文件的验收由归并自身覆盖 */
+function buildCoverage(pkg: WorkNode, lanes: readonly WorkNode[], mergeDeliverable?: string): CoverageRow[] {
+  const finalRef = String(mergeDeliverable ?? '').trim();
+  const isMergeLevel = (text: string): boolean => finalRef.length > 0 && text.includes(finalRef);
   return pkg.acceptance.map((criterion) => {
     const coveredBy = lanes
       .filter((lane) => laneCovers(criterion.text, criterion.id, lane))
       .map((lane) => lane.id);
+    // 父包里“检查最终合并文件”的验收（例如 `test -s final.json` / `jq ... final.html`）
+    // 车道没法覆盖，只能由归并产出后自己核对；标成缺口会让归并永远过不了（真机 3 次归并失败的根因）。
+    if (coveredBy.length === 0 && isMergeLevel(criterion.text)) coveredBy.push('归并');
     return {
       acceptanceId: criterion.id,
       text: criterion.text,
@@ -208,7 +215,7 @@ export function mergeLanes(
   reports: readonly NodeReport[],
   options: MergeOptions = {},
 ): MergeOutcome {
-  const coverage = buildCoverage(pkg, lanes);
+  const coverage = buildCoverage(pkg, lanes, options.mergeDeliverable);
   const gaps: string[] = [];
   const conflicts: string[] = [];
   const checks: Check[] = [];

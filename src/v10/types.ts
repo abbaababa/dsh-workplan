@@ -1,4 +1,4 @@
-// 10.1.0 核心契约：计划、节点、预算、证据、展开配置。
+// 11.0.0 核心契约：计划、节点、预算、证据、展开配置。
 //
 // 本文件是 v11 schema 的唯一事实来源。三条底线：
 //   1) 字段只增不减：旧档缺字段由迁移层补默认，运行期不假设可选字段一定存在；
@@ -223,6 +223,18 @@ export interface WorkNode {
   expandTried?: boolean;
   /** 执行器审计到的子代理未声明写入（只读节点用） */
   workspaceWrites?: string[];
+  /** merge 节点：确定性装配策略（concat 拼接车道产物 / none 不装配） */
+  assemble?: AssembleSpec;
+  /** merge 节点：共享常量表（日期/标的/单位/情景标签等），车道任务书与归并一致性都用它 */
+  constants?: Record<string, string>;
+}
+
+/** 归并装配策略：concat 把车道产物按序拼成最终文件，none 表示不装配（仅校验） */
+export interface AssembleSpec {
+  /** auto=按产物自动判断(JSON 合并/文本拼接)；concat=按文本拼接；json=按 JSON 合并；none=不装配 */
+  mode: 'auto' | 'concat' | 'json' | 'none';
+  /** 文本拼接分隔符，默认单个换行 */
+  separator?: string;
 }
 
 /** 难易判定结果 */

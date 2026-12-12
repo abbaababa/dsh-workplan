@@ -1,4 +1,4 @@
-// 10.1.0 六个对外工具：plan / run / status / control / subtask / learn。
+// 11.0.0 六个对外工具：plan / run / status / control / subtask / learn。
 //
 // 三条硬规则：
 //   1) 描述一句话读完；参数说明写进 schema；返回值只给“下一步要用的字段”，

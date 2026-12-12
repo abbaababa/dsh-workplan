@@ -6,11 +6,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 
-import { parseChildReport, buildNodeBrief } from '../lib10/v10/evidence.js'
-import { verifyNode } from '../lib10/v10/verify.js'
-import { createSubagentExecutor10 } from '../lib10/v10/executor.js'
-import { judgeNode } from '../lib10/v10/judge.js'
-import { createPlan10 } from '../lib10/v10/plan.js'
+import { parseChildReport, buildNodeBrief } from '../lib/v10/evidence.js'
+import { verifyNode } from '../lib/v10/verify.js'
+import { createSubagentExecutor10 } from '../lib/v10/executor.js'
+import { judgeNode } from '../lib/v10/judge.js'
+import { createPlan10 } from '../lib/v10/plan.js'
 
 function triage() {
   return { kind: 'complex', confidence: 0.8, reason: 'test', source: 'rule' }
@@ -159,7 +159,9 @@ test('执行器：宿主拒绝 outputSchema 后去掉参数重试，成功解析
   assert.equal(calls, 2)
   assert.equal(result.report.status, 'done')
   assert.equal(result.childId, 'child-1')
-  assert.ok(result.usage.inputTokens > 0)
+  // 子代理 API 不回传真实 usage：估算只能进 estimatedTokens，不得冒充实测 input/output
+  assert.ok(result.usage.estimatedTokens > 0)
+  assert.equal(result.usage.inputTokens, 0)
 })
 
 test('执行器：输出 schema 被拒时，重试必须保留每节点推理等级，不能退回继承父级 max', async () => {
@@ -192,7 +194,8 @@ test('执行器：输出 schema 被拒时，重试必须保留每节点推理等
   const result = await executor.run(node, 'brief', undefined)
   assert.equal(result.report.status, 'done')
   assert.equal(calls, 2)
-  assert.equal(captured?.agentOptions?.reasoningEffort, 'low')
+  // 写文件节点经智能选档（风险下限）定档为 heavy → high，而不是父级 max 或旧的模型票 light→low
+  assert.equal(captured?.agentOptions?.reasoningEffort, 'high')
 })
 
 test('执行器：nonce 不匹配 / 子代理异常 / 无 subagents → 失败但不抛', async () => {

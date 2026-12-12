@@ -281,6 +281,10 @@ export async function callModel10(options: CallModelOptions): Promise<CallModelR
     if (timedOut) {
       if (retries < BUDGET.retries) {
         retries += 1;
+        // 超时多半是推理等级把时间耗在“思考”上：重试时去掉推理等级、翻倍额度，
+        // 让正文优先产出，避免第二次又因同样的思考耗时再次超时（真机 2/2 超时即此因）。
+        reasoningEffort = undefined;
+        maxTokens = Math.min(BUDGET.tokensCeiling, maxTokens * 2);
         await pause(BUDGET.retryWaitMs, options.signal);
         continue;
       }

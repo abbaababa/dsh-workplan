@@ -1,10 +1,10 @@
-> **10.1.0 is a full rewrite**: this file keeps the English overview; the authoritative version, behavior, evidence protocol and metrics are in [README.md](README.md). Some details below may describe older versions.
+> **11.0.0 is a full logic + UI rewrite**: this file keeps the English overview; the authoritative version, behavior and metrics are in [README.md](README.md). Some details below may describe older versions.
 
-# dsh-workplan 10.1.0
+# dsh-workplan 11.0.0
 
-Auto-split complex tasks, per-task reasoning, token-saving, auto-run.
+Auto-splits tasks, saves time and tokens; warm, cute UI, easy for anyone.
 
-复杂任务自动拆成并行子任务，按复杂度分档推理，省 token，答完自动执行。
+自动把复杂任务拆成小步骤，按难易分配算力，省时省钱；暖色可爱界面，小白一看就会用。
 
 > **Single source of truth on this machine**: `/Users/open/Documents/Stocks/dsh-workplan` (local tag `v8.0.0`).
 > Both the `web` and `headless` DSH profiles symlink to this checkout; the older 3.3.2 copy was moved (not deleted) into `~/.dsh/workplan/archived-versions/`.

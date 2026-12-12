@@ -2,8 +2,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createPlan10 } from '../lib10/v10/plan.js'
-import { evaluateExpansion, maybeExpand, estimateSerialSteps, estimateStepTokens, estimateFailureProb } from '../lib10/v10/expansion.js'
+import { createPlan10 } from '../lib/v10/plan.js'
+import { evaluateExpansion, maybeExpand, estimateSerialSteps, estimateStepTokens, estimateFailureProb } from '../lib/v10/expansion.js'
 
 function triage() {
   return { kind: 'complex', confidence: 0.8, reason: 'test', source: 'rule' }

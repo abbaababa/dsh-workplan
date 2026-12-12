@@ -5,8 +5,8 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { WorkplanService10 } from '../lib10/v10/service.js'
-import { createPlanTool, createRunTool } from '../lib10/v10/tools.js'
+import { WorkplanService10 } from '../lib/v10/service.js'
+import { createPlanTool, createRunTool } from '../lib/v10/tools.js'
 
 const planJson = JSON.stringify({
   intent: '生成三七互娱走势报告',
@@ -171,8 +171,8 @@ test('10.1 预检合并：未来日期问题必须和模型问题一起进第一
   })
   const plan = service.store.load(decision.plan.planId)
   assert.equal(plan.state, 'awaiting-confirm')
-  assert.ok(plan.pendingQuestions.some((q) => q.includes('尚未发生')), '未来日期必须在第一批问题里')
-  assert.ok(plan.pendingQuestions.some((q) => q.includes('逐日走势需要多细')), '预测细度也必须在第一批问题里')
+  assert.ok(plan.pendingQuestions.some((q) => q.includes('还没到')), '未来日期必须在第一批问题里，且用小白听得懂的话')
+  assert.ok(plan.pendingQuestions.some((q) => q.includes('每天想看到多细')), '预测细度也必须在第一批问题里')
   assert.ok(plan.pendingQuestions.length <= 5, '一次最多 5 问')
 })
 
@@ -194,4 +194,26 @@ test('10.1 重拆复用：同一任务的已完成节点不应在新计划里重
   const fresh = service.store.load(result.newPlanId)
   assert.equal(fresh.nodes[0].state, 'done')
   assert.ok(fresh.notes.some((note) => note.includes('复用已完成节点')))
+})
+
+test('10.1 卡住恢复：blocked 计划不再永久锁死会话，能再建新计划', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wp101-blocked-'))
+  const service = new WorkplanService10(ctx(), {}, dir)
+  const agent = { id: 'a', session: { id: 's', header: { cwd: '/tmp' } }, model: { current: () => ({ provider: 'deepseek', model: 'x' }) } }
+  const next = async () => ({ kind: 'enter', messages: [] })
+  // 先造一张卡住的计划
+  const decision = await service.planTask({ sessionId: 's', agent, task: '旧任务', mode: 'force' })
+  const blocked = service.store.load(decision.plan.planId)
+  blocked.state = 'blocked'
+  blocked.nodes[0].state = 'blocked'
+  service.store.save(blocked)
+  // 用户再发一个新任务：不能只被当成“补充”吞掉，必须能建出新计划
+  await service.onPreStep({
+    agent,
+    messages: [{ role: 'user', content: [{ type: 'text', text: '请生成一份全新的分析报告：先收集数据，再分析，最后成稿。' }], source: { kind: 'user' } }],
+    modelSelection: { provider: 'deepseek', model: 'x' },
+  }, next)
+  const live = service.store.liveForSession('s')
+  assert.ok(live.length >= 2, '卡住的旧计划不应阻止新计划建立')
+  assert.ok(live.some((plan) => plan.task.includes('全新的分析报告')), '新任务必须成为独立计划')
 })

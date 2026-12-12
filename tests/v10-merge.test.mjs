@@ -2,9 +2,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createPlan10, expandPackage } from '../lib10/v10/plan.js'
-import { mergeLanes, renderCoverage } from '../lib10/v10/merge.js'
-import { lanesOf, mergeOf } from '../lib10/v10/graph.js'
+import { createPlan10, expandPackage } from '../lib/v10/plan.js'
+import { mergeLanes, renderCoverage } from '../lib/v10/merge.js'
+import { lanesOf, mergeOf } from '../lib/v10/graph.js'
 
 function triage() {
   return { kind: 'complex', confidence: 0.8, reason: 'test', source: 'rule' }
@@ -160,4 +160,36 @@ test('覆盖矩阵文本：可读、无覆盖显示“无”', () => {
   const text = renderCoverage(result.coverage)
   assert.ok(text.includes('A1'))
   assert.ok(text.includes('√') || text.includes('×'))
+})
+
+test('归并：父包里检查最终合并文件的验收，由归并自身覆盖，不再算缺口', () => {
+  const plan = createPlan10({
+    task: '调研',
+    sessionId: 's',
+    cwd: '/tmp',
+    packages: [{
+      title: '取证', goal: '收集', inputs: [], deliverable: 'data/final.json',
+      acceptance: [
+        'A1 覆盖行情',
+        'A2 覆盖公告',
+        'A3 test -s data/final.json',
+        'A4 jq -e .symbol data/final.json',
+      ],
+      quality: [], dependsOn: [], readOnly: false, workload: 'medium', taskKind: 'data',
+      axis: 'source', expandPolicy: 'auto', laneHints: ['行情', '公告'],
+      effort: 'heavy', effortSource: 'rule',
+    }],
+    triage: triage(),
+  })
+  expandPackage(plan, 'P1', [
+    { title: '行情', goal: '抓行情', inputs: [], deliverable: 'data/market.json', acceptance: ['文件存在'], quality: [], dependsOnLanes: [], covers: ['A1'], readOnly: false, workload: 'small', taskKind: 'data', effort: 'light' },
+    { title: '公告', goal: '抓公告', inputs: [], deliverable: 'data/ann.json', acceptance: ['文件存在'], quality: [], dependsOnLanes: [], covers: ['A2'], readOnly: false, workload: 'small', taskKind: 'data', effort: 'light' },
+  ], { title: '归并', goal: '合并', deliverable: 'data/final.json', acceptance: ['覆盖矩阵无缺口'], quality: [] })
+  const lanes = lanesOf(plan.nodes, 'P1')
+  for (const lane of lanes) lane.state = 'done'
+  const result = mergeLanes(plan.nodes[0], lanes, [report(lanes[0]), report(lanes[1])], { mergeDeliverable: 'data/final.json' })
+  assert.equal(result.ok, true)
+  const covered = Object.fromEntries(result.coverage.map((row) => [row.text.slice(0, 2), row.coveredBy]))
+  assert.deepEqual(covered['A3'], ['归并'])
+  assert.deepEqual(covered['A4'], ['归并'])
 })

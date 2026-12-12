@@ -1,4 +1,4 @@
-// 10.1.0 配置层：宽进严出。
+// 11.0.0 配置层：宽进严出。
 //
 // 规则：认不出的值一律回落到默认值，绝不因为一个笔误把整张计划跑偏；
 // 所有阈值集中在这里，服务层与调度器不再各自写死数字。
@@ -69,7 +69,7 @@ export const DEFAULT_CONFIG: Readonly<ResolvedConfig10> = {
   language: 'auto',
   judge: true,
   subtaskTimeoutMs: 600_000,
-  plannerTimeoutMs: 60_000,
+  plannerTimeoutMs: 180_000,
   fanoutConfig: DEFAULT_FANOUT_CONFIG,
 };
 

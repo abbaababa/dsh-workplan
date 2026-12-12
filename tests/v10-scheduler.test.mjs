@@ -2,10 +2,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createPlan10, expandPackage } from '../lib10/v10/plan.js'
-import { runPlan10, nextReady } from '../lib10/v10/scheduler.js'
-import { Ledger10 } from '../lib10/v10/ledger.js'
-import { mergeLanes } from '../lib10/v10/merge.js'
+import { createPlan10, expandPackage } from '../lib/v10/plan.js'
+import { runPlan10, nextReady } from '../lib/v10/scheduler.js'
+import { Ledger10 } from '../lib/v10/ledger.js'
+import { mergeLanes } from '../lib/v10/merge.js'
 
 function triage() {
   return { kind: 'complex', confidence: 0.8, reason: 'test', source: 'rule' }

@@ -1,10 +1,10 @@
-> **10.1.0 已全量重写**：本文件保留中文简介；版本、行为、证据协议与指标以 [README.md](README.md) 为准（本文件下半部分可能仍描述旧版本细节）。
+> **11.0.0 已逻辑 + 界面全量重写**：版本、行为、证据协议与指标以 [README.md](README.md) 为准（本文件下半部分可能仍描述旧版本细节）。
 
-# dsh-workplan 10.1.0
+# dsh-workplan 11.0.0
 
-复杂任务自动拆成并行子任务，按复杂度分档推理，省 token，答完自动执行。
+自动把复杂任务拆成小步骤，按难易分配算力，省时省钱；暖色可爱界面，小白一看就会用。
 
-Auto-split complex tasks, per-task reasoning, token-saving, auto-run.
+Auto-splits tasks, saves time and tokens; warm, cute UI, easy for anyone.
 
 > **本机唯一可信源码**：`/Users/open/Documents/Stocks/dsh-workplan`（本地标签 `v8.0.0`）。
 > DSH 的 `web` 与 `headless` 档案都以软链接指向这一份源码；其它位置的同名目录都是历史拷贝，旧的 3.3.2 已移入 `~/.dsh/workplan/archived-versions/`（只移动、未删除）。

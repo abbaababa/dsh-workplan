@@ -2,13 +2,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createPlan10, expandPackage, refreshReady, setNodeState, setPlanState, markWaitingDownstream, canFinalizePlan, resetForRetry } from '../lib10/v10/plan.js'
-import { validateGraph, topologicalOrder, readyNodes, criticalPath, validateExpansion, lanesOf, mergeOf } from '../lib10/v10/graph.js'
-import { estimateNodeTokens, Ledger10 } from '../lib10/v10/ledger.js'
-import { decideFanout } from '../lib10/v10/fanout.js'
-import { newPlanId, packageId, laneId, mergeId } from '../lib10/v10/ids.js'
-import { deliverableGaps } from '../lib10/v10/verify.js'
-import { runPlan10 } from '../lib10/v10/scheduler.js'
+import { createPlan10, expandPackage, refreshReady, setNodeState, setPlanState, markWaitingDownstream, canFinalizePlan, resetForRetry } from '../lib/v10/plan.js'
+import { validateGraph, topologicalOrder, readyNodes, criticalPath, validateExpansion, lanesOf, mergeOf } from '../lib/v10/graph.js'
+import { estimateNodeTokens, Ledger10 } from '../lib/v10/ledger.js'
+import { decideFanout } from '../lib/v10/fanout.js'
+import { newPlanId, packageId, laneId, mergeId } from '../lib/v10/ids.js'
+import { deliverableGaps } from '../lib/v10/verify.js'
+import { runPlan10 } from '../lib/v10/scheduler.js'
 
 function triage() {
   return { kind: 'complex', confidence: 0.8, reason: 'test', source: 'rule' }

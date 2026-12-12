@@ -106,3 +106,38 @@ export function triageTask(text: string): Triage {
 export function needsModelReview(triage: Triage): boolean {
   return triage.confidence >= 0.4 && triage.confidence < 0.75;
 }
+
+/** 模型复核用的调用契约（只认能出 JSON 文本的一次调用，失败返回 null） */
+export type TriageModelCall = (prompt: string) => Promise<{ ok: boolean; text: string; error?: string }>;
+
+const REVIEW_INSTRUCTION = [
+  '你是任务会诊器。判断用户是否在“要求执行一个需要多步骤、读写文件或多个产物的任务”。',
+  '只输出 JSON：{"complex":true|false,"reason":"不超过20字"}。',
+  '一句话能答完、不读写文件、不产出文件，就是 complex=false；要写报告/代码/数据/多步分析就是 true。',
+].join('\n');
+
+/**
+ * 低把握时模型复核一次难易结论。模型失败/非法返回 null（调用方保留规则结论），
+ * 绝不把“没判出来”说成“简单”或“复杂”。
+ */
+export async function reviewTriage(text: string, call: TriageModelCall): Promise<Triage | null> {
+  let answer: { ok: boolean; text: string; error?: string } | null;
+  try {
+    answer = await call(`${REVIEW_INSTRUCTION}\n\n用户消息：\n${String(text).slice(0, 1_200)}`);
+  } catch {
+    return null;
+  }
+  if (!answer || !answer.ok) return null;
+  try {
+    const raw = JSON.parse(answer.text) as { complex?: unknown; reason?: unknown };
+    if (typeof raw.complex !== 'boolean') return null;
+    return {
+      kind: raw.complex ? 'complex' : 'simple',
+      confidence: raw.complex ? 0.85 : 0.9,
+      reason: typeof raw.reason === 'string' ? raw.reason.slice(0, 60) : '模型复核',
+      source: 'model',
+    };
+  } catch {
+    return null;
+  }
+}

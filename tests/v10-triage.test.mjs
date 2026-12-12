@@ -1,7 +1,7 @@
 // 10.0 难易判定：界面吐槽/问题反馈不建计划；真正的界面设计任务仍然建计划。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isDiscussionOnly, triageTask } from '../lib10/v10/triage.js'
+import { isDiscussionOnly, triageTask } from '../lib/v10/triage.js'
 
 test('界面反馈：不完整/为什么/太丑 都按讨论处理，不自动建计划', () => {
   const messages = [

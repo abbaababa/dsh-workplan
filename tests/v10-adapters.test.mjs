@@ -5,11 +5,11 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { resolveConfig, fanoutConfigOf, guessLanguage, qualityPolicy } from '../lib10/v10/config.js'
-import { selectionOf, effortForTier, callModel10, modelCapabilities } from '../lib10/v10/model.js'
-import { Store10 } from '../lib10/v10/store.js'
-import { probeCapabilities, hostCapacity, capabilityNotes } from '../lib10/v10/capabilities.js'
-import { createPlan10 } from '../lib10/v10/plan.js'
+import { resolveConfig, fanoutConfigOf, guessLanguage, qualityPolicy } from '../lib/v10/config.js'
+import { selectionOf, effortForTier, callModel10, modelCapabilities } from '../lib/v10/model.js'
+import { Store10 } from '../lib/v10/store.js'
+import { probeCapabilities, hostCapacity, capabilityNotes } from '../lib/v10/capabilities.js'
+import { createPlan10 } from '../lib/v10/plan.js'
 
 function triage() {
   return { kind: 'complex', confidence: 0.8, reason: 'test', source: 'rule' }
@@ -94,6 +94,35 @@ test('模型调用：流式成功、用量累加、取消不重试', async () =>
   })
   assert.equal(cancelled.ok, false)
   assert.equal(cancelled.stopReason, 'aborted')
+})
+
+test('模型调用：超时重试必须去掉推理等级、翻倍额度（真机 60s 超时的根因修复）', async () => {
+  const seen = []
+  let calls = 0
+  const llm = {
+    async *stream(request) {
+      calls += 1
+      seen.push({ reasoningEffort: request.reasoningEffort ?? null, maxTokens: request.maxTokens })
+      if (calls === 1) {
+        // 第一次：监听中止信号，被超时中断后抛错，不产出正文
+        await new Promise((_, reject) => {
+          request.signal.addEventListener('abort', () => reject(new Error('MODEL_TIMEOUT')), { once: true })
+        })
+        return
+      }
+      yield { type: 'text-delta', index: 0, text: '{"ok":1}' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const result = await callModel10({
+    ctx: { llm }, selection: { provider: 'deepseek', model: 'x', reasoningEffort: 'high' },
+    prompt: 'p', purpose: 'test', timeoutMs: 5000,
+  })
+  assert.equal(result.ok, true)
+  assert.equal(calls, 2)
+  assert.equal(seen[0].reasoningEffort, 'high')
+  assert.equal(seen[1].reasoningEffort, null, '重试必须去掉推理等级，让正文优先')
+  assert.ok(seen[1].maxTokens > seen[0].maxTokens, '重试必须翻倍额度')
 })
 
 test('持久化：保存/读取/索引/会话当前计划/事件/诊断', () => {
