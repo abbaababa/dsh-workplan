@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "11.0.0",
-  "description": "自动把复杂任务拆成小步骤，按难易分配算力，省时省钱；暖色可爱界面，小白一看就会用。 / Auto-splits tasks, saves time and tokens; warm, cute UI, easy for anyone.",
+  "version": "11.5.0",
+  "description": "自动把复杂任务拆成小步骤并行干，按难易省钱省Token；遇限流原地续跑不重来，自动验真防遗漏重复，小白也能稳拿高质量成品。 / Splits big tasks in parallel, saves tokens, resumes limits, verifies outputs.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -54,7 +54,7 @@
   ],
   "engines": {
     "node": ">=22",
-    "dsh": "^0.2.3-alpha.4"
+    "dsh": "^0.2.3-alpha.4 || ^0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {
@@ -72,7 +72,7 @@
     "clean": "rm -rf dist dist-tests",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check-layers.mjs && node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test --test-reporter=spec tests/v10-*.test.mjs tests/v101-*.test.mjs",
+    "test": "npm run build && node --test --test-reporter=spec tests/v11-*.test.mjs",
     "verify": "npm run check && npm test",
     "verify:live-catalog": "npm run build && node scripts/verify-live-catalog.mjs",
     "preview": "node scripts/render-preview.ts --emit"

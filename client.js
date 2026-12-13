@@ -1,5 +1,5 @@
 "use strict";
-/* dsh-workplan 11.0.0 · 浏览器看板（界面全量重写｜暖色可爱风）
+/* dsh-workplan 11.3.0 · 浏览器看板（暖色可爱风 + 在线/离线感知 + 统一进度 + 一键清理）
  *
  * 这次重写只做一件事：把「正在跑的工作计划」翻译成一张**谁都能看懂**的进度页。
  *
@@ -108,8 +108,6 @@ const LOCALE = {
         actionOk: '操作完成',
         actionFail: '这次没有成功，请再试一次',
         loadFailed: '这个计划暂时打不开',
-        legacy: '旧版本记录',
-        legacyBody: '这是旧版本留下的记录，只能查看，不能暂停或取消。',
         budgetTitle: '调整额度',
         budgetBody: '额度越大，能做的越多，花的时间也越长。',
         save: '保存',
@@ -157,6 +155,10 @@ const LOCALE = {
         replanHint: '结构不合适时才会用到；已完成的部分不会重跑',
         confirmReplan: '确认重新拆解',
         confirmReplanBody: '会按原任务重新拆分计划，已经完成的环节会尽量保留，不会白跑。',
+        archive: '归档收走',
+        cleanupStale: '一键清理',
+        staleGroup: '已停滞 / 历史未完成',
+        saveAndResume: '调高额度并继续',
     },
     en: {
         panel: 'Task progress',
@@ -208,8 +210,6 @@ const LOCALE = {
         actionOk: 'Done',
         actionFail: 'Action failed. Please try again.',
         loadFailed: 'This plan cannot be opened',
-        legacy: 'Legacy record',
-        legacyBody: 'This is a legacy record: read-only, cannot pause or cancel.',
         budgetTitle: 'Adjust budget',
         budgetBody: 'A larger budget allows more work and takes longer.',
         save: 'Save',
@@ -257,6 +257,10 @@ const LOCALE = {
         replanHint: 'Only when the structure is wrong; completed work is not re-run',
         confirmReplan: 'Confirm re-split',
         confirmReplanBody: 'The plan will be split again from the same task; finished steps are kept when possible.',
+        archive: 'Archive',
+        cleanupStale: 'Clean stale',
+        staleGroup: 'Stale / Offline',
+        saveAndResume: 'Raise & resume',
     },
 };
 const PLAN_STATES = {
@@ -329,7 +333,8 @@ function normalizeList(raw) {
             updatedAt: numOf(item.updatedAt),
             done: total > 0 ? Math.min(done, total) : done,
             total,
-            legacy: boolOf(item.legacy),
+            ...(typeof item.sessionOnline === 'boolean' ? { sessionOnline: item.sessionOnline } : {}),
+            ...(typeof item.runningLive === 'boolean' ? { runningLive: item.runningLive } : {}),
         });
     }
     return rows.sort((left, right) => right.updatedAt - left.updatedAt);
@@ -390,8 +395,9 @@ function nodeViewOf(item) {
         workload: textOf(item.workload),
         taskKind: textOf(item.taskKind),
         effort: textOf(item.effort),
-        axis: textOf(item.axis),
-        expandPolicy: textOf(item.expandPolicy),
+        effortReason: textOf(item.effortReason),
+        covers: stringListOf(item.covers),
+        steps: stringListOf(item.steps),
         laneIds: stringListOf(item.laneIds),
         mergeId: textOf(item.mergeId) || null,
         attempts: numOf(item.attempts),
@@ -477,14 +483,23 @@ function normalizeDetail(raw) {
         pendingQuestions: stringListOf(plan.pendingQuestions),
         answers: answersOf(plan, notes),
         assumptions: stringListOf(plan.assumptions),
+        requirements: Array.isArray(plan.requirements)
+            ? plan.requirements.filter(isRecord).map((item) => ({ id: textOf(item.id), text: textOf(item.text) }))
+            : [],
         notes,
         decisions: Array.isArray(plan.decisions) ? plan.decisions.filter(isRecord).map(decisionViewOf).slice(-8) : [],
         nodes,
         usage: usageOf(plan.usage),
         budget: isRecord(plan.budget) ? { maxTokens: numOf(plan.budget.maxTokens), maxNodes: numOf(plan.budget.maxNodes) } : {},
-        legacy: boolOf(plan.legacy),
         updatedAt: numOf(plan.updatedAt),
         createdAt: numOf(plan.createdAt),
+        ...(typeof plan.sessionOnline === 'boolean' ? { sessionOnline: plan.sessionOnline } : {}),
+        ...(typeof plan.runningLive === 'boolean' ? { runningLive: plan.runningLive } : {}),
+        ...(typeof plan.reconciledByHost === 'boolean' ? { reconciledByHost: plan.reconciledByHost } : {}),
+        ...(typeof plan.budgetShort === 'boolean' ? { budgetShort: plan.budgetShort } : {}),
+        ...(typeof plan.recommendedBudget === 'number' && Number.isFinite(plan.recommendedBudget)
+            ? { recommendedBudget: plan.recommendedBudget }
+            : {}),
     };
 }
 /* ═══════════════════════ 七、派生计算 ═══════════════════════ */
@@ -515,7 +530,7 @@ function groupNodes(nodes) {
     }
     return groups;
 }
-/** 总进度只统计“真正派了子代理的叶子环节”：归并和已展开的父包都不重复计数。 */
+/** 11.3.0 统一总进度：包含真正干活的小任务与最终汇总步骤（只排除已展开的容器父包）。 */
 function countsOf(nodes) {
     const expandedParentIds = new Set();
     for (const node of nodes) {
@@ -528,7 +543,7 @@ function countsOf(nodes) {
     const counts = { done: 0, doing: 0, waiting: 0, blocked: 0, skipped: 0, pending: 0, total: 0 };
     const activeStates = new Set(['running', 'judging', 'merging', 'expanding']);
     for (const node of nodes) {
-        if (node.kind === 'merge' || expandedParentIds.has(node.id))
+        if (expandedParentIds.has(node.id))
             continue;
         counts.total += 1;
         if (node.state === 'done')
@@ -547,11 +562,15 @@ function countsOf(nodes) {
     return counts;
 }
 function percentOf(detail) {
+    if (detail.state === 'done')
+        return 100;
     if (detail.progress.total > 0) {
-        return detail.progress.percent || Math.round((detail.progress.done / detail.progress.total) * 100);
+        const raw = detail.progress.percent || Math.round((detail.progress.done / detail.progress.total) * 100);
+        return detail.progress.done < detail.progress.total ? Math.min(99, raw) : raw;
     }
     const counts = countsOf(detail.nodes);
-    return counts.total > 0 ? Math.round((counts.done / counts.total) * 100) : 0;
+    const raw = counts.total > 0 ? Math.round((counts.done / counts.total) * 100) : 0;
+    return counts.done < counts.total ? Math.min(99, raw) : raw;
 }
 function runningNodes(detail) {
     const active = new Set(['running', 'judging', 'merging', 'expanding']);
@@ -565,8 +584,14 @@ function failureText(node) {
 }
 /** 主按钮：一个状态只有一个，且一定和“现在最该做的事”一致。 */
 function primaryActionOf(detail) {
-    if (detail.legacy)
-        return null;
+    if (detail.sessionOnline === false && detail.state !== 'done' && detail.state !== 'cancelled') {
+        return {
+            label: LOCALE.zh.archive ?? '归档收走',
+            action: 'archive',
+            tone: 'neutral',
+            help: '这个计划所在的对话窗口已关闭，点一下直接归档收进历史记录。',
+        };
+    }
     switch (detail.state) {
         case 'ready':
             return { label: LOCALE.zh.run ?? '开始执行', action: 'run', tone: 'primary', help: '点一下就开始执行。' };
@@ -693,9 +718,12 @@ function factText(value) {
     }
 }
 /* ═══════════════════════ 九、请求 ═══════════════════════ */
-function controlUrl(planId, action, value) {
-    const base = `${CONTROL_ENDPOINT}?planId=${encodeURIComponent(planId)}&action=${encodeURIComponent(action)}`;
-    return value === undefined ? base : `${base}&value=${encodeURIComponent(String(value))}`;
+function controlUrl(planId, action, value, autoResume) {
+    const base = planId
+        ? `${CONTROL_ENDPOINT}?planId=${encodeURIComponent(planId)}&action=${encodeURIComponent(action)}`
+        : `${CONTROL_ENDPOINT}?action=${encodeURIComponent(action)}`;
+    const withValue = value === undefined ? base : `${base}&value=${encodeURIComponent(String(value))}`;
+    return autoResume ? `${withValue}&autoResume=1` : withValue;
 }
 function artifactUrl(planId, path) {
     return `${ARTIFACT_ENDPOINT}?planId=${encodeURIComponent(planId)}&path=${encodeURIComponent(path)}`;
@@ -938,15 +966,30 @@ function PlanListItem(props) {
         className: `wp-plan-row ${props.active ? 'is-active' : ''}`,
         onClick: () => props.onSelect(row.planId),
         'aria-current': props.active ? 'page' : undefined,
-    }, h('span', { className: 'wp-plan-row-top' }, h(StateDot, { state: row.state }), h('span', { className: 'wp-plan-row-state' }, stateLabel(row.state)), row.legacy ? h('span', { className: 'wp-tag' }, props.t('legacy')) : null, props.active ? h('span', { className: 'wp-tag wp-current' }, '当前') : null, h('span', { className: 'wp-plan-row-time' }, fmtRelative(row.updatedAt, props.now))), h('span', { className: 'wp-plan-row-title', title: row.task }, shortTask(row.task)), h('span', { className: 'wp-plan-row-meta' }, h('span', { className: 'wp-mini-bar', 'aria-hidden': 'true' }, h('span', { className: 'wp-mini-bar-fill', style: { width: `${percent}%` } })), h('span', null, row.total > 0 ? `${row.done} / ${row.total} 个环节` : `${percent}%`)));
+    }, h('span', { className: 'wp-plan-row-top' }, h(StateDot, { state: row.state }), h('span', { className: 'wp-plan-row-state' }, stateLabel(row.state)), row.sessionOnline === false && row.state !== 'done' && row.state !== 'cancelled'
+        ? h('span', { className: 'wp-tag' }, '离线')
+        : null, props.active ? h('span', { className: 'wp-tag wp-current' }, '当前') : null, h('span', { className: 'wp-plan-row-time' }, fmtRelative(row.updatedAt, props.now))), h('span', { className: 'wp-plan-row-title', title: row.task }, shortTask(row.task)), h('span', { className: 'wp-plan-row-meta' }, h('span', { className: 'wp-mini-bar', 'aria-hidden': 'true' }, h('span', { className: 'wp-mini-bar-fill', style: { width: `${percent}%` } })), h('span', null, row.total > 0 ? `${row.done} / ${row.total} 个环节` : `${percent}%`)));
 }
 function PlanList(props) {
-    const active = props.rows.filter((row) => row.state !== 'done' && row.state !== 'cancelled');
+    const active = props.rows.filter((row) => row.state !== 'done' && row.state !== 'cancelled' && row.sessionOnline !== false);
+    const stale = props.rows.filter((row) => row.state !== 'done' && row.state !== 'cancelled' && row.sessionOnline === false);
     const done = props.rows.filter((row) => row.state === 'done');
     const ended = props.rows.filter((row) => row.state === 'cancelled');
     const renderRows = (list) => list.map((row) => h(PlanListItem, { key: row.planId, row, active: props.selected === row.planId, onSelect: props.onSelect, t: props.t, now: props.now }));
     return h('div', { className: 'wp-list' }, h('div', { className: 'wp-list-head' }, h('h2', { className: 'wp-list-title' }, props.t('listTitle')), h('span', { className: 'wp-list-count' }, `${props.rows.length} 个`)), props.rows.length === 0 ? h('div', { className: 'wp-list-empty' }, '还没有计划') : null, active.length > 0
         ? h('div', null, h('div', { className: 'wp-list-group' }, '进行中'), renderRows(active))
+        : null, stale.length > 0
+        ? h('details', { className: 'wp-list-ended wp-list-stale', open: stale.some((row) => row.planId === props.selected) ? true : undefined }, h('summary', { className: 'wp-stale-summary' }, h('span', null, `${props.t('staleGroup')}（${stale.length}）`), props.onCleanupStale
+            ? h('button', {
+                type: 'button',
+                className: 'wp-stale-clean-btn',
+                onClick: (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    props.onCleanupStale?.();
+                },
+            }, props.t('cleanupStale'))
+            : null), renderRows(stale))
         : null, done.length > 0
         ? h('div', null, h('div', { className: 'wp-list-group' }, '最近完成'), renderRows(done.slice(0, 5)), done.length > 5
             ? h('details', { className: 'wp-list-ended', open: done.slice(5).some((row) => row.planId === props.selected) ? true : undefined }, h('summary', null, `更早完成（${done.length - 5}）`), renderRows(done.slice(5)))
@@ -969,6 +1012,8 @@ function primaryButtonIcon(action) {
         return 'copy';
     if (action === 'hold')
         return 'pause';
+    if (action === 'archive')
+        return 'cancel';
     if (action === 'resume' || action === 'run')
         return 'play';
     return 'check';
@@ -976,7 +1021,7 @@ function primaryButtonIcon(action) {
 /** 「更多」：不常用操作收在这里，首屏只留一个大按钮。 */
 function MorePanel(props) {
     const detail = props.detail;
-    const canManage = !detail.legacy && detail.state !== 'done' && detail.state !== 'cancelled';
+    const canManage = detail.state !== 'done' && detail.state !== 'cancelled';
     return h('details', { className: 'wp-more' }, h('summary', { className: 'wp-more-summary' }, h(Icon, { name: 'sliders', size: 16 }), h('span', null, props.t('more')), h('span', { className: 'wp-more-hint' }, props.t('moreHint'))), h('div', { className: 'wp-more-body' }, canManage ? h(Button, { variant: 'outline', icon: 'sliders', onClick: props.onBudget, className: 'wp-more-btn' }, props.t('budgetTitle')) : null, canManage ? h(Button, { variant: 'outline', icon: 'refresh', onClick: props.onReplan, className: 'wp-more-btn' }, props.t('replan')) : null, h(Button, { variant: 'outline', icon: 'list', onClick: props.onShowTech, className: 'wp-more-btn' }, props.t('tech')), h(Button, { variant: 'ghost', icon: 'refresh', onClick: props.onRefresh, className: 'wp-more-btn' }, props.t('refresh')), canManage ? h(Button, { variant: 'danger-ghost', onClick: props.onCancel, className: 'wp-more-btn wp-more-danger' }, props.t('cancel')) : null));
 }
 function HeroCard(props) {
@@ -990,7 +1035,9 @@ function HeroCard(props) {
     const stageCount = detail.nodes.filter((node) => node.kind === 'package').length;
     const answers = detail.answers ?? [];
     const pendingQuestions = detail.pendingQuestions ?? [];
-    return h('section', { className: `wp-hero tone-${meta.tone}`, 'aria-labelledby': 'wp-hero-title' }, h('div', { className: 'wp-hero-lead' }, h('div', { className: `wp-state-orb tone-${meta.tone}`, 'aria-hidden': 'true' }, h(Icon, { name: meta.icon, size: 24 })), h('div', { className: 'wp-hero-lead-main' }, h('div', { className: 'wp-hero-eyebrow' }, h('span', null, props.t('currentPlan')), h('span', { role: 'status', 'aria-live': 'polite' }, h(StatePill, { state: detail.state })), detail.legacy ? h('span', { className: 'wp-tag' }, props.t('legacy')) : null), h(TaskTitle, { key: detail.planId, text: shortTask(detail.task) }), h('p', { className: 'wp-hero-hint' }, meta.hint), h('div', { className: 'wp-hero-meta' }, h('span', null, `更新于 ${detail.updatedAt ? fmtRelative(detail.updatedAt) : '刚刚'}`), h('span', null, `${stageCount} 个阶段 · ${counts.total} 个环节`), detail.legacy ? h('span', null, '只读') : null))), 
+    return h('section', { className: `wp-hero tone-${meta.tone}`, 'aria-labelledby': 'wp-hero-title' }, h('div', { className: 'wp-hero-lead' }, h('div', { className: `wp-state-orb tone-${meta.tone}`, 'aria-hidden': 'true' }, h(Icon, { name: meta.icon, size: 24 })), h('div', { className: 'wp-hero-lead-main' }, h('div', { className: 'wp-hero-eyebrow' }, h('span', null, props.t('currentPlan')), h('span', { role: 'status', 'aria-live': 'polite' }, h(StatePill, { state: detail.state })), detail.sessionOnline === false && detail.state !== 'done' && detail.state !== 'cancelled'
+        ? h('span', { className: 'wp-tag' }, '会话已离线')
+        : null), h(TaskTitle, { key: detail.planId, text: shortTask(detail.task) }), h('p', { className: 'wp-hero-hint' }, meta.hint), h('div', { className: 'wp-hero-meta' }, h('span', null, `更新于 ${detail.updatedAt ? fmtRelative(detail.updatedAt) : '刚刚'}`), h('span', null, `${stageCount} 个阶段 · ${counts.total} 个环节`)))), 
     // ★ 大按钮：整张卡片最显眼的东西，随状态自动变化
     h('div', { className: 'wp-primary-zone' }, primary
         ? h(Button, {
@@ -1006,10 +1053,16 @@ function HeroCard(props) {
         ? h('div', { className: 'wp-confirmed' }, h('div', { className: 'wp-confirmed-title' }, h(Icon, { name: 'check', size: 15 }), '已确认口径（按这些执行）'), answers.map((item, index) => h('div', { key: index, className: 'wp-confirmed-item' }, `${item.question} → ${item.answer}`)))
         : null, h(ProgressBlock, { counts, percent }), h('div', { className: 'wp-hero-grid' }, h('div', { className: 'wp-hero-cell' }, h('h3', { className: 'wp-cell-title' }, props.t('nowDoing')), h('p', { className: 'wp-cell-text' }, nowDoingText(detail, running))), h('div', { className: 'wp-hero-cell' }, h('h3', { className: 'wp-cell-title' }, props.t('needYou')), h('p', { className: 'wp-cell-text' }, needYouText(detail)))), pendingQuestions.length > 0
         ? h('div', { className: 'wp-callout tone-warn', role: 'status' }, h('div', { className: 'wp-callout-title' }, h(Icon, { name: 'alert', size: 16 }), '需要你回答'), h('ul', { className: 'wp-questions' }, pendingQuestions.map((question, index) => h('li', { key: index }, question))), h('div', { className: 'wp-callout-actions' }, h(Button, { variant: 'outline', icon: 'copy', onClick: () => props.onAction('copy') }, props.t('copyQuestion'))), h('div', { className: 'wp-callout-hint' }, '切回对话窗口回答我，回答完计划会自动继续。'))
+        : null, detail.sessionOnline === false && detail.state !== 'done' && detail.state !== 'cancelled'
+        ? h('div', { className: 'wp-callout tone-warn' }, h('div', { className: 'wp-callout-title' }, h(Icon, { name: 'alert', size: 16 }), '所在对话窗口已关闭'), h('p', { className: 'wp-callout-text' }, '这个计划所属的聊天会话已不在线，所以状态不会再自动变化。你可以直接点「归档收走」清理掉，或回到原对话窗口继续。'))
+        : null, detail.reconciledByHost === true && detail.state === 'done'
+        ? h('div', { className: 'wp-confirmed' }, h('div', { className: 'wp-confirmed-title' }, h(Icon, { name: 'check', size: 15 }), '已与主对话交付结果自动对账结项'))
+        : null, detail.state === 'paused' && detail.budgetShort
+        ? h('div', { className: 'wp-callout tone-warn' }, h('div', { className: 'wp-callout-title' }, h(Icon, { name: 'alert', size: 16 }), '预算额度不足已暂停'), h('p', { className: 'wp-callout-text' }, detail.recommendedBudget
+            ? `当前已用额度接近上限，建议调高至 ${(detail.recommendedBudget / 10000).toFixed(0)} 万 tokens 后继续。`
+            : '当前预算额度不足，请先调高额度后再继续执行。'), h('div', { className: 'wp-callout-actions' }, h(Button, { variant: 'primary', icon: 'play', onClick: () => props.onBudget?.() }, props.t('saveAndResume'))))
         : null, blocked.length > 0 && detail.state === 'blocked'
         ? h('div', { className: 'wp-callout tone-bad' }, h('div', { className: 'wp-callout-title' }, h(Icon, { name: 'alert', size: 16 }), '卡住的原因'), h('p', { className: 'wp-callout-text' }, blocked[0] ? failureText(blocked[0]) || '这一步没有通过检查。' : '这一步没有通过检查。'), h('div', { className: 'wp-callout-hint' }, '重试只会补没通过的环节，已经完成的不会重跑。'))
-        : null, detail.legacy
-        ? h('div', { className: 'wp-callout tone-idle' }, h('div', { className: 'wp-callout-title' }, props.t('legacy')), h('p', { className: 'wp-callout-text' }, props.t('legacyBody')))
         : null, 
     // ★ 更多：高级操作收进来
     h(MorePanel, {
@@ -1039,11 +1092,23 @@ function EvidenceDetails(props) {
         className: `wp-check ${check.result === 'fail' ? 'is-fail' : check.result === 'pass' ? 'is-pass' : ''}`,
     }, h('span', { className: 'wp-check-icon' }, h(Icon, { name: check.result === 'fail' ? 'alert' : check.result === 'pass' ? 'check' : 'clock', size: 14 })), h('div', { className: 'wp-check-body' }, h('div', { className: 'wp-check-title' }, acceptanceById.get(check.id ?? '') ?? check.criterion ?? '检查项'), h('div', { className: 'wp-check-evidence' }, check.evidence || '没有写凭据'))))), artifacts.length > 0 ? h('div', { className: 'wp-artifacts' }, `产出文件：${artifacts.length} 个`) : null);
 }
+const EFFORT_LABELS = {
+    low: '轻思考',
+    medium: '常规思考',
+    high: '深思考',
+    xhigh: '很深思考',
+    max: '最高档',
+};
+function effortLabel(level) {
+    return EFFORT_LABELS[level] ?? level;
+}
 function NodeCard(props) {
     const node = props.node;
     const meta = stateMeta(node.state, 'node');
     const summary = node.report?.summary || node.goal || node.deliverable;
-    return h('article', { className: `wp-step tone-${meta.tone}` }, h('div', { className: 'wp-step-head' }, h('span', { className: 'wp-step-state' }, h('span', { className: `wp-step-state-icon tone-${meta.tone}` }, h(Icon, { name: meta.icon, size: 16 })), meta.label), h('h3', { className: 'wp-step-title' }, nodeDisplayTitle(node)), node.attempts > 1 ? h('span', { className: 'wp-step-attempts' }, `第 ${node.attempts} 次尝试`) : null), summary ? h('p', { className: 'wp-step-summary' }, summary.slice(0, 240)) : null, node.deliverable && node.deliverable !== summary ? h('div', { className: 'wp-step-meta' }, `要交的东西：${node.deliverable}`) : null, node.state === 'blocked' ? h('div', { className: 'wp-step-fail' }, failureText(node) || '这一步没有通过检查。') : null, h(EvidenceDetails, { node, t: props.t }), node.verify?.gaps?.length ? h('div', { className: 'wp-gaps' }, node.verify.gaps.slice(0, 3).join('；')) : null, h('div', { className: 'wp-step-tech' }, h('details', null, h('summary', null, '技术编号'), h('div', { className: 'wp-tech-line' }, `${node.id} · ${node.kind}${node.readOnly ? ' · 只读' : ''}`))));
+    return h('article', { className: `wp-step tone-${meta.tone}` }, h('div', { className: 'wp-step-head' }, h('span', { className: 'wp-step-state' }, h('span', { className: `wp-step-state-icon tone-${meta.tone}` }, h(Icon, { name: meta.icon, size: 16 })), meta.label), h('h3', { className: 'wp-step-title' }, nodeDisplayTitle(node)), node.effort
+        ? h('span', { className: 'wp-pill', title: node.effortReason || `推理档位：${node.effort}` }, effortLabel(node.effort))
+        : null, node.attempts > 1 ? h('span', { className: 'wp-step-attempts' }, `第 ${node.attempts} 次尝试`) : null), summary ? h('p', { className: 'wp-step-summary' }, summary.slice(0, 240)) : null, node.deliverable && node.deliverable !== summary ? h('div', { className: 'wp-step-meta' }, `要交的东西：${node.deliverable}`) : null, node.state === 'blocked' ? h('div', { className: 'wp-step-fail' }, failureText(node) || '这一步没有通过检查。') : null, h(EvidenceDetails, { node, t: props.t }), node.verify?.gaps?.length ? h('div', { className: 'wp-gaps' }, node.verify.gaps.slice(0, 3).join('；')) : null, h('div', { className: 'wp-step-tech' }, h('details', null, h('summary', null, '技术编号'), h('div', { className: 'wp-tech-line' }, `${node.id} · ${node.kind}${node.readOnly ? ' · 只读' : ''}`))));
 }
 function PackageCard(props) {
     const pkg = props.pkg;
@@ -1149,7 +1214,7 @@ function UsageDetails(props) {
     const max = props.detail.budget.maxTokens ?? 0;
     const used = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + (usage.estimatedTokens ?? 0);
     const percent = max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
-    return h('details', { className: 'wp-section wp-fold' }, h('summary', null, h('span', null, `用量与额度 · ${percent}%`), h('span', { className: 'wp-fold-hint' }, `${fmtTokens(used)} / ${fmtTokens(max)} tokens`)), h('div', { className: 'wp-fold-body' }, h('div', { className: 'wp-usage-bar' }, h('span', { style: { width: `${percent}%` } })), h('div', { className: 'wp-kv-list' }, h('span', null, `请求 ${usage.requests ?? 0} 次`), h('span', null, `输入 ${fmtTokens(usage.inputTokens)}`), h('span', null, `输出 ${fmtTokens(usage.outputTokens)}`), h('span', null, `缓存 ${fmtTokens((usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0))}`)), props.detail.legacy === false && props.detail.state !== 'done' && props.detail.state !== 'cancelled'
+    return h('details', { className: 'wp-section wp-fold' }, h('summary', null, h('span', null, `用量与额度 · ${percent}%`), h('span', { className: 'wp-fold-hint' }, `${fmtTokens(used)} / ${fmtTokens(max)} tokens`)), h('div', { className: 'wp-fold-body' }, h('div', { className: 'wp-usage-bar' }, h('span', { style: { width: `${percent}%` } })), h('div', { className: 'wp-kv-list' }, h('span', null, `请求 ${usage.requests ?? 0} 次`), h('span', null, `输入 ${fmtTokens(usage.inputTokens)}`), h('span', null, `输出 ${fmtTokens(usage.outputTokens)}`), h('span', null, `缓存 ${fmtTokens((usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0))}`)), props.detail.state !== 'done' && props.detail.state !== 'cancelled'
         ? h(Button, { variant: 'outline', onClick: props.onBudget }, props.t('budgetTitle'))
         : null));
 }
@@ -1160,7 +1225,9 @@ function ActivityDetails(props) {
 }
 function TechDetails(props) {
     const detail = props.detail;
-    return h('details', { className: 'wp-section wp-fold wp-tech', open: props.open ? true : undefined }, h('summary', null, props.t('tech')), h('div', { className: 'wp-fold-body' }, h('div', { className: 'wp-kv-list' }, h('span', null, `计划编号：${detail.planId}`), h('span', null, `原始状态：${detail.state}`), h('span', null, `环节数：${detail.nodes.length}`), h('span', null, `额度：${fmtTokens(detail.budget.maxTokens)} tokens`)), h('div', { className: 'wp-tech-nodes' }, detail.nodes.map((node) => h('div', { key: node.id, className: 'wp-tech-line' }, `${node.id} · ${node.kind} · ${node.state}${node.effort ? ` · ${node.effort}` : ''}${node.axis && node.axis !== 'none' ? ` · ${node.axis}` : ''}${node.expandPolicy ? ` · ${node.expandPolicy}` : ''}${node.readOnly ? ' · 只读' : ''}`))), detail.decisions.length > 0
+    return h('details', { className: 'wp-section wp-fold wp-tech', open: props.open ? true : undefined }, h('summary', null, props.t('tech')), h('div', { className: 'wp-fold-body' }, h('div', { className: 'wp-kv-list' }, h('span', null, `计划编号：${detail.planId}`), h('span', null, `原始状态：${detail.state}`), h('span', null, `环节数：${detail.nodes.length}`), h('span', null, `额度：${fmtTokens(detail.budget.maxTokens)} tokens`)), h('div', { className: 'wp-tech-nodes' }, detail.nodes.map((node) => h('div', { key: node.id, className: 'wp-tech-line' }, `${node.id} · ${node.kind} · ${node.state}${node.effort ? ` · ${node.effort}` : ''}${node.covers.length > 0 ? ` · 覆盖 ${node.covers.join(',')}` : ''}${node.readOnly ? ' · 只读' : ''}`))), detail.requirements.length > 0
+        ? h('details', null, h('summary', null, `需求清单（${detail.requirements.length} 条）`), h('ul', { className: 'wp-tech-list' }, detail.requirements.map((item, index) => h('li', { key: index }, `${item.id}：${item.text}`))))
+        : null, detail.decisions.length > 0
         ? h('div', null, h('div', { className: 'wp-tech-sub' }, '操作记录（原始）'), h('ul', { className: 'wp-tech-list' }, detail.decisions.map((entry, index) => h('li', { key: index }, `${formatClock(entry.at)} ${entry.action}${entry.nodeId ? ` · ${entry.nodeId}` : ''}：${entry.reason}`))))
         : null, h('div', null, h('div', { className: 'wp-tech-sub' }, '过程记录'), detail.notes.length > 0
         ? h('ul', { className: 'wp-tech-list' }, detail.notes.map((note, index) => h('li', { key: index }, note)))
@@ -1233,17 +1300,36 @@ function ReplanDialog(props) {
 }
 function BudgetDialog(props) {
     const React = ReactImpl;
-    const [value, setValue] = React.useState(props.current || 120000);
-    const invalid = !Number.isFinite(value) || value < MIN_BUDGET_TOKENS;
-    return h('div', { className: 'wp-modal-backdrop', role: 'presentation', onClick: props.onClose }, h('div', { className: 'wp-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wp-budget-title', onClick: (event) => event.stopPropagation() }, h('h2', { className: 'wp-modal-title', id: 'wp-budget-title' }, props.t('budgetTitle')), h('p', { className: 'wp-modal-body' }, props.t('budgetBody')), h('div', { className: 'wp-budget-presets' }, BUDGET_PRESETS.map((preset) => h(Button, { key: preset, variant: value === preset ? 'primary' : 'outline', onClick: () => setValue(preset) }, `${preset / 10000} 万`))), h('label', { className: 'wp-budget-field' }, h('span', null, '自定义额度'), h('input', {
+    const minSafe = Math.max(MIN_BUDGET_TOKENS, (props.usedTokens ?? 0) > 0 ? Math.floor((props.usedTokens ?? 0) + 10000) : MIN_BUDGET_TOKENS);
+    const initialValue = props.recommended && props.recommended >= minSafe
+        ? props.recommended
+        : Math.max(props.current || 120000, minSafe);
+    const [value, setValue] = React.useState(initialValue);
+    const presets = (props.usedTokens ?? 0) > 0
+        ? [
+            Math.ceil((minSafe + 100000) / 50000) * 50000,
+            Math.ceil((minSafe + 300000) / 50000) * 50000,
+            Math.ceil((minSafe + 600000) / 50000) * 50000,
+        ]
+        : BUDGET_PRESETS;
+    const invalid = !Number.isFinite(value) || value < minSafe;
+    return h('div', { className: 'wp-modal-backdrop', role: 'presentation', onClick: props.onClose }, h('div', { className: 'wp-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wp-budget-title', onClick: (event) => event.stopPropagation() }, h('h2', { className: 'wp-modal-title', id: 'wp-budget-title' }, props.t('budgetTitle')), h('p', { className: 'wp-modal-body' }, (props.usedTokens ?? 0) > 0
+        ? `当前已计费约 ${fmtTokens(props.usedTokens)} tokens；新额度需高于 ${fmtTokens(minSafe)} tokens。`
+        : props.t('budgetBody')), h('div', { className: 'wp-budget-presets' }, presets.map((preset) => h(Button, { key: preset, variant: value === preset ? 'primary' : 'outline', onClick: () => setValue(preset) }, `${preset / 10000} 万`))), h('label', { className: 'wp-budget-field' }, h('span', null, '自定义额度'), h('input', {
         type: 'number',
         inputMode: 'numeric',
-        min: MIN_BUDGET_TOKENS,
-        step: 1000,
+        min: minSafe,
+        step: 10000,
         value: String(value),
         onChange: (event) => setValue(Number(event.target.value)),
         'aria-invalid': invalid ? 'true' : undefined,
-    }), h('span', { className: 'wp-budget-unit' }, 'tokens')), invalid ? h('div', { className: 'wp-field-error' }, props.t('budgetMin')) : null, h('div', { className: 'wp-modal-actions' }, h(Button, { variant: 'outline', onClick: props.onClose }, '先不改'), h(Button, { variant: 'primary', disabled: invalid, onClick: () => props.onSave(Math.floor(value)) }, props.t('save')))));
+    }), h('span', { className: 'wp-budget-unit' }, 'tokens')), invalid
+        ? h('div', { className: 'wp-field-error' }, (props.usedTokens ?? 0) > 0 ? `需大于已用安全下限（至少 ${minSafe} tokens）` : props.t('budgetMin'))
+        : null, h('div', { className: 'wp-modal-actions' }, h(Button, { variant: 'outline', onClick: props.onClose }, '先不改'), props.paused && props.onSaveAndResume
+        ? h(Button, { variant: 'outline', disabled: invalid, onClick: () => props.onSave(Math.floor(value)) }, props.t('save'))
+        : null, props.paused && props.onSaveAndResume
+        ? h(Button, { variant: 'primary', disabled: invalid, onClick: () => props.onSaveAndResume?.(Math.floor(value)) }, props.t('saveAndResume'))
+        : h(Button, { variant: 'primary', disabled: invalid, onClick: () => props.onSave(Math.floor(value)) }, props.t('save')))));
 }
 function Toast(props) {
     if (!props.toast)
@@ -1302,7 +1388,8 @@ function Dashboard(props) {
             setSelected((current) => {
                 if (current && next.some((row) => row.planId === current))
                     return current;
-                const fallback = next.find((row) => row.state !== 'done' && row.state !== 'cancelled') ?? next[0];
+                const onlineActive = next.find((row) => row.state !== 'done' && row.state !== 'cancelled' && row.sessionOnline !== false);
+                const fallback = onlineActive ?? next[0];
                 return fallback?.planId ?? null;
             });
         }
@@ -1361,7 +1448,7 @@ function Dashboard(props) {
         setDetail(null);
         setDetailError(null);
     };
-    const perform = async (action, value) => {
+    const perform = async (action, value, autoResume) => {
         if (!detail)
             return;
         if (action === 'copy') {
@@ -1374,7 +1461,7 @@ function Dashboard(props) {
         }
         setBusy(true);
         try {
-            const result = await requestJson(controlUrl(detail.planId, action, value), { method: 'POST' });
+            const result = await requestJson(controlUrl(detail.planId, action, value, autoResume), { method: 'POST' });
             const note = isRecord(result) && typeof result.note === 'string' ? result.note.trim() : '';
             const neutral = note.includes('无需') || note.includes('不能') || note.includes('不需要');
             showToast(neutral ? 'info' : 'ok', note || props.t('actionOk'));
@@ -1389,6 +1476,24 @@ function Dashboard(props) {
             setBusy(false);
         }
     };
+    const cleanupStale = async () => {
+        setBusy(true);
+        try {
+            const result = await requestJson(controlUrl('', 'cleanup_stale'), { method: 'POST' });
+            const note = isRecord(result) && typeof result.note === 'string' ? result.note.trim() : '已清理离线停滞计划';
+            showToast('ok', note);
+            await loadList();
+            if (selected)
+                await loadDetail(selected);
+        }
+        catch (caught) {
+            const message = caught instanceof Error && caught.message ? caught.message : props.t('actionFail');
+            showToast('err', message);
+        }
+        finally {
+            setBusy(false);
+        }
+    };
     const cancelPlan = async () => {
         setConfirming(false);
         await perform('cancel');
@@ -1397,16 +1502,16 @@ function Dashboard(props) {
         setReplanning(false);
         await perform('replan');
     };
-    const saveBudget = async (value) => {
+    const saveBudget = async (value, autoResume = false) => {
         setBudgetOpen(false);
-        await perform('budget', value);
+        await perform('budget', value, autoResume);
     };
     const visibleDetail = detail;
     const showList = mobileView === 'list';
     const showDetail = mobileView === 'detail';
     const showResults = mobileView === 'results';
     const bottomPrimary = visibleDetail ? primaryActionOf(visibleDetail) : null;
-    const bottomCancel = Boolean(visibleDetail && !visibleDetail.legacy && visibleDetail.state !== 'done' && visibleDetail.state !== 'cancelled');
+    const bottomCancel = Boolean(visibleDetail && visibleDetail.state !== 'done' && visibleDetail.state !== 'cancelled');
     const backLabel = showResults ? '返回详情' : showDetail ? props.t('back') : '返回对话';
     const onBack = () => {
         if (showResults)
@@ -1433,7 +1538,7 @@ function Dashboard(props) {
             ? listError
                 ? h(ErrorState, { message: listError, onRetry: () => { void loadList(); }, t: props.t })
                 : h(EmptyState, { t: props.t })
-            : h(PlanList, { rows, selected, onSelect: selectPlan, t: props.t, now })), rows.length === 0
+            : h(PlanList, { rows, selected, onSelect: selectPlan, onCleanupStale: () => { void cleanupStale(); }, t: props.t, now })), rows.length === 0
         ? null
         : h('main', { className: `wp-detail-pane ${showDetail || showResults ? 'is-mobile-visible' : ''} ${showList ? 'is-mobile-hidden' : ''}` }, shouldShowDetailSkeleton(detailLoading, visibleDetail, detailError, rows.length)
             ? h(LoadingSkeleton)
@@ -1486,7 +1591,15 @@ function Dashboard(props) {
         ? h(BudgetDialog, {
             t: props.t,
             current: visibleDetail.budget.maxTokens ?? 120000,
-            onSave: (value) => { void saveBudget(value); },
+            usedTokens: numOf(visibleDetail.usage.inputTokens) +
+                numOf(visibleDetail.usage.outputTokens) +
+                numOf(visibleDetail.usage.cacheWriteTokens) +
+                Math.floor(numOf(visibleDetail.usage.cacheReadTokens) * 0.02) +
+                numOf(visibleDetail.usage.estimatedTokens),
+            recommended: visibleDetail.recommendedBudget,
+            paused: visibleDetail.state === 'paused',
+            onSave: (value) => { void saveBudget(value, false); },
+            onSaveAndResume: (value) => { void saveBudget(value, true); },
             onClose: () => setBudgetOpen(false),
         })
         : null, h(Toast, { toast }));
@@ -1669,6 +1782,9 @@ body[data-ds-dark-theme] .wp-root[data-wp-theme="plain"] {
 .wp-list-ended { margin-top: 6px; }
 .wp-list-ended > summary { padding: 8px 4px; font-size: 12px; color: var(--wp-text-3); cursor: pointer; list-style: none; }
 .wp-list-ended > summary::-webkit-details-marker { display: none; }
+.wp-stale-summary { display: flex !important; align-items: center; justify-content: space-between; gap: 8px; }
+.wp-stale-clean-btn { appearance: none; border: 1px solid var(--wp-border-strong); background: var(--wp-surface); color: var(--wp-text-2); border-radius: 999px; padding: 3px 10px; font-size: 11px; font-weight: 700; cursor: pointer; }
+.wp-stale-clean-btn:hover { background: var(--wp-accent-weak); color: var(--wp-text); border-color: var(--wp-accent); }
 .wp-list-empty { padding: 14px 4px; color: var(--wp-text-3); font-size: 13px; }
 .wp-detail-pane { min-width: 0; }
 /* 首屏大卡片 */

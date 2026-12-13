@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task progress",
-    "description": "v8.0.0 intelligent kernel: an independent reviewer decides whether the deliverable is fit to show; reused correct files are accepted by content digest instead of mtime; blocked upstream no longer kills downstream (gap-aware continue); one automatic repair before finalizing a block."
+    "description": "Splits big tasks in parallel, saves tokens, resumes limits, verifies outputs."
   }
 }

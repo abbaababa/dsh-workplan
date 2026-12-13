@@ -1,40 +1,31 @@
-> **11.0.0 is a full logic + UI rewrite**: this file keeps the English overview; the authoritative version, behavior and metrics are in [README.md](README.md). Some details below may describe older versions.
+# dsh-workplan 11.5.0
 
-# dsh-workplan 11.0.0
+A general-purpose DeepSeek Harness orchestration plugin for complex tasks:
+`understand → requirements → dataflow topology → fresh-start guard → hot-resume on 429 → terminal-sink assembly → cross-artifact judge → strict reconciliation`.
 
-Auto-splits tasks, saves time and tokens; warm, cute UI, easy for anyone.
+## What's new in 11.5.0
 
-自动把复杂任务拆成小步骤，按难易分配算力，省时省钱；暖色可爱界面，小白一看就会用。
+1. **429 / Transient Hot-Resume & Strict Merge Repair (`scheduler.ts`)**: Both regular leaves and `runMergeRepairPass` retry congestion with AIMD backoff and `continueChild` (`subagents.sendMessage`), keeping KV Cache hot and ensuring child sessions finish `completed` (`✓`); merge repair never accepts crashed/errored subagents.
+2. **DAG Terminal-Sink Assembly & Corruption Guard (`assemble.ts`)**: Excludes intra-package lanes already consumed by downstream lanes from duplicate merging, deduplicates overlapping HTML headings/bodies when injecting fragments, and runs 0-Token `detectDeliverableCorruption` for invalid JSON or double-concatenated HTML.
+3. **Semantic Fact Subsumption & Repairable Conflicts (`merge.ts` / `scheduler.ts`)**: Recognizes token-boundary refinements (e.g., `"002555"` $\subset$ `"002555 三七互娱"`) without false deadlocks while routing genuine numeric/date/entity conflicts through merge repair into final judge review.
+4. **Strict Monotonic Reconciliation (`service.ts`)**: Distinguishes host file writes from `present`-only tool calls; previously failed/blocked plans only reconcile after a genuine post-failure rewrite passes structure and typed checks, syncing `verify.passed` and `report.status`.
+5. **Lane Path Sync (`plan.ts`)**: Rewrites structured `acceptance[].check.path` whenever `materializeLanes` derives or deduplicates a lane deliverable path.
+6. **Retains 11.4.0 Core**: RAW dependency wiring, `.workplan-runs/<planId>/` sandbox + `tools.guard`, 0-Token artifact manifests, and stratified whole-doc judging.
 
-> **Single source of truth on this machine**: `/Users/open/Documents/Stocks/dsh-workplan` (local tag `v8.0.0`).
-> Both the `web` and `headless` DSH profiles symlink to this checkout; the older 3.3.2 copy was moved (not deleted) into `~/.dsh/workplan/archived-versions/`.
+1. **DSH `0.3.0-rc.1` Lifecycle Reconciliation & Stale Cleanup**: Listens to `tools/result` (`present` / file writes), `agent/turn-stopping`, and `agent/disposed` to auto-reconcile completed plans delivered in main chat and clear stale running ghosts. Separates offline stale plans in UI with one-click archive/cleanup.
+2. **File-Grounded Adaptive Judge**: Safely reads actual HTML/JSON/CSV/Markdown deliverables from disk into compact structural excerpts before semantic judging, eliminating false rejections.
+3. **Cross-Format 0-Token Assembler & Gap Clearing**: Deterministically transcodes `.csv`/`.tsv`/`.md` lane outputs into valid `.json` with zero LLM cost and clears resolved `assembled.gaps` after merge repair.
+4. **Monotonic Watermark Metering & Elastic Dual-Track Budget**: Eliminates token double-counting on `continueChild` hot continuations, lowers `cacheRead` weight to `0.02x`, scales budgets with node count, and never blocks 0-Token local merges on budget or request limits.
+5. **Synchronous Pre-Flight Gates & Replan Memory Inheritance**: Validates budget floors, pre-checks `resume` feasibility synchronously, preserves user answers on `replan`, and injects anti-wander workspace recon into child briefs.
+6. **Unified Progress Accounting**: Aligns store index, status view, notice prompt, and frontend progress bar to include merge nodes consistently.
 
-A single-layer, evidence-verified workplan planner and executor for DeepSeek Harness (DSH), with domain-aware quality gates, unified request/token budgets, and a live Task progress dashboard.
-
-## What 7.6.0 fixes
-
-- **Repair money is reserved from day one**: the plan budget is split into execution / review / repair / recheck shares, so an executor cannot spend the repair reserve before the review even runs.
-- **Repair is gated by affordability**: after a review finds issues, the plugin first checks whether the remaining budget can pay for the repair plus the independent recheck. If not, it pauses at zero cost and tells the user exactly how much more is needed.
-- **Two-phase delivery**: one turn may only write the artifact, and the next turn may only write the final answer with every tool denied. Each turn has its own reserved output budget, so the last allowance can no longer be spent on a second file write.
-- **Honest overage display**: replayed ledgers are normalized (billed is capped, excess goes to `overageTokens`), so the UI no longer shows `280272/240000`.
-- **Blocked edits are named**: if a blocked repair changed files, the completion notice lists those files and marks them unverified.
-
-## What is new in 7.2.0
-
-- **Natural question & clarify-first triggering**: Recognizes analytical domain questions alongside action verbs while filtering system reminders and pure emotional complaints. When the user asks to clarify unclear details first, the root agent gathers answers via `ask_user_question` and automatically launches the merged workplan once answered.
-- **Domain-aware planning & read-only guard**: Strips stock/ticker code phrases before matching software keywords, separating `engineering`, `deliverable`, and `research`. Enforces `readOnly: true` when requested and blocks any mutating tool call in quality evaluation.
-- **Zero-cost approved `/plan` extraction & tiered reasoning**: Extracts 2–5 numbered markdown steps directly into subtasks with `collect(low)`, `execute(max/high/low)`, `format(high)`, `review(high)`, `repair(max)`, and `recheck(low)`.
-- **Host loop compatibility & progress-aware stall guard**: Uses `agent.model.select()` legally in `onPreStep` when available and never mutates `reasoningEffort` inside `onRequest`. Replaces fixed `12/3/4` step caps with a 3-repeat-error stall guard (`WORKPLAN_CHILD_STALL`) and a 36-step safety fuse; `blocked` tasks never display `100%`.
-- **Dashboard & TurnCard fixes**: Reference-counted style lifecycle, localized Chinese verification/effort badges, backward 20k-event session scanning, and persistent `TurnCard` visibility after completion.
-
-## Verify and install
-
-Requires Node.js 22+ and DSH 0.2.3-alpha.3.
+## Verification
 
 ```bash
-npm ci
-npm run verify
-dsh plugin --profile web add "$(pwd)"
+npm install
+npm run check
+npm run build
+npm test
 ```
 
-License: MIT.
+MIT License.
