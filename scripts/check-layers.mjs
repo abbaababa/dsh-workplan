@@ -1,6 +1,6 @@
-// 分层守卫：只允许"上层调用下层"，并禁止文件级循环依赖。
-// 用静态扫描实现，不依赖运行时；违反即构建失败（npm run check 的一部分）。
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+// 分层守卫（v12）：强制严格单向依赖与零循环依赖，且禁止游离在分层之外的 TS 文件。
+// 静态扫描实现，不依赖运行时；违反即构建失败（npm run check 的一部分）。
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -10,15 +10,11 @@ const srcRoot = join(root, 'src')
 const LAYERS = [
   ['src/core/', 0],
   ['src/economy/', 1],
-  ['src/adapt/', 2],
-  ['src/triage/', 3],
-  ['src/plan/', 3],
-  ['src/persist/', 4],
-  ['src/exec/', 5],
-  ['src/service.ts', 6],
-  ['src/tools/', 6],
-  ['src/ui/', 6],
-  ['src/host.ts', 7],
+  ['src/verify/', 2],
+  ['src/cognitive/', 3],
+  ['src/runtime/', 4],
+  ['src/service/', 5],
+  ['src/host.ts', 6],
 ]
 
 function layerOf(relPath) {
@@ -29,6 +25,7 @@ function layerOf(relPath) {
 }
 
 function walk(dir, out = []) {
+  if (!existsSync(dir)) return out
   for (const name of readdirSync(dir)) {
     const abs = join(dir, name)
     const stat = statSync(abs)
@@ -69,6 +66,9 @@ const violations = []
 for (const file of files) {
   const rel = relative(root, file).split('\\').join('/')
   const layer = layerOf(rel)
+  if (layer === null) {
+    violations.push(`${rel}: 未分配分层，禁止出现游离源码文件`)
+  }
   const text = readFileSync(file, 'utf8')
   const targets = []
   for (const spec of importsOf(text)) {
@@ -111,4 +111,4 @@ if (violations.length > 0) {
   for (const item of violations) console.error(`  - ${item}`)
   process.exit(1)
 }
-console.log(`[layers] 通过：${files.length} 个文件，无反向依赖、无循环依赖`)
+console.log(`[layers] 通过：${files.length} 个文件，无游离文件、无反向依赖、无循环依赖`)

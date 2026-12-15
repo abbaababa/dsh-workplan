@@ -1,31 +1,14 @@
-# dsh-workplan 11.5.0
+# dsh-workplan 12.1.0
 
-A general-purpose DeepSeek Harness orchestration plugin for complex tasks:
-`understand → requirements → dataflow topology → fresh-start guard → hot-resume on 429 → terminal-sink assembly → cross-artifact judge → strict reconciliation`.
+Universal Cognitive Exoskeleton plugin for **DeepSeek Harness `0.3.0-rc.1` / `0.3.0-rc.2`** (both versions locally verified; 79/79 automated tests pass):
 
-## What's new in 11.5.0
+- **Lossless Requirement Fusion + Understanding-First Clarification**: Captures `ask_user_question`, `answer_to_pending_question`, and chat follow-ups into one `RequirementLedger`; before full planning, judges by four criteria whether the user must be asked first. Asks only when needed; otherwise proceeds with documented assumptions.
+- **Universal 5-Axis Factor Discovery + Cohesive Units**: Drivers, external variables, risks/counterexamples, evidence gaps, delivery quality; 3–8 cohesive steps; compute-to-code for numeric/structural checks.
+- **Assertion-Level Semantic Final Review + Evidence Ledger**: Reads the full deliverable, extracts key assertions (numbers/facts/reasoning/conclusions) with source excerpts (including long tails), and records a tri-state: semantic audited / structure-only / unverified. Sub-steps may submit claims and evidence (source, time, fingerprint, method, status); status is adjudicated centrally and cross-source consistency is checked.
+- **Plan Isolation + Safe Delivery Publish**: New plans work in a per-plan workspace by default; finished deliverables are published back with no silent overwrite (conflicts are reported). Legacy plans migrate with new features explicitly disabled to preserve old behavior; backup/rollback/idempotency supported.
+- **Dual Budget Gates (tokens + USD hard cap)**: 800k token default and US$2.00 per-complex-task USD default (`usdLimitPerTask`). Pre-checks before dispatch/repair/warm-resume/final review reserve worst-case cost; warn at 80%, pause at limit; unknown prices use a conservative upper bound marked `estimated`; over-budget runs are never auto-marked "done".
+- **User Model First + Authorized Model Switching**: User-selected model and effort ceiling are preserved; subtasks choose effort within the ceiling with reasons; free-tier 429 backup switching is off by default (`allowFreeBackupSwitch=false`: the free sidekick adds no cost unless enabled); once authorized it switches with before/after models and authorization source logged; sidekick role routing is off by default; cross-family audit is not implemented.
+- **Stable Prefix + Reference Context**: Static discipline first; long requirements are written to `requirements.md` in the plan workspace and referenced by fingerprint/path/index; short requirements stay inline.
+- **Reader-Friendly Dashboard**: Shows model, effort ceiling, main/critic effort, per-step effort and reasons, token/USD budgets, final-review tri-state and summary; misleading copy removed.
 
-1. **429 / Transient Hot-Resume & Strict Merge Repair (`scheduler.ts`)**: Both regular leaves and `runMergeRepairPass` retry congestion with AIMD backoff and `continueChild` (`subagents.sendMessage`), keeping KV Cache hot and ensuring child sessions finish `completed` (`✓`); merge repair never accepts crashed/errored subagents.
-2. **DAG Terminal-Sink Assembly & Corruption Guard (`assemble.ts`)**: Excludes intra-package lanes already consumed by downstream lanes from duplicate merging, deduplicates overlapping HTML headings/bodies when injecting fragments, and runs 0-Token `detectDeliverableCorruption` for invalid JSON or double-concatenated HTML.
-3. **Semantic Fact Subsumption & Repairable Conflicts (`merge.ts` / `scheduler.ts`)**: Recognizes token-boundary refinements (e.g., `"002555"` $\subset$ `"002555 三七互娱"`) without false deadlocks while routing genuine numeric/date/entity conflicts through merge repair into final judge review.
-4. **Strict Monotonic Reconciliation (`service.ts`)**: Distinguishes host file writes from `present`-only tool calls; previously failed/blocked plans only reconcile after a genuine post-failure rewrite passes structure and typed checks, syncing `verify.passed` and `report.status`.
-5. **Lane Path Sync (`plan.ts`)**: Rewrites structured `acceptance[].check.path` whenever `materializeLanes` derives or deduplicates a lane deliverable path.
-6. **Retains 11.4.0 Core**: RAW dependency wiring, `.workplan-runs/<planId>/` sandbox + `tools.guard`, 0-Token artifact manifests, and stratified whole-doc judging.
-
-1. **DSH `0.3.0-rc.1` Lifecycle Reconciliation & Stale Cleanup**: Listens to `tools/result` (`present` / file writes), `agent/turn-stopping`, and `agent/disposed` to auto-reconcile completed plans delivered in main chat and clear stale running ghosts. Separates offline stale plans in UI with one-click archive/cleanup.
-2. **File-Grounded Adaptive Judge**: Safely reads actual HTML/JSON/CSV/Markdown deliverables from disk into compact structural excerpts before semantic judging, eliminating false rejections.
-3. **Cross-Format 0-Token Assembler & Gap Clearing**: Deterministically transcodes `.csv`/`.tsv`/`.md` lane outputs into valid `.json` with zero LLM cost and clears resolved `assembled.gaps` after merge repair.
-4. **Monotonic Watermark Metering & Elastic Dual-Track Budget**: Eliminates token double-counting on `continueChild` hot continuations, lowers `cacheRead` weight to `0.02x`, scales budgets with node count, and never blocks 0-Token local merges on budget or request limits.
-5. **Synchronous Pre-Flight Gates & Replan Memory Inheritance**: Validates budget floors, pre-checks `resume` feasibility synchronously, preserves user answers on `replan`, and injects anti-wander workspace recon into child briefs.
-6. **Unified Progress Accounting**: Aligns store index, status view, notice prompt, and frontend progress bar to include merge nodes consistently.
-
-## Verification
-
-```bash
-npm install
-npm run check
-npm run build
-npm test
-```
-
-MIT License.
+See README.md (Chinese) for settings defaults, commands, and honest limitations.

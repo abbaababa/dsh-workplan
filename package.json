@@ -1,7 +1,7 @@
 {
   "name": "dsh-workplan",
-  "version": "11.5.0",
-  "description": "自动把复杂任务拆成小步骤并行干，按难易省钱省Token；遇限流原地续跑不重来，自动验真防遗漏重复，小白也能稳拿高质量成品。 / Splits big tasks in parallel, saves tokens, resumes limits, verifies outputs.",
+  "version": "12.2.0",
+  "description": "自动融合全部用户回答＋第一性原理全维度拆解＋程序精确代算＋默认 80 万额度安全刹车＋可选副手模型，助小模型/弱模型/免费模型稳拿高质量成品。 / v12 Cognitive Exoskeleton for DeepSeek Harness.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -62,7 +62,12 @@
     },
     "client": {
       "platform": "web",
-      "immediately": true
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
     }
   },
   "scripts": {
@@ -72,7 +77,7 @@
     "clean": "rm -rf dist dist-tests",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check-layers.mjs && node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test --test-reporter=spec tests/v11-*.test.mjs",
+    "test": "npm run build && node --test --test-reporter=spec tests/v12-*.test.mjs",
     "verify": "npm run check && npm test",
     "verify:live-catalog": "npm run build && node scripts/verify-live-catalog.mjs",
     "preview": "node scripts/render-preview.ts --emit"

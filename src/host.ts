@@ -1,4 +1,4 @@
-// 11.5.0 插件入口（稳定路径）：只做重新导出，真正实现在 src/engine/host.ts。
+// 12.1.0 插件稳定导出入口：真正实现位于 src/service/host.ts。
 
 export {
   apply,
@@ -9,4 +9,4 @@ export {
   PROMPT_ORDER,
   PROMPT_SECTION,
   toolAdmittedFor,
-} from './engine/host.js';
+} from './service/host.js';

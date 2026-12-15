@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const tsc = join(root, 'node_modules', '.bin', 'tsc')
@@ -61,7 +62,33 @@ if (existsSync(join(root, 'src', 'client.ts'))) {
     console.error(`[build] 界面产物过小，疑似空文件：${size} 字节`)
     process.exit(1)
   }
-  console.log(`[build] 产物 client.js: ${size} 字节`)
+  const clientCode = readFileSync(client, 'utf8')
+  const loads = []
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load: (reg) => loads.push(reg.id),
+      },
+    },
+    console,
+    document: {},
+    navigator: {},
+    location: {},
+  }
+  sandbox.globalThis = sandbox
+  sandbox.self = sandbox
+  try {
+    vm.runInNewContext(clientCode, sandbox, { filename: 'client.js#run1' })
+    vm.runInNewContext(clientCode, sandbox, { filename: 'client.js#run2' })
+  } catch (err) {
+    console.error('[build] 浏览器界面二次加载隔离自检失败：', err)
+    process.exit(1)
+  }
+  if (loads.length !== 2 || loads.some((id) => id !== 'dsh-workplan')) {
+    console.error(`[build] 浏览器界面二次加载注册异常：${JSON.stringify(loads)}`)
+    process.exit(1)
+  }
+  console.log(`[build] 产物 client.js: ${size} 字节（双次执行隔离校验通过）`)
 }
 
 const hostSize = statSync(join(libDir, 'host.js')).size
