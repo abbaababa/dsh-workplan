@@ -9,7 +9,10 @@ import { apply, name, PLUGIN_VERSION, PROMPT_SECTION, meta } from '../lib/host.j
 
 test('v12 宿主插件入口、提示段长度与 v12 HTTP 路由行为', async () => {
   assert.equal(name, 'dsh-workplan');
-  assert.equal(PLUGIN_VERSION, '12.1.0');
+  // 版本号单一来源：必须与 package.json 一致（治"硬编码漂移"根因，不再写死具体数字）
+  const pkgVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  assert.equal(PLUGIN_VERSION, pkgVersion);
+  assert.ok(PROMPT_SECTION.includes(`dsh-workplan ${pkgVersion}：`), '常驻提示段应携带当前版本');
   assert.ok(PROMPT_SECTION.length <= 220, `PROMPT_SECTION 过长：${PROMPT_SECTION.length}`);
   assert.deepEqual(meta.routes, [
     '/dsh-workplan/v12/plans',

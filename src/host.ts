@@ -1,4 +1,4 @@
-// 12.1.0 插件稳定导出入口：真正实现位于 src/service/host.ts。
+// 12.2.1 插件稳定导出入口：真正实现位于 src/service/host.ts。
 
 export {
   apply,

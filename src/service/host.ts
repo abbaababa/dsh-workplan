@@ -1,4 +1,7 @@
 import type { WorkplanConfigV12, WorkplanSettingsV12 } from '../core/types.js';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   resolveOptionalService,
   type AgentCreatedPayload,
@@ -19,12 +22,27 @@ import { toolAdmittedFor, WorkplanServiceV12 } from './service.js';
 
 export const name = 'dsh-workplan';
 export const inject = ['tools', 'systemPrompt', 'llm'] as const;
-export const PLUGIN_VERSION = '12.1.0';
+
+/**
+ * 版本号单一来源：只从 package.json 读取，绝不硬编码——
+ * 否则发版时极易漏改多处方写位置，出现"包是 12.2.1、自报 12.1.0"的漂移（12.2.1 重启实测踩中）。
+ */
+function readPluginVersionFromPackage(): string {
+  try {
+    const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export const PLUGIN_VERSION = readPluginVersionFromPackage();
 export const PROMPT_ORDER = 40;
 
 /** 常驻提示段（≤220 字符、稳定前缀利于底层上下文缓存复用、零生僻技术黑话） */
 export const PROMPT_SECTION = [
-  'dsh-workplan 12.1.0：复杂任务自动融合全部用户回答＋第一性原理全维度拆解＋程序代算＋实时查证＋断言级终审＋美元硬上限；简单任务不打扰。',
+  `dsh-workplan ${PLUGIN_VERSION}：复杂任务自动融合全部用户回答＋第一性原理全维度拆解＋程序代算＋实时查证＋断言级终审＋美元硬上限；简单任务不打扰。`,
   '看到【工作计划】时只调一次 dsh_workplan_run 等待全部完成并直接交付；勿重复执行子步骤。',
 ].join('\n');
 
