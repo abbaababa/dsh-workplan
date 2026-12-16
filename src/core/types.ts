@@ -320,6 +320,7 @@ export interface PlanEvent {
     | 'started'
     | 'unit_done'
     | 'unit_repaired'
+    | 'unit_split'
     | 'throttled'
     | 'budget_paused'
     | 'resumed'

@@ -1,6 +1,6 @@
 {
   "name": "dsh-workplan",
-  "version": "12.2.0",
+  "version": "12.2.1",
   "description": "自动融合全部用户回答＋第一性原理全维度拆解＋程序精确代算＋默认 80 万额度安全刹车＋可选副手模型，助小模型/弱模型/免费模型稳拿高质量成品。 / v12 Cognitive Exoskeleton for DeepSeek Harness.",
   "type": "module",
   "license": "MIT",

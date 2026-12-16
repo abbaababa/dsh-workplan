@@ -28,6 +28,7 @@ import { recordObservedUsage } from '../economy/pricing.js';
 import {
   formatEffortChineseLabel,
   normalizeReasoningEffort,
+  repairEscalationSteps,
   resolveEffectiveEffort,
   type ModelReasoningCapabilities,
 } from '../economy/effort.js';
@@ -92,7 +93,7 @@ export function buildRepairAdvisorMemo(
   return [
     `【参谋建议书】自动修补已用满 ${rounds}/${maxRounds} 轮仍未通过验收，按空转熔断规则先停下来向你请示。可选下一步（由你决定）：`,
     '  1) 换更强模型重试本步骤；',
-    '  2) 把该步骤拆小后重跑；',
+    '  2) 大步裂解：把该步骤按缺口裂解成 2~3 个更小的链式子步骤再继续（dsh_workplan_control action=split_unit）；',
     '  3) 接受缺口，跳过本步骤继续后续步骤；',
     '  4) 终止计划并保留已完成部分。',
     '当前缺口清单：',
@@ -798,12 +799,14 @@ export async function executePlanLoop(params: {
           );
           return;
         }
+        // ②看伤开方：按缺口数量/轻重决定本轮加力幅度（轻伤原档定向补省钱，重伤一次加两档救急）。
+        const repairEscalation = repairEscalationSteps(verify.gaps.length, repairRounds);
         const repairEffort = resolveEffectiveEffort({
           spec: unitSnapshot.spec,
           policy: effortPolicy,
           ...effortContextOf(getPlanLatest()),
           ...(modelCaps !== undefined ? { capabilities: modelCaps } : {}),
-          repairRound: repairRounds,
+          repairRound: repairEscalation,
         });
         const escalatedNote = repairEffort.escalated
           ? `${unitId} 检测到细节缺口，已自动加力至「${formatEffortChineseLabel(repairEffort.displayEffort)}」原地补齐${repairRounds >= MAX_REPAIR_ROUNDS ? '（最后一轮救场升档）' : ''}`
@@ -898,7 +901,7 @@ export async function executePlanLoop(params: {
             policy: effortPolicy,
             ...effortContextOf(getPlanLatest()),
             ...(modelCaps !== undefined ? { capabilities: modelCaps } : {}),
-            repairRound: repairRounds,
+            repairRound: repairEscalationSteps(verify.gaps.length, repairRounds),
           });
           const nextSel = {
             provider: currentModel.provider,

@@ -301,7 +301,7 @@ test('CE-11：同一版本号不等于同一构建，必须记录提交与 DSH �
     delete process.env.DSH_WORKPLAN_DIRTY;
     delete process.env.DSH_VERSION;
     const bare = foundationBuildInfo();
-    assert.equal(bare.pluginVersion, '12.2.0');
+    assert.equal(bare.pluginVersion, '12.2.1');
     assert.equal('pluginGitHead' in bare, false, '没有环境信息时不得编造提交号');
     assert.equal('dshVersion' in bare, false, '没有环境信息时不得编造 DSH 版本');
 

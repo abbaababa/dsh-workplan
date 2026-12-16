@@ -23,6 +23,7 @@ import {
   type UnitId,
 } from '../core/ids.js';
 import { SCHEMA_VERSION } from '../core/types.js';
+import { appendPlanEvent } from '../core/events.js';
 import { assessUnitComplexity, normalizeReasoningEffort } from '../economy/effort.js';
 import { createBudgetState, emptyUsage } from '../economy/ledger.js';
 import { normalizeCharsBounds } from '../verify/checks.js';
@@ -729,6 +730,121 @@ function tryParsePlannerJson(raw: string | undefined): {
     ...(contract ? { contract } : {}),
     units,
   };
+}
+
+/**
+ * ①大步裂解（12.2.1 智能拆解增补）：把一个修补两轮仍不通过的受阻大步骤，
+ * 按其验收缺口裂解成 2~3 个链式小步骤（一道大菜总做砸，就拆成备料/烹制/摆盘三道小工序）。
+ * - 中间小步：目标单一、只专注消化分到的缺口并写出中间产物（轻/中档即可）；
+ * - 收尾小步：完整继承原步骤的目标、产物、校验、要素/条款责任与成品标记；
+ * - 全部继承共享契约能力；下游依赖自动改接到收尾小步，拓扑阶段重算，绝不产生环。
+ * 纯函数、零模型调用；裂解经用户确认后由 control(split_unit) 触发。
+ */
+export function splitBlockedUnitIntoSteps(plan: PlanV12, unitId: string): PlanV12 | null {
+  const idx = plan.units.findIndex((u) => u.spec.id === unitId && u.state === 'blocked');
+  if (idx === -1) return null;
+  const source = plan.units[idx]!;
+  const spec = source.spec;
+  const gaps = source.verifyResult?.gaps ?? [];
+  const partCount = gaps.length >= 3 ? 3 : 2;
+  const parts: UnitSpec[] = [];
+  const gapChunkSize = Math.ceil(gaps.length / partCount);
+
+  for (let i = 0; i < partCount; i += 1) {
+    const partId = `${spec.id}s${i + 1}`;
+    const prevPartId = i === 0 ? undefined : `${spec.id}s${i}`;
+    const isFinal = i === partCount - 1;
+    if (isFinal) {
+      const gapLines = gaps.length > 0 ? gaps.join('\n') : '（无明细缺口描述，按原验收标准完整产出）';
+      parts.push({
+        ...spec,
+        id: partId as UnitSpec['id'],
+        title: `${spec.title}·裂解收尾`,
+        objective: `【裂解收尾 ${partCount}/${partCount}】汇总前序裂解步骤的中间结论，按原目标产出完整产物，并逐条消掉以下验收缺口：\n${gapLines}`,
+        dependsOn: prevPartId ? [prevPartId as UnitSpec['id']] : [...spec.dependsOn],
+        computeToCode: spec.computeToCode,
+        effort: spec.effort,
+        ...(spec.complexityScore !== undefined ? { complexityScore: spec.complexityScore } : {}),
+        ...(spec.effortReason ? { effortReason: spec.effortReason } : {}),
+      });
+      continue;
+    }
+    const group = gaps.slice(i * gapChunkSize, (i + 1) * gapChunkSize);
+    const groupText = group.length > 0 ? group.join('\n') : '（本段暂无明细缺口，先完成该段准备工作并如实记录进展）';
+    parts.push({
+      id: partId as UnitSpec['id'],
+      title: `${spec.title}·裂解${i + 1}/${partCount}`,
+      role: spec.role === 'synthesize' ? 'analyze' : spec.role,
+      objective: `【大步裂解 ${i + 1}/${partCount}】本步只专注消化以下验收缺口，把依据与中间结论如实写入产物（查不到的登记缺口，严禁编造）：\n${groupText}`,
+      dependsOn: prevPartId
+        ? [prevPartId as UnitSpec['id']]
+        : [...spec.dependsOn],
+      capabilities: [...spec.capabilities],
+      computeToCode: false,
+      deliverable: false,
+      factorIds: [],
+      clauseIds: [],
+      outputs: [`workplan/${spec.id.toLowerCase()}_split${i + 1}.md`],
+      checks: [{ kind: 'file_exists', path: `workplan/${spec.id.toLowerCase()}_split${i + 1}.md` }],
+      effort: spec.role === 'collect' ? 'low' : 'medium',
+      effortReason: '裂解后的小步目标单一，用轻/中档专注补齐缺口即可，不必全程开高档。',
+    });
+  }
+
+  const finalPartId = `${spec.id}s${partCount}` as UnitSpec['id'];
+  const rebuilt: UnitRuntime[] = [];
+  for (const unit of plan.units) {
+    if (unit.spec.id === unitId) {
+      for (const partSpec of parts) {
+        rebuilt.push({
+          spec: partSpec,
+          state: 'pending',
+          attempts: 0,
+          repairRounds: 0,
+          ...(partSpec.effortReason ? { effortReason: partSpec.effortReason } : {}),
+          tokens: emptyUsage(),
+        });
+      }
+      continue;
+    }
+    if (unit.spec.dependsOn.includes(unitId as UnitSpec['id'])) {
+      rebuilt.push({
+        ...unit,
+        spec: {
+          ...unit.spec,
+          dependsOn: unit.spec.dependsOn.map((d) => (d === unitId ? finalPartId : d)),
+        },
+      });
+      continue;
+    }
+    rebuilt.push(unit);
+  }
+
+  const stagedSpecs = computeTopologicalStages(rebuilt.map((u) => u.spec));
+  const specById = new Map(stagedSpecs.map((s) => [s.id, s]));
+  const staged: UnitRuntime[] = rebuilt.map((u) => ({ ...u, spec: specById.get(u.spec.id) ?? u.spec }));
+
+  // 要素/条款责任改接：原步骤名下全部改挂到收尾小步（覆盖率不变）。
+  const remapAssigned = (ids: readonly UnitId[]): readonly UnitId[] =>
+    ids.map((id) => (id === unitId ? finalPartId : id));
+  const factors = plan.factors.map((f) => ({ ...f, assignedUnits: remapAssigned(f.assignedUnits) }));
+  const mandatoryClauses = plan.ledger.mandatoryClauses.map((c) => ({
+    ...c,
+    coveredByUnits: remapAssigned(c.coveredByUnits),
+  }));
+
+  const splitPlan: PlanV12 = {
+    ...plan,
+    units: staged,
+    factors,
+    ledger: { ...plan.ledger, mandatoryClauses },
+  };
+  return appendPlanEvent(
+    splitPlan,
+    'unit_split',
+    `${unitId}（${spec.title}）已按缺口裂解为 ${partCount} 个链式小步骤：${parts.map((p) => p.id).join(' → ')}；要素/条款责任与下游依赖已改接到收尾小步 ${finalPartId}。继续执行时从裂解后的第一步接着跑。`,
+    { operator: 'plugin', reason: '空转熔断后用户选择大步裂解', before: unitId, after: parts.map((p) => p.id).join(',') },
+  );
 }
 
 function buildDefaultCohesiveUnits(

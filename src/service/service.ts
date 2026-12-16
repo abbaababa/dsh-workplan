@@ -56,6 +56,7 @@ import {
   buildPlannerPrompt,
   compilePlanDraft,
   parseJointPlanJson,
+  splitBlockedUnitIntoSteps,
   type RawParsedUnit,
 } from '../cognitive/planner.js';
 import {
@@ -96,6 +97,7 @@ export type ControlActionV12 =
   | 'budget'
   | 'replan'
   | 'archive'
+  | 'split_unit'
   | 'cleanup_stale';
 
 const COMPLEX_SIGNALS = [
@@ -1371,6 +1373,7 @@ export class WorkplanServiceV12 {
     readonly agent: DshAgentLike;
     readonly action: ControlActionV12;
     readonly value?: number;
+    readonly unitId?: string;
     readonly autoResume?: boolean;
   }): Promise<{ readonly ok: boolean; readonly note: string; readonly plan?: PlanV12 }> {
     const plan = this.store.loadPlan(params.planId);
@@ -1483,6 +1486,26 @@ export class WorkplanServiceV12 {
         this.store.savePlan(readyToRun);
         const result = await this.runPlan({ agent: params.agent, planId: plan.id });
         return { ok: true, note: '已从上次断点接着运行完毕', plan: result };
+      }
+      case 'split_unit': {
+        // ①大步裂解：空转熔断停下后，把受阻大步骤按缺口裂解成 2~3 个链式小步骤再继续。
+        const targetId =
+          (typeof params.unitId === 'string' && params.unitId.trim()) ||
+          plan.units.find((u) => u.state === 'blocked')?.spec.id ||
+          '';
+        if (!targetId) {
+          return { ok: false, note: '当前计划没有受阻的大步骤可裂解', plan };
+        }
+        const split = splitBlockedUnitIntoSteps(plan, targetId);
+        if (!split) {
+          return { ok: false, note: `步骤 ${targetId} 不存在或不是受阻状态，无法裂解`, plan };
+        }
+        this.store.savePlan(split);
+        return {
+          ok: true,
+          note: `已把受阻大步骤 ${targetId} 裂解成更小的链式子步骤（继承全部要素、条款与依赖契约）；现在调用 dsh_workplan_control action=resume 即可从裂解后的第一步继续。`,
+          plan: split,
+        };
       }
       case 'replan': {
         const replanned = await this.createOrRefreshPlan({
