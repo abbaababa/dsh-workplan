@@ -6,6 +6,7 @@ export type WorkplanErrorCode =
   | 'SESSION_OFFLINE'
   | 'MODEL_UNAVAILABLE'
   | 'NETWORK_TRANSIENT'
+  | 'MODE_DEFERRED'
   | 'INVALID_STATE';
 
 export class WorkplanError extends Error {
@@ -27,7 +28,7 @@ export function defaultPlainMessage(code: WorkplanErrorCode): string {
     case 'RATE_LIMITED':
       return '对方线路有点忙，已自动放慢一点，等几秒接着干，已完成的内容不会丢。';
     case 'BUDGET_EXCEEDED':
-      return '已达到你设置的安全花费上限，先暂停等你确认，绝不会偷偷多花额度。';
+      return '已达到 token 工作额度，先暂停等你确认，绝不会偷偷多用额度。';
     case 'UNIT_VALIDATION_FAILED':
       return '这一步的成品还没达到约定要求，系统会自动指出缺口并原地补齐。';
     case 'SESSION_OFFLINE':
@@ -36,6 +37,8 @@ export function defaultPlainMessage(code: WorkplanErrorCode): string {
       return '指定的模型暂时不可用，已切换或回退到你当前的主模型。';
     case 'NETWORK_TRANSIENT':
       return '网络连接临时抖动了一下，稍等几秒会接着完成，不需要从头重来。';
+    case 'MODE_DEFERRED':
+      return '现在是 DSH 计划模式或目标状态发生了变化；先把计划或目标的事情处理清楚，再继续这份工作计划。';
     case 'INVALID_STATE':
       return '当前状态不允许这样操作，刷新面板后按推荐按钮继续即可。';
   }

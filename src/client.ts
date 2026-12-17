@@ -1,4 +1,4 @@
-/* dsh-workplan 12.2.1 · 奶油杏桃暖色手账看板
+/* dsh-workplan 12.7.0 · 奶油杏桃暖色手账看板
  *
  * 设计原则：
  *   1. 100% 零门槛大白话，绝不出现晦涩技术术语；
@@ -92,13 +92,46 @@ interface PlanUnitView {
   tokens: { billedTokens: number; cacheReadTokens: number };
 }
 
+interface AuthorityView {
+  mode: 'normal' | 'plan' | 'goal' | 'plan+goal';
+  planModeActive: boolean;
+  planModeEngaged?: boolean;
+  planModeHandoff?: boolean;
+  goalStateUnknown?: boolean;
+  goalPresent?: boolean;
+  goal?: { id: string; phase: string; roundsStarted: number; maxGoalRounds: number };
+  hold?: { kind: string; message: string; since: number } | null;
+  headline: string;
+  message: string;
+}
+
 interface PlanDetailView {
   id: string;
   sessionId: string;
   sessionOnline?: boolean;
   title: string;
   state: string;
+  revision?: number;
+  status?: LiveStatusView;
+  authority?: AuthorityView | null;
+  collaboration?: {
+    goal?: { id: string };
+    hold?: { kind: string; message: string; since: number };
+    protectionReleased?: boolean;
+  };
+  charter?: {
+    fingerprint: string;
+    revision: number;
+    goal: string;
+    deliverable: { kind: string; audience: string; openWith: string };
+    mustInclude: { id: string; text: string; source: string }[];
+    mustNot: string[];
+    assumptions: string[];
+    risks: string[];
+    completionRule: string;
+  };
   decompositionRationale?: string;
+  availableCapabilities?: string[];
   ledger: {
     originalTask: string;
     fusedBrief: string;
@@ -107,7 +140,30 @@ interface PlanDetailView {
   };
   factors: PlanFactorView[];
   units: PlanUnitView[];
-  budget: { limitTokens: number; usdLimit?: number; pausedByLimit: boolean; pausedReason?: string };
+  budget: {
+    limitTokens: number;
+    limitRequests?: number;
+    limitRounds?: number;
+    workLimitsVersion?: number;
+    totalLimitTokens?: number;
+    milestoneTokens?: number;
+    autoMilestone?: boolean;
+    smartBudget?: {
+      version: number;
+      estimateTokens: number;
+      autoCeilingTokens: number;
+      hardCeilingTokens: number;
+      qualityReserveTokens: number;
+      reserveReleased: boolean;
+      historySamples: number;
+      userCeilingTokens?: number;
+      lastDecision?: string;
+    };
+    walletGuardLimitUsd?: number;
+    usdLimit?: number;
+    pausedByLimit: boolean;
+    pausedReason?: string;
+  };
   usage: {
     requests: number;
     inputTokens: number;
@@ -115,11 +171,40 @@ interface PlanDetailView {
     cacheReadTokens: number;
     billedTokens: number;
   };
+  rootUsage?: {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    billedTokens: number;
+  };
+  rootUsageStatus?: 'observed' | 'unavailable';
   criticReport?: {
     approved: boolean;
     summary: string;
     auditState?: 'semantic_audited' | 'structure_only' | 'unverified';
     assertionCount?: number;
+    auditIncomplete?: boolean;
+    auditUnparsable?: boolean;
+    pausedByBudget?: boolean;
+    reviewKind?: 'single' | 'same_model_recheck' | 'independent_model';
+    gaps?: { issue: string; kind?: string; patchInstruction?: string }[];
+    qualityCard?: {
+      checkedAt: number;
+      blockers: string[];
+      advisories: string[];
+      dataUse: 'consistent' | 'contradiction' | 'not_checked';
+      repetitionWarnings: number;
+      internalLabelWarnings: number;
+      independentReview: 'not_enabled' | 'same_model' | 'independent_model';
+    };
+  };
+  deliveryDecision?: {
+    kind: 'with_gaps';
+    decidedAt: number;
+    decidedBy: 'user';
+    gaps: string[];
+    note: string;
   };
   foundation?: {
     userModelPolicy?: {
@@ -127,6 +212,12 @@ interface PlanDetailView {
       model?: string;
       mainEffort?: string;
       ceilingEffort?: string;
+      supportedEfforts?: readonly string[];
+      acceptedEfforts?: readonly string[];
+      effectiveEfforts?: readonly string[];
+      canDisable?: boolean;
+      pluginVersion?: string;
+      dshVersion?: string;
     };
   };
   pendingQuestions?: { id: string; question: string }[];
@@ -135,11 +226,66 @@ interface PlanDetailView {
   updatedAt: number;
 }
 
+/** 服务端派生的唯一状态快照；界面不得自行另算一套。 */
+interface LiveStatusView {
+  sessionId: string;
+  planId: string;
+  title: string;
+  revision: number;
+  phase: string;
+  statusLabel: string;
+  state: string;
+  doneSteps: number;
+  totalSteps: number;
+  currentStep?: { index: number; id: string; title: string; state: string };
+  latestReason: string;
+  updatedAt: number;
+  dockVisible: boolean;
+  allowedActions: string[];
+  critic?: {
+    approved: boolean;
+    auditState: string;
+    auditIncomplete: boolean;
+    summary: string;
+    gapCount: number;
+    advisoryCount: number;
+  };
+  wait?: {
+    kind: string;
+    label: string;
+    detail?: string;
+    startedAt: number;
+    updatedAt: number;
+    current?: number;
+    total?: number;
+  };
+  stamina: {
+    tokensUsed: number;
+    tokenLimit: number;
+    tokenRatio: number | null;
+    requests: number;
+    elapsedMs: number;
+    stepsDone: number;
+    stepsTotal: number;
+    repairRounds: number;
+    contextPressureTokens?: number;
+    contextWindow?: number;
+    level: string;
+    levelLabel: string;
+    notes: string[];
+  };
+}
+
 interface SettingsView {
   defaultBudgetTokens: number;
   maxConcurrency: number;
   clarificationMode: 'once_fused' | 'zero_interrupt' | 'confirm_outline';
   effortPolicy?: 'balanced' | 'ultra_saver' | 'quality_first';
+  auditReviewMode?: 'smart' | 'always';
+  reasoningAutoRegister?: boolean;
+  milestoneMode?: 'off' | 'auto';
+  autoBudgetMode?: 'smart' | 'milestone' | 'fixed';
+  walletGuard?: { enabled?: boolean; limitUsd?: number };
   sidekick: {
     enabled: boolean;
     lightModel?: { provider: string; model: string };
@@ -164,8 +310,8 @@ const PLANS_ENDPOINT = '/dsh-workplan/v12/plans';
 const CONTROL_ENDPOINT = '/dsh-workplan/v12/control';
 const ARTIFACT_ENDPOINT = '/dsh-workplan/v12/artifact';
 const SETTINGS_ENDPOINT = '/dsh-workplan/v12/settings';
+const STATUS_STREAM_ENDPOINT = '/dsh-workplan/v12/status/stream';
 
-const POLL_MS = 5000;
 const LOADING_LABEL = '正在读取工作计划…';
 const APPEARANCE_KEY = 'dsh-workplan:appearance:v12';
 
@@ -173,9 +319,9 @@ const LOCALE: Record<'zh' | 'en', Record<string, string>> = {
   zh: {
     panel: '任务进度',
     title: '小暖工作手账',
-    subtitle: '复杂大活自动深挖拆解、按难度智能配档，稳稳做出高质量成品',
+    subtitle: '复杂大活自动深挖拆解、按难度智能配档，用工作体力代替猜美元，稳稳做出高质量成品',
     refresh: '刷新',
-    settings: '省钱与设置',
+    settings: '质量与设置',
     helpGuide: '怎么看懂？',
     backHome: '回对话',
     cuteMode: '暖可爱',
@@ -224,23 +370,43 @@ function fmtClock(ts?: number): string {
 function stateLabel(state: string): string {
   switch (state) {
     case 'ready':
-      return '准备就绪';
+      return '准备中';
     case 'awaiting_clarification':
-      return '等你先答几个小问题';
+      return '需要您决定';
     case 'running':
-      return '正在推进中';
+      return '执行中';
     case 'paused_budget':
-      return '已到安全上限并暂停';
+      return '工作额度到线，已暂停';
     case 'paused_user':
-      return '已暂停休息';
+      return '已暂停';
     case 'blocked':
-      return '有步骤遇到小卡点';
+      return '需要您决定';
     case 'done':
-      return '步骤已完成';
+      return '已交卷';
+    case 'done_with_gaps':
+      return '带缺口交付';
     case 'cancelled':
       return '已取消';
     default:
-      return '正在梳理';
+      return '准备中';
+  }
+}
+
+/** 主面板与底部条使用服务端同一份状态标签；旧接口暂缺 status 时才回退到本地映射。 */
+function planStatusLabel(plan: PlanDetailView): string {
+  return plan.status?.statusLabel ?? stateLabel(plan.state);
+}
+
+function planStatusTone(plan: PlanDetailView): 'ok' | 'busy' | 'warn' | 'bad' | 'accent' | 'neutral' {
+  switch (plan.status?.phase) {
+    case 'verified': return 'ok';
+    case 'running': return 'busy';
+    case 'needs_decision': return 'warn';
+    case 'paused': return 'warn';
+    case 'partial': return 'warn';
+    case 'cancelled': return 'bad';
+    case 'preparing': return 'accent';
+    default: return stateTone(plan.state);
   }
 }
 
@@ -369,7 +535,8 @@ function effortBadgeOf(
       badge = { emoji: '🚀', label: '极限推理档', tone: 'bad' };
       break;
     case 'fixed':
-      badge = { emoji: '🔒', label: '模型固定档', tone: 'neutral' };
+      // 不是“模型就固定这个档”，而是“我们没有证据证明该模型接受哪个档，也没有下发档位”。
+      badge = { emoji: '⚠️', label: '档位未下发', tone: 'warn' };
       break;
     default:
       badge = { emoji: '✨', label: rawEffort ? `思考档 · ${rawEffort}` : '智能默认档', tone: 'neutral' };
@@ -502,7 +669,7 @@ function computePlanProgress(plan: PlanDetailView): {
   } else if (plan.state === 'paused_user') {
     currentStepText = `已完成 ${doneCount}/${totalCount} 步，点上方暖色按钮就能接着跑完`;
   } else if (plan.state === 'paused_budget') {
-    currentStepText = '已到达安全花费上限，点一下放行额度就从断点继续';
+    currentStepText = '已到达 token 工作额度，点一下增加工作额度就从断点继续';
   } else if (activeUnit) {
     currentStepText = `${activeUnit.spec.id} · ${activeUnit.spec.title}（${unitStateLabel(activeUnit.state)}）`;
   }
@@ -548,21 +715,37 @@ function primaryActionOf(plan: PlanDetailView): {
     case 'paused_user':
       return { label: '从断点继续执行', action: 'resume', tone: 'primary', help: '跳过已完成的步骤，接着把剩下的稳稳做完。' };
     case 'paused_budget':
+      {
+        const hardLimit = plan.budget.autoMilestone && plan.budget.totalLimitTokens
+          ? Math.max(plan.budget.limitTokens, plan.budget.totalLimitTokens)
+          : plan.budget.limitTokens;
       return {
-        label: '再加 40 万额度并继续',
+        label: '再加 40 万工作额度并继续',
         action: 'budget',
-        value: plan.budget.limitTokens + 400_000,
+        value: hardLimit + 400_000,
         autoResume: true,
         tone: 'warn',
-        help: '前面已完成的进度全都在，点一下放行额度就接着跑完。',
+        help: '前面已完成的进度全都在。这是工作账本（token/请求/回合），不再用猜出来的美元叫停；请求与回合上限会同步提高。',
       };
+      }
     case 'blocked':
       return { label: '只补做没通过的步骤', action: 'resume', tone: 'primary', help: '已通过的绝不重做，只修补并自动加力没通过的步骤。' };
     case 'done':
       return { label: '一键查看最终成品', action: 'preview_deliverable', tone: 'primary', help: '直接打开核对通过的最终成果，支持网页预览与复制。' };
+    case 'done_with_gaps':
+      return { label: '查看带缺口交付的成品', action: 'preview_deliverable', tone: 'warn', help: '这是您明确确认过的带缺口交付版本；终审没有通过，缺口与质量提醒都保留着。' };
     default:
       return null;
   }
+}
+
+/** 只有“语义终审确实做完、剩下只是内容/结构缺口”时，用户才可以选择带缺口交付。 */
+function canUserAcceptGaps(plan: PlanDetailView): boolean {
+  const report = plan.criticReport;
+  if (!report || plan.state !== 'blocked' || report.approved) return false;
+  if (report.auditState !== 'semantic_audited' || report.auditIncomplete || report.auditUnparsable || report.pausedByBudget) return false;
+  if (!report.gaps || report.gaps.length === 0) return false;
+  return report.gaps.every((g) => g.kind !== 'coverage' && g.kind !== 'channel' && g.kind !== 'budget');
 }
 
 function normalizeList(payload: unknown): PlanDetailView[] {
@@ -593,6 +776,124 @@ async function requestJson(url: string, options?: RequestInit): Promise<any> {
     throw new Error(errText);
   }
   return body;
+}
+
+function shortClock(timestamp: number): string {
+  try {
+    return new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false });
+  } catch {
+    return '';
+  }
+}
+
+function shortElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+type LiveConnection = 'connecting' | 'live' | 'stale' | 'unavailable';
+
+/**
+ * 只建立一条带登录态的同源长连接；没有事件时靠服务端心跳续命，断线时明确通知上层，绝不假装实时。
+ * 浏览器不支持 EventSource 时如实标记 unavailable。
+ */
+function subscribeRealtime(params: {
+  readonly url: string;
+  readonly events: readonly string[];
+  readonly onEvent: (name: string, raw: string) => void;
+  readonly onConnection: (state: LiveConnection) => void;
+}): () => void {
+  if (typeof EventSource === 'undefined') {
+    params.onConnection('unavailable');
+    return () => {};
+  }
+  let stopped = false;
+  let source: EventSource | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastSeen = Date.now();
+  let failures = 0;
+
+  const scheduleReconnect = (): void => {
+    if (stopped || reconnectTimer !== undefined) return;
+    const delay = Math.min(30_000, 3_000 * Math.pow(2, Math.min(failures, 3)));
+    failures += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      connect();
+    }, delay);
+  };
+
+  const markStale = (): void => {
+    if (stopped) return;
+    params.onConnection('stale');
+  };
+
+  function connect(): void {
+    if (stopped) return;
+    lastSeen = Date.now();
+    try {
+      source = new EventSource(params.url);
+    } catch {
+      markStale();
+      scheduleReconnect();
+      return;
+    }
+    for (const name of params.events) {
+      source.addEventListener(name, (event: Event) => {
+        if (stopped) return;
+        failures = 0;
+        lastSeen = Date.now();
+        params.onConnection('live');
+        try {
+          params.onEvent(name, String((event as MessageEvent).data ?? ''));
+        } catch {
+          // 一条坏载荷不能让底部状态条崩溃；下一次快照会覆盖它。
+        }
+      });
+    }
+    source.onerror = () => {
+      if (stopped) return;
+      try {
+        source?.close();
+      } catch {
+        // ignore
+      }
+      source = undefined;
+      markStale();
+      scheduleReconnect();
+    };
+  }
+
+  const watchdog = setInterval(() => {
+    if (stopped) return;
+    if (Date.now() - lastSeen > 25_000) {
+      if (source) {
+        try {
+          source.close();
+        } catch {
+          // ignore
+        }
+      }
+      source = undefined;
+      markStale();
+      scheduleReconnect();
+    }
+  }, 5_000);
+
+  connect();
+  return () => {
+    stopped = true;
+    clearInterval(watchdog);
+    if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+    try {
+      source?.close();
+    } catch {
+      // ignore
+    }
+  };
 }
 
 function normalizeDetail(payload: unknown): PlanDetailView | null {
@@ -907,6 +1208,153 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
   border: 1.5px solid var(--wp-border);
   box-shadow: var(--wp-shadow);
 }
+.wp12-live-dock {
+  box-sizing: border-box;
+  /* 与 DSH 官方目标条、时间线状态条完全同一套边距公式，左右边缘才会对齐。 */
+  width: calc(
+    100% -
+    var(--dsh-composer-side-clearance, 16px) -
+    var(--dsh-composer-side-clearance, 16px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px)
+  );
+  max-width: calc(
+    var(--dsh-composer-card-max-width, 912px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px)
+  );
+  margin: 0 auto;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  color: var(--dsw-alias-label-primary, #35271e);
+}
+.wp12-live-card {
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l1, #eadbcd);
+  border-radius: 14px;
+  background: var(--dsw-specific-menu, #fffaf3);
+  box-shadow: 0 2px 10px rgba(80, 45, 25, 0.10);
+  padding: 7px 11px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.wp12-live-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-areas: "dot title reason tail";
+  align-items: center;
+  gap: 3px 9px;
+  min-width: 0;
+}
+.wp12-live-dot {
+  grid-area: dot;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--dsw-alias-label-tertiary, #9b8a7b);
+}
+.wp12-live-dot[data-tone="ok"] { background: #2f9e7d; }
+.wp12-live-dot[data-tone="busy"] { background: #c78a3a; }
+.wp12-live-dot[data-tone="warn"] { background: #d2694a; }
+.wp12-live-title {
+  grid-area: title;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.wp12-live-name {
+  flex: none;
+  font-weight: 700;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary, #35271e);
+}
+.wp12-live-state {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 999px;
+  padding: 1px 8px;
+  background: var(--dsw-alias-state-business-tertiary, #fff0e0);
+  color: var(--dsw-alias-label-primary-bluish, #9a4f21);
+  font-weight: 600;
+}
+.wp12-live-reason {
+  grid-area: reason;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary, #5f4b3d);
+}
+.wp12-live-tail {
+  grid-area: tail;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.wp12-live-meta {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, #8a7869);
+  font-variant-numeric: tabular-nums;
+}
+.wp12-live-conn {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, #8a7869);
+}
+.wp12-live-conn[data-stale="true"] {
+  color: var(--dsw-alias-state-error-primary, #b23a2e);
+  font-weight: 700;
+}
+.wp12-live-btn {
+  flex: none;
+  border: 1px solid var(--dsw-alias-border-l2, #e4d5c6);
+  background: var(--dsw-specific-menu, #fffaf3);
+  color: var(--dsw-alias-state-business-primary, #b85c27);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.wp12-live-btn:hover { background: var(--dsw-alias-interactive-bg-hover, #fff0e0); }
+.wp12-live-authority {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--wp12-live-border, #eadbcd);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-secondary, #725b4c);
+}
+.wp12-live-warning {
+  margin: 0 0 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid #e5a08c;
+  background: #fff1ec;
+  color: #7d2f22;
+  font-size: 13px;
+}
+@media (max-width: 640px) {
+  .wp12-live-card { padding: 7px 10px; }
+  .wp12-live-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "dot title tail" "reason reason reason";
+    gap: 4px 7px;
+  }
+  .wp12-live-reason { padding-left: 15px; font-size: 11.5px; }
+  .wp12-live-meta { display: none; }
+  .wp12-live-tail { gap: 7px; }
+}
 `;
 
 function injectStyles(): () => void {
@@ -984,8 +1432,8 @@ function HelpGuideModal(props: { onClose: () => void }): any {
       body: '卡片里收进了完整任务目标、复杂度打分、查实的事实、诚实标注的数据缺口、核对通过率与这一步花了多少额度。',
     },
     {
-      title: '4. 安全花费刹车绝不乱花钱',
-      body: '默认 80 万额度安全刹车，到了会温柔暂停等你点「+40万」继续；成品随时点一下直接网页预览或复制全文。',
+      title: '4. 工作体力到线就停，不再猜美元',
+      body: '插件会按任务大小和过去真实用量自动准备本次上限；在当前上限内自动续，不再每花一段就问您。验收专款单独留给最终核对。看板会说明为什么估这么多；成品随时点一下直接预览或复制。',
     },
   ];
   return h(
@@ -1049,11 +1497,26 @@ function SettingsModal(props: {
       ),
       h(
         'div',
+        { style: { background: 'var(--wp-soft)', padding: 12, borderRadius: 16, marginBottom: 14, border: '1px solid var(--wp-border)' } },
+        h('div', { style: { fontSize: 13, fontWeight: 700, marginBottom: 6 } }, '成品终审要不要让同一模型看两遍'),
+        h(
+          'select',
+          {
+            value: draft.auditReviewMode ?? 'smart',
+            onChange: (e: any) => setDraft({ ...draft, auditReviewMode: e.target.value }),
+            style: { width: '100%', padding: 9, borderRadius: 12, border: '1px solid var(--wp-border)', background: 'var(--wp-card)', color: 'var(--wp-text)' },
+          },
+          h('option', { value: 'smart' }, '✨ 智能审核（推荐）：有独立复核模型才看两遍；没有就看一遍，省时且不误伤已写明的缺口'),
+          h('option', { value: 'always' }, '🔍 严格审核：同模型也再看一遍（更慢、更耗额度，减少漏检但也可能因模型随机性多返工）'),
+        ),
+      ),
+      h(
+        'div',
         { className: 'wp12-grid-2', style: { marginBottom: 14 } },
         h(
           'div',
           null,
-          h('div', { style: { fontSize: 13, fontWeight: 700, marginBottom: 4 } }, '新任务默认安全花费上限'),
+          h('div', { style: { fontSize: 13, fontWeight: 700, marginBottom: 4 } }, '任务估算的起点（不再是一刀切的硬顶线）'),
           h('input', {
             type: 'number',
             value: draft.defaultBudgetTokens,
@@ -1076,6 +1539,85 @@ function SettingsModal(props: {
             h('option', { value: 'zero_interrupt' }, '尽量不打扰，自动补齐全部关键维度直接开工'),
             h('option', { value: 'confirm_outline' }, '开工前先给我看大纲点确认'),
           ),
+        ),
+      ),
+      h(
+        'div',
+        { style: { background: 'var(--wp-soft)', padding: 12, borderRadius: 16, marginBottom: 14, border: '1px solid var(--wp-border)' } },
+        h('div', { style: { fontSize: 13, fontWeight: 700, marginBottom: 6 } }, '新任务怎么自动准备额度（默认智能配足；钱包护栏默认关闭）'),
+        h(
+          'label',
+          { style: { display: 'block', fontSize: 12.5, marginBottom: 8 } },
+          '自动额度方式：',
+          h(
+            'select',
+            {
+              value: draft.autoBudgetMode ?? 'smart',
+              onChange: (e: any) => setDraft({ ...draft, autoBudgetMode: e.target.value }),
+              style: { marginLeft: 8, padding: 6, borderRadius: 10, border: '1px solid var(--wp-border)', background: 'var(--wp-card)', color: 'var(--wp-text)' },
+            },
+            h('option', { value: 'smart' }, '智能配足（推荐）：按任务大小和历史用量估算；验收通过自动放下一批，验收专款单独保留'),
+            h('option', { value: 'milestone' }, '旧版按用量分段：花掉一段再领下一段（不推荐）'),
+            h('option', { value: 'fixed' }, '不自动追加：只按开工时给的一次额度'),
+          ),
+        ),
+        h(
+          'div',
+          { style: { fontSize: 11.5, color: 'var(--wp-muted)', marginBottom: 8, lineHeight: 1.6 } },
+          '智能方式默认最多按“估算起点”的 8 倍自动准备；再大就在安全点停下来问您。您亲手指定的上限永远优先。',
+        ),
+        h(
+          'div',
+          { style: { fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(draft.walletGuard?.enabled),
+              onChange: (e: any) => setDraft({
+                ...draft,
+                walletGuard: {
+                  enabled: Boolean(e.target.checked),
+                  limitUsd: draft.walletGuard?.limitUsd ?? 1,
+                },
+              }),
+            }),
+            '可选钱包护栏：',
+          ),
+          h('input', {
+            type: 'number',
+            min: 0.01,
+            step: 0.01,
+            value: draft.walletGuard?.limitUsd ?? 1,
+            onChange: (e: any) => setDraft({
+              ...draft,
+              walletGuard: {
+                enabled: Boolean(draft.walletGuard?.enabled),
+                limitUsd: Math.max(0.01, Number(e.target.value) || 1),
+              },
+            }),
+            style: { width: 92, padding: 6, borderRadius: 10, border: '1px solid var(--wp-border)', background: 'var(--wp-card)', color: 'var(--wp-text)' },
+          }),
+          h('span', { style: { color: 'var(--wp-muted)' } }, '美元；只有单价可核实时才自动暂停，未知单价只提示。默认关闭，不用美元叫停普通任务。'),
+        ),
+      ),
+      h(
+        'div',
+        { style: { background: 'var(--wp-soft)', padding: 12, borderRadius: 16, marginBottom: 14, border: '1px solid var(--wp-border)' } },
+        h('div', { style: { fontSize: 13, fontWeight: 700, marginBottom: 6 } }, '推理档位自动识别与登记'),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, fontWeight: 600 } },
+          h('input', {
+            type: 'checkbox',
+            checked: draft.reasoningAutoRegister !== false,
+            onChange: (e: any) => setDraft({ ...draft, reasoningAutoRegister: Boolean(e.target.checked) }),
+          }),
+          '检测到本机路由漏写档位时，自动通过 DSH 官方设置接口补齐（推荐）',
+        ),
+        h(
+          'div',
+          { style: { fontSize: 11.5, color: 'var(--wp-muted)', marginTop: 6, lineHeight: 1.6 } },
+          '只读模型提供方的公开说明，不调用模型；只补缺失字段，不覆盖您已有的档位声明，不改 DSH 内核和其它插件。可用档位取模型真实支持的五档 low/medium/high/xhigh/max 子集。',
         ),
       ),
       h(
@@ -1155,6 +1697,200 @@ function SettingsModal(props: {
   );
 }
 
+function liveToneOfPhase(phase: string): 'ok' | 'busy' | 'warn' | 'bad' | 'neutral' {
+  if (phase === 'verified') return 'ok';
+  if (phase === 'running') return 'busy';
+  if (phase === 'needs_decision' || phase === 'partial' || phase === 'paused') return 'warn';
+  if (phase === 'cancelled' || phase === 'archived') return 'bad';
+  return 'neutral';
+}
+
+/**
+ * 会话底部（输入框正上方）的只读状态条。
+ * 只接收服务端推送的唯一状态快照，不在前端自行推算，也不提供“继续/取消”等易误触动作。
+ */
+function LiveDock(props: AnyProps): any {
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
+  const [view, setView] = ReactImpl!.useState<{
+    status: LiveStatusView | null;
+    authority: AuthorityView | null;
+    connection: LiveConnection;
+    lastAt: number;
+  }>({ status: null, authority: null, connection: 'connecting', lastAt: 0 });
+
+  ReactImpl!.useEffect(() => {
+    if (!sessionId) {
+      setView({ status: null, authority: null, connection: 'connecting', lastAt: 0 });
+      return;
+    }
+    return subscribeRealtime({
+      url: `${STATUS_STREAM_ENDPOINT}?sessionId=${encodeURIComponent(sessionId)}`,
+      events: ['snapshot', 'heartbeat'],
+      onEvent: (name, raw) => {
+        if (name === 'heartbeat') return;
+        let payload: any = null;
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (!payload || typeof payload !== 'object') return;
+        const next = payload.status as LiveStatusView | null;
+        const authority =
+          payload.authority && typeof payload.authority === 'object'
+            ? (payload.authority as AuthorityView)
+            : null;
+        setView((previous) => {
+          if (
+            next &&
+            previous.status &&
+            next.planId === previous.status.planId &&
+            typeof next.revision === 'number' &&
+            typeof previous.status.revision === 'number' &&
+            next.revision < previous.status.revision
+          ) {
+            return { ...previous, authority, connection: 'live', lastAt: Date.now() };
+          }
+          return {
+            status: next && typeof next === 'object' ? next : null,
+            authority,
+            connection: 'live',
+            lastAt: Date.now(),
+          };
+        });
+      },
+      onConnection: (connection) => setView((previous) => ({ ...previous, connection })),
+    });
+  }, [sessionId]);
+
+  const [clock, setClock] = ReactImpl!.useState<number>(Date.now());
+  const wait = view.status?.wait;
+  const waitKey = wait ? `${wait.startedAt}:${wait.label}:${wait.updatedAt}` : '';
+  ReactImpl!.useEffect(() => {
+    setClock(Date.now());
+    if (!waitKey) return;
+    const timer = setInterval(() => setClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [waitKey]);
+
+  const status = view.status;
+  const authority = view.authority;
+  // 用户明确要求：只在插件真正开始执行后出现。开工后的暂停/受阻仍保留；
+  // 没有计划、只是准备中、交付/取消/归档，以及仅 DSH 模式让路时，不占输入框上方任何空间。
+  if (!status || status.dockVisible !== true) return null;
+  const authorityVisible = Boolean(authority && (authority.mode !== 'normal' || authority.hold || authority.goalStateUnknown));
+  const hasStatus = true;
+  const stale = view.connection === 'stale' || view.connection === 'unavailable';
+  const activeWait = status?.wait;
+  const waitElapsed = activeWait ? shortElapsed(Math.max(0, clock - activeWait.startedAt)) : '';
+  const sinceProgress = activeWait ? Math.max(0, clock - activeWait.updatedAt) : 0;
+  const waitStalled = Boolean(activeWait && activeWait.kind === 'review' && sinceProgress >= 120_000);
+  const stepText =
+    status && status.totalSteps > 0
+      ? status.currentStep
+        ? `第 ${status.currentStep.index}/${status.totalSteps} 步：${status.currentStep.title}`
+        : `已完成 ${status.doneSteps}/${status.totalSteps} 步`
+      : '';
+  const reason = activeWait
+    ? [activeWait.label, `已等 ${waitElapsed}`, activeWait.detail].filter(Boolean).join(' · ')
+    : hasStatus
+      ? [stepText, status!.latestReason].filter(Boolean).join(' · ')
+      : authorityVisible && authority?.hold?.message
+        ? authority.hold.message
+        : authorityVisible && authority?.message
+          ? authority.message
+          : '';
+  const statusLabel = status!.statusLabel;
+  const connectionLabel =
+    view.connection === 'live'
+      ? '实时'
+      : view.connection === 'unavailable'
+        ? '不支持实时'
+        : view.connection === 'stale'
+          ? '连接中断·可能过期'
+          : '连接中…';
+  const alertText = stale
+    ? hasStatus
+      ? `实时连接中断，最后更新于 ${shortClock(status!.updatedAt)}，状态可能过期；正在尝试重连。`
+      : '实时连接中断；当前没有计划状态可显示，正在尝试重连。'
+    : waitStalled
+      ? `已经 ${shortElapsed(sinceProgress)} 没有收到新回复，模型可能卡住了；超时后会自动重试，仍失败就停下并保留已完成进度。`
+      : '';
+
+  return h(
+    'div',
+    {
+      className: 'wp12-live-dock',
+      'data-workplan-live-dock': 'true',
+      role: 'status',
+      'aria-live': 'polite',
+    },
+    h(
+      'div',
+      { className: 'wp12-live-card' },
+      h(
+        'div',
+        { className: 'wp12-live-row' },
+        h('span', {
+          className: 'wp12-live-dot',
+          'data-tone': stale || waitStalled ? 'warn' : hasStatus ? liveToneOfPhase(status!.phase) : 'neutral',
+        }),
+        h(
+          'span',
+          { className: 'wp12-live-title' },
+          h('span', { className: 'wp12-live-name' }, '小暖工作手账'),
+          h('span', { className: 'wp12-live-state' }, statusLabel),
+        ),
+        h('span', { className: 'wp12-live-reason', title: reason }, reason || '等待状态变化…'),
+        h(
+          'span',
+          { className: 'wp12-live-tail' },
+          hasStatus
+            ? h(
+                'span',
+                { className: 'wp12-live-meta' },
+                activeWait
+                  ? `上次进展 ${shortElapsed(sinceProgress)}前`
+                  : `最后变化 ${shortClock(status!.updatedAt)}`,
+              )
+            : null,
+          h(
+            'span',
+            { className: 'wp12-live-conn', 'data-stale': stale ? 'true' : undefined },
+            connectionLabel,
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'wp12-live-btn',
+              onClick: (event: any) => {
+                event?.stopPropagation?.();
+                props.onOpen?.();
+              },
+            },
+            '查看',
+          ),
+        ),
+      ),
+      alertText
+        ? h(
+            'div',
+            { role: 'alert', style: { marginTop: 4, fontSize: 11.5, color: '#a23a2b' } },
+            alertText,
+          )
+        : null,
+      authorityVisible && authority
+        ? h(
+            'div',
+            { className: 'wp12-live-authority', title: authority.message },
+            `${authority.hold?.message ?? authority.message}`,
+          )
+        : null,
+    ),
+  );
+}
+
 function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
   const [plans, setPlans] = ReactImpl!.useState<PlanDetailView[]>([]);
   const [selectedId, setSelectedId] = ReactImpl!.useState<string>('');
@@ -1163,6 +1899,11 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
     maxConcurrency: 3,
     clarificationMode: 'once_fused',
     effortPolicy: 'balanced',
+    auditReviewMode: 'smart',
+    reasoningAutoRegister: true,
+    milestoneMode: 'auto',
+    autoBudgetMode: 'smart',
+    walletGuard: { enabled: false },
     sidekick: { enabled: false },
   });
   const [loading, setLoading] = ReactImpl!.useState(true);
@@ -1175,6 +1916,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
   const [openSection, setOpenSection] = ReactImpl!.useState<'none' | 'ledger' | 'factors' | 'events'>('none');
   const [artifactModal, setArtifactModal] = ReactImpl!.useState<{ path: string; content: string; viewMode: 'preview' | 'source' } | null>(null);
   const [appearance, setAppearance] = ReactImpl!.useState<WpAppearance>(readAppearance());
+  const [liveConnection, setLiveConnection] = ReactImpl!.useState<LiveConnection>('connecting');
 
   const loadAll = ReactImpl!.useCallback(async () => {
     try {
@@ -1198,8 +1940,26 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
 
   ReactImpl!.useEffect(() => {
     void loadAll();
-    const timer = setInterval(() => void loadAll(), POLL_MS);
-    return () => clearInterval(timer);
+    let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleReload = (): void => {
+      if (reloadTimer !== undefined) return;
+      reloadTimer = setTimeout(() => {
+        reloadTimer = undefined;
+        void loadAll();
+      }, 120);
+    };
+    const dispose = subscribeRealtime({
+      url: STATUS_STREAM_ENDPOINT,
+      events: ['changed', 'ready', 'heartbeat'],
+      onEvent: (name) => {
+        if (name === 'changed') scheduleReload();
+      },
+      onConnection: setLiveConnection,
+    });
+    return () => {
+      if (reloadTimer !== undefined) clearTimeout(reloadTimer);
+      dispose();
+    };
   }, [loadAll]);
 
   const active = plans.find((p) => p.id === selectedId) ?? plans[0] ?? null;
@@ -1210,6 +1970,25 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
       return;
     }
     if (!active && action !== 'cleanup_stale') return;
+    if (active && action === 'accept_gaps') {
+      const gaps = active.criticReport?.gaps?.map((g) => g.issue).join('\n') ?? '';
+      if (
+        typeof window !== 'undefined' &&
+        !window.confirm(
+          `终审没有通过。您确认接受以下已知缺口，按现有成品交付吗？\n\n${gaps}\n\n交付后仍会保留“未通过终审”和全部质量提醒，不会伪装成已通过。`,
+        )
+      ) {
+        return;
+      }
+    }
+    if (active && action === 'disable_usd_limit') {
+      if (
+        typeof window !== 'undefined' &&
+        !window.confirm('只停用这条历史美元记录，不删除历史；之后只按 token 工作额度和工作体力管理。确定吗？')
+      ) {
+        return;
+      }
+    }
     if (action === 'preview_deliverable' && active) {
       const delivUnit = active.units.find((u) => u.spec.deliverable) ?? active.units[active.units.length - 1];
       const path = delivUnit?.spec.outputs[0];
@@ -1262,13 +2041,56 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
 
   const progress = active ? computePlanProgress(active) : null;
   const stages = active ? groupUnitsByStage(active.units) : [];
-  const budgetPct = active
-    ? Math.min(100, Math.round((active.usage.billedTokens / Math.max(1, active.budget.limitTokens)) * 100))
+  const tokenHardLimit = active
+    ? active.budget.smartBudget
+      ? Math.max(active.budget.limitTokens, active.budget.totalLimitTokens ?? active.budget.limitTokens)
+      : active.budget.autoMilestone && active.budget.totalLimitTokens
+        ? Math.max(active.budget.limitTokens, active.budget.totalLimitTokens)
+        : active.budget.limitTokens
     : 0;
+  const budgetPct = active
+    ? Math.min(100, Math.round((active.usage.billedTokens / Math.max(1, tokenHardLimit)) * 100))
+    : 0;
+  const usedRounds = active
+    ? active.units.reduce((sum, u) => sum + Math.max(0, u.attempts ?? 0) + Math.max(0, u.repairRounds ?? 0), 0)
+    : 0;
+  const requestPct = active?.budget.limitRequests
+    ? Math.min(100, Math.round((active.usage.requests / Math.max(1, active.budget.limitRequests)) * 100))
+    : undefined;
+  const roundPct = active?.budget.limitRounds
+    ? Math.min(100, Math.round((usedRounds / Math.max(1, active.budget.limitRounds)) * 100))
+    : undefined;
+  const quotaPct = Math.max(budgetPct, requestPct ?? 0, roundPct ?? 0);
+  const quotaTone = quotaPct >= 100 ? 'bad' : quotaPct >= 80 ? 'warn' : 'ok';
+  const quotaLabel = quotaPct >= 100 ? '🔴 已到线，等你决定' : quotaPct >= 80 ? '🟠 快用完，正在节流' : '🟢 正常';
+  const activeWorkMs = active
+    ? active.units.reduce((sum, u) => {
+        if (!u.startedAt) return sum;
+        const end = u.finishedAt ?? (u.state === 'running' || u.state === 'repairing' || u.state === 'verifying' ? Date.now() : u.startedAt);
+        return sum + Math.max(0, end - u.startedAt);
+      }, 0)
+    : 0;
+  const modelName = active?.foundation?.userModelPolicy?.model ?? '';
+  const isFreeModel = /:free(?:$|[?&])/i.test(modelName);
+  const freeDaysAt50 = isFreeModel ? Math.max(1, Math.ceil(active!.usage.requests / 50)) : 0;
   const primaryAction = active ? primaryActionOf(active) : null;
   const coveredFactorsCount = active
     ? active.factors.filter((f) => f.status === 'covered' || f.status === 'gap_disclosed').length
     : 0;
+  const authorityNotice = (() => {
+    if (!active) return null;
+    const hold = active.collaboration?.hold ?? active.authority?.hold ?? null;
+    if (hold) {
+      return {
+        tone: 'hold',
+        title: '这份旧工作计划正在等你确认',
+        text: `${hold.message} 已完成的步骤和额度都保留着。确认后，原按钮才会继续；不确认就保持暂停。`,
+      };
+    }
+    const authority = active.authority;
+    if (!authority || (authority.mode === 'normal' && !authority.goalStateUnknown)) return null;
+    return { tone: 'mode', title: authority.headline, text: authority.message };
+  })();
 
   return h(
     'div',
@@ -1303,6 +2125,35 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
       ),
     ),
 
+    liveConnection === 'stale' || liveConnection === 'unavailable'
+      ? h(
+          'div',
+          { className: 'wp12-live-warning', role: 'status' },
+          liveConnection === 'unavailable'
+            ? '当前浏览器不支持实时状态，页面不会自动更新；请用右上角的刷新按钮查看最新进度。'
+            : '实时状态连接中断，当前显示的可能已经过期；正在自动重连，请不要把这份显示当成最新结果。',
+        )
+      : null,
+
+    authorityNotice
+      ? h(
+          'div',
+          {
+            className: 'wp12-card',
+            'data-workplan-authority': authorityNotice.tone,
+            role: 'status',
+            style: {
+              maxWidth: 1180,
+              margin: '0 auto 12px',
+              border: '1.5px solid var(--wp-border-strong)',
+              background: authorityNotice.tone === 'hold' ? 'var(--wp-soft)' : 'var(--wp-card)',
+            },
+          },
+          h('div', { style: { fontWeight: 800, fontSize: 14, marginBottom: 4 } }, authorityNotice.title),
+          h('div', { style: { fontSize: 12.5, lineHeight: 1.65, color: 'var(--wp-muted)' } }, authorityNotice.text),
+        )
+      : null,
+
     // 手机窄屏专属紧凑任务切换胶囊（绝不占满半屏）
     plans.length > 0
       ? h(
@@ -1331,7 +2182,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
               return h(
                 'option',
                 { key: p.id, value: p.id },
-                `${p.title}（${stateLabel(p.state)} · ${prog.doneCount}/${prog.totalCount}步）`,
+                `${p.title}（${planStatusLabel(p)} · ${prog.doneCount}/${prog.totalCount}步）`,
               );
             }),
           ),
@@ -1405,7 +2256,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                     h(
                       'div',
                       { style: { fontSize: 11.5, color: 'var(--wp-muted)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
-                      h('span', { className: 'wp12-pill', 'data-tone': stateTone(item.state), style: { fontSize: 11, padding: '2px 8px' } }, stateLabel(item.state)),
+                      h('span', { className: 'wp12-pill', 'data-tone': planStatusTone(item), style: { fontSize: 11, padding: '2px 8px' } }, planStatusLabel(item)),
                       h('span', null, `${prog.percent}% · ${prog.doneCount}/${prog.totalCount}步`),
                     ),
                   );
@@ -1432,7 +2283,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                     h(
                       'div',
                       { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
-                      h('span', { className: 'wp12-pill', 'data-tone': stateTone(active.state) }, stateLabel(active.state)),
+                      h('span', { className: 'wp12-pill', 'data-tone': planStatusTone(active) }, planStatusLabel(active)),
                       active.state === 'done' || active.criticReport
                         ? h(
                             'span',
@@ -1464,7 +2315,8 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                       ? h(
                           'div',
                           { style: { fontSize: 12.5, color: 'var(--wp-muted)' } },
-                          `模型：${active.foundation.userModelPolicy.provider ?? '?'} / ${active.foundation.userModelPolicy.model ?? '?'} · 档位上限：${active.foundation.userModelPolicy.ceilingEffort ?? '未知'} · 主规划/终审档：${active.foundation.userModelPolicy.mainEffort ?? '未知'}`,
+                          `模型：${active.foundation.userModelPolicy.provider ?? '?'} / ${active.foundation.userModelPolicy.model ?? '?'} · 生效档位：${active.foundation.userModelPolicy.supportedEfforts?.join('/') || '未声明'}${active.foundation.userModelPolicy.acceptedEfforts && active.foundation.userModelPolicy.acceptedEfforts.join('/') !== (active.foundation.userModelPolicy.supportedEfforts ?? []).join('/') ? ` · 接受档位：${active.foundation.userModelPolicy.acceptedEfforts.join('/')}` : ''}${active.foundation.userModelPolicy.canDisable === true ? (active.foundation.userModelPolicy.supportedEfforts?.includes('off') ? ' · 可关闭思考' : ' · 模型可关闭思考（本机路由未提供关闭档）') : ''} · 档位上限：${active.foundation.userModelPolicy.ceilingEffort ?? '未知'} · 主规划/终审档：${active.foundation.userModelPolicy.mainEffort ?? '未知'}` +
+                            ` · 可用工具：${(active.availableCapabilities ?? []).join('/') || '按宿主实际能力'} · 提示词/插件版本：${active.foundation.userModelPolicy.pluginVersion ?? '未记录'}`,
                         )
                       : null,
                   ),
@@ -1522,21 +2374,26 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                   : null,
               ),
 
-              // 2. 花费与安全刹车条（带一键快捷加额度胶囊）
+              // 2. 工作体力与工作账本（旧美元记录只读展示）
               h(
                 'div',
                 { key: 'budget', className: 'wp12-card' },
                 h(
                   'div',
                   { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 } },
-                  h('strong', { style: { fontSize: 14 } }, '🛡️ 花费与安全刹车条'),
+                  h(
+                    'div',
+                    { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                    h('strong', { style: { fontSize: 14 } }, '💪 工作体力与工作账本'),
+                    h('span', { className: 'wp12-pill', 'data-tone': quotaTone }, quotaLabel),
+                  ),
                   h(
                     'div',
                     { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
                     h(
                       'span',
                       { style: { fontSize: 12.5, color: 'var(--wp-muted)' } },
-                      `已用 ${fmtNum(active.usage.billedTokens)} / token 上限 ${fmtNum(active.budget.limitTokens)}（缓存读取 ${fmtNum(active.usage.cacheReadTokens)}，单独按缓存价核算）${typeof active.budget.usdLimit === 'number' ? ` · 美元上限 $${active.budget.usdLimit.toFixed(2)}` : ''}`,
+                      `已用 ${fmtNum(active.usage.billedTokens)} / 工作量字数 ${fmtNum(tokenHardLimit)}（缓存读取 ${fmtNum(active.usage.cacheReadTokens)}，不重复占额度）· 当前体力：${active.status?.stamina.levelLabel ?? '按真实用量看'}${typeof active.budget.usdLimit === 'number' ? ' · 旧美元记录仅展示' : ''}`,
                     ),
                     [200_000, 400_000, 800_000].map((inc) =>
                       h(
@@ -1547,15 +2404,178 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                           className: 'wp12-btn',
                           style: { fontSize: 12, padding: '4px 10px' },
                           onClick: () =>
-                            void handleAction('budget', active.budget.limitTokens + inc, active.state === 'paused_budget'),
+                            void handleAction(
+                              'budget',
+                              tokenHardLimit + inc,
+                              active.state === 'paused_budget' || active.state === 'paused_user',
+                            ),
                         },
                         `+${Math.round(inc / 10_000)}万`,
                       ),
                     ),
                   ),
                 ),
-                h('div', { className: 'wp12-bar-bg' }, h('div', { className: 'wp12-bar-fill', style: { width: `${budgetPct}%` } })),
+                h(
+                  'div',
+                  { style: { display: 'flex', flexWrap: 'wrap', gap: '6px 14px', fontSize: 11.5, color: 'var(--wp-muted)', marginTop: 8 } },
+                  h('span', null, `🔤 工作量字数：${fmtNum(active.usage.billedTokens)} / ${fmtNum(tokenHardLimit)}`),
+                  active.budget.smartBudget
+                    ? h(
+                        'span',
+                        null,
+                        `🧠 本次自动顶线 ${fmtNum(active.budget.smartBudget.autoCeilingTokens)}｜当前可用 ${fmtNum(active.budget.limitTokens)}｜验收专款 ${fmtNum(active.budget.smartBudget.qualityReserveTokens)}${active.budget.smartBudget.reserveReleased ? '（已放行）' : '（生产中不能挪用）'}`,
+                      )
+                    : active.budget.autoMilestone && active.budget.milestoneTokens
+                      ? h('span', null, `🚩 当前段 ${fmtNum(active.budget.limitTokens)} / 每段 ${fmtNum(active.budget.milestoneTokens)}（用完自动领下一段）`)
+                      : null,
+                  active.budget.limitRequests !== undefined
+                    ? h('span', null, `📮 请求次数：${fmtNum(active.usage.requests)} / ${fmtNum(active.budget.limitRequests)}`)
+                    : h('span', null, '📮 请求次数：旧计划未启用工作上限'),
+                  active.budget.limitRounds !== undefined
+                    ? h('span', null, `🔁 回合/返修轮：${usedRounds} / ${fmtNum(active.budget.limitRounds)}`)
+                    : h('span', null, '🔁 回合/返修轮：旧计划未启用工作上限'),
+                  active.rootUsageStatus === 'observed'
+                    ? h('span', null, `👤 根代理已计入：${fmtNum(active.rootUsage?.billedTokens ?? 0)}（整份账单不漏主对话）`)
+                    : active.rootUsageStatus === 'unavailable'
+                      ? h('span', null, '👤 根代理用量未统计：官方会话事件未接入，不能把它当成 0')
+                      : null,
+                  h('span', null, `⏱ 步骤实际执行：${shortElapsed(activeWorkMs)}（并行累计，不含等待）`),
+                  h('span', null, `🕒 墙钟（含等待）：${shortElapsed(active.status?.stamina.elapsedMs ?? 0)}`),
+                ),
+                active.budget.workLimitsVersion
+                  ? null
+                  : h(
+                      'div',
+                      { style: { fontSize: 11.5, color: 'var(--wp-muted)', marginTop: 6 } },
+                      '这是旧计划的工作上限；下一次加工作额度时会自动补齐“请求次数/回合上限”，不会突然按新上限暂停。',
+                    ),
+                active.budget.smartBudget
+                  ? h(
+                      'div',
+                      { style: { fontSize: 11.5, color: 'var(--wp-muted)', marginTop: 6, lineHeight: 1.6 } },
+                      `本次按任务大小自动估算，不再一律先给同一个数。${active.budget.smartBudget.historySamples > 0 ? `参考了本机 ${active.budget.smartBudget.historySamples} 条真实步骤用量；` : '还没有历史用量，按当前拆分保守估算；'}${active.budget.smartBudget.lastDecision ?? ''}`,
+                      active.budget.smartBudget.userCeilingTokens !== undefined
+                        ? ` 您亲手指定的上限是 ${fmtNum(active.budget.smartBudget.userCeilingTokens)}，自动机制不会越过。`
+                        : '',
+                    )
+                  : null,
+                isFreeModel
+                  ? h(
+                      'div',
+                      { style: { fontSize: 11.5, color: 'var(--wp-muted)', marginTop: 6 } },
+                      `📅 免费模型配额日历（OpenRouter 公开规则快照，2026-12-16）：20 次/分钟；已购额度低于 10 美元时 50 次/天，达到 10 美元后 1000 次/天；失败尝试也计数。本计划已记录 ${fmtNum(active.usage.requests)} 次请求；若全部只靠 50 次/天，至少需要约 ${freeDaysAt50} 天。今日剩余以账号实际为准（没有 API Key 时无法读取）。`,
+                    )
+                  : null,
+                typeof active.budget.walletGuardLimitUsd === 'number'
+                  ? h(
+                      'div',
+                      { style: { fontSize: 11.5, color: 'var(--wp-muted)', marginTop: 6 } },
+                      `🛡 可选钱包护栏已开启：估算花费达到 $${active.budget.walletGuardLimitUsd.toFixed(2)} 且单价可核对时暂停；单价未知只提示、不自动停。`,
+                    )
+                  : null,
+                h('div', { className: 'wp12-bar-bg' }, h('div', { className: 'wp12-bar-fill', style: { width: `${quotaPct}%` } })),
+                active.status?.stamina?.notes?.length
+                  ? h(
+                      'div',
+                      { style: { fontSize: 11.5, color: 'var(--wp-muted)', marginTop: 6 } },
+                      active.status.stamina.notes.join('；'),
+                    )
+                  : null,
+                typeof active.budget.usdLimit === 'number'
+                  ? h(
+                      'div',
+                      { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8, fontSize: 11.5, color: 'var(--wp-muted)' } },
+                      `旧美元记录：$${active.budget.usdLimit.toFixed(2)}（只在历史里保留，不参与暂停、放行或花费估算）`,
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'wp12-btn',
+                          style: { fontSize: 11.5, padding: '2px 8px' },
+                          onClick: () => void handleAction('disable_usd_limit'),
+                        },
+                        '我确认停用这条旧记录',
+                      ),
+                    )
+                  : null,
               ),
+
+              // 2.5 质量校准卡：不把建议项当硬伤，也不把未审完说成通过。
+              active.criticReport
+                ? h(
+                    'div',
+                    { key: 'quality', className: 'wp12-card' },
+                    h('div', { style: { fontWeight: 700, fontSize: 14, marginBottom: 6 } }, '🔍 质量校准卡'),
+                    h(
+                      'div',
+                      { style: { fontSize: 12.5, color: 'var(--wp-muted)', lineHeight: 1.7 } },
+                      `终审状态：${auditStateLabel(active.criticReport.auditState)}` +
+                        ` · 终审结论：${active.criticReport.approved ? '通过' : '未通过'}` +
+                        (active.criticReport.auditIncomplete || active.criticReport.auditUnparsable || active.criticReport.pausedByBudget
+                          ? ' · 仍有关键断言/审计通道未核完，不能当成已知缺口直接交付'
+                          : ''),
+                    ),
+                    active.criticReport.qualityCard
+                      ? h(
+                          'div',
+                          { style: { fontSize: 12.5, marginTop: 8, lineHeight: 1.7 } },
+                          `数据使用：${
+                            active.criticReport.qualityCard.dataUse === 'contradiction'
+                              ? '发现终稿与证据账本矛盾'
+                              : '已核对，无矛盾'
+                          } · 成段重复警告：${active.criticReport.qualityCard.repetitionWarnings} 处` +
+                            ` · 内部编号警告：${active.criticReport.qualityCard.internalLabelWarnings} 处` +
+                            ` · 独立复核：${
+                              active.criticReport.qualityCard.independentReview === 'independent_model'
+                                ? '独立模型'
+                                : active.criticReport.qualityCard.independentReview === 'same_model'
+                                  ? '同模型复检（不是独立复核）'
+                                  : '未启用'
+                            }`,
+                        )
+                      : null,
+                    active.criticReport.qualityCard?.blockers?.length
+                      ? h(
+                          'div',
+                          { style: { marginTop: 8, padding: '8px 10px', borderRadius: 10, background: 'var(--wp-soft)', fontSize: 12.5, lineHeight: 1.7 } },
+                          `必须处理：${active.criticReport.qualityCard.blockers.join('；')}`,
+                        )
+                      : null,
+                    active.criticReport.qualityCard?.advisories?.length
+                      ? h(
+                          'div',
+                          { style: { marginTop: 6, fontSize: 12, color: 'var(--wp-muted)', lineHeight: 1.7 } },
+                          `参考建议（不拦交付）：${active.criticReport.qualityCard.advisories.join('；')}`,
+                        )
+                      : null,
+                    active.criticReport.gaps?.length
+                      ? h(
+                          'div',
+                          { style: { marginTop: 8, fontSize: 12.5, lineHeight: 1.7 } },
+                          `当前缺口：${active.criticReport.gaps.map((g) => g.issue).join('；')}`,
+                        )
+                      : null,
+                    active.deliveryDecision
+                      ? h(
+                          'div',
+                          { style: { marginTop: 8, fontSize: 12.5, lineHeight: 1.7 } },
+                          `您已确认带 ${active.deliveryDecision.gaps.length} 个已知缺口交付（${fmtClock(active.deliveryDecision.decidedAt)}）。终审仍未通过，以上提醒全部保留。`,
+                        )
+                      : null,
+                    canUserAcceptGaps(active)
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'wp12-btn',
+                            style: { marginTop: 10, fontSize: 12 },
+                            onClick: () => void handleAction('accept_gaps'),
+                          },
+                          '我确认这些缺口，按现有成品交付',
+                        )
+                      : null,
+                  )
+                : null,
 
               // 3. 大模型整体深度拆解思路提示条
               active.decompositionRationale
@@ -1564,6 +2584,29 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                     { key: 'rationale', className: 'wp12-card', style: { background: 'var(--wp-soft)', padding: '12px 16px' } },
                     h('div', { style: { fontSize: 12.5, fontWeight: 700, marginBottom: 4 } }, '🧠 AI 深度拆解与省钱思路'),
                     h('div', { style: { fontSize: 13, color: 'var(--wp-muted)' } }, active.decompositionRationale),
+                  )
+                : null,
+
+              // 3.5 固定任务合同：原题、交付物和不可越过的底线。
+              active.charter
+                ? h(
+                    'details',
+                    { key: 'charter', className: 'wp12-card' },
+                    h(
+                      'summary',
+                      { style: { cursor: 'pointer', fontWeight: 700, fontSize: 13.5 } },
+                      `📜 固定任务合同（指纹 ${active.charter.fingerprint.slice(0, 12)}…）`,
+                    ),
+                    h(
+                      'div',
+                      { style: { marginTop: 8, fontSize: 12.5, color: 'var(--wp-muted)', lineHeight: 1.8 } },
+                      h('div', null, `唯一目标：${active.charter.goal}`),
+                      h('div', null, `交付物：${active.charter.deliverable.kind}，${active.charter.deliverable.openWith}`),
+                      h('div', null, `必须落实：${active.charter.mustInclude.map((c) => c.text).join('；') || '按原题执行'}`),
+                      h('div', null, `绝对不做：${active.charter.mustNot.join('；')}`),
+                      h('div', null, `风险提示：${active.charter.risks.join('；')}`),
+                      h('div', null, `完成规则：${active.charter.completionRule}`),
+                    ),
                   )
                 : null,
 
@@ -1605,10 +2648,11 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                         ),
                         stage.units.map((u) => {
                           const isExpanded = Boolean(expandedUnits[u.spec.id]);
-                          const effortInfo = effortBadgeOf(
-                            u.resolvedEffort ?? u.spec.effort,
-                            u.escalatedFromEffort,
-                          );
+                          const targetEffort = u.spec.effort ?? 'medium';
+                          const actualEffort = u.resolvedEffort ?? targetEffort;
+                          const targetEffortInfo = effortBadgeOf(targetEffort);
+                          const effortInfo = effortBadgeOf(actualEffort, u.escalatedFromEffort);
+                          const showPlanned = u.resolvedEffort !== undefined && effortInfo.label !== targetEffortInfo.label;
                           const effortExplain = u.effortReason ?? u.spec.effortReason ?? '';
                           const unitPct =
                             u.state === 'done' || u.state === 'skipped'
@@ -1648,6 +2692,9 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                                   { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6, alignItems: 'center' } },
                                   h('span', { className: 'wp12-pill', 'data-tone': stateTone(u.state) }, `${roleLabel(u.spec.role)} · ${unitStateLabel(u.state)}`),
                                   h('span', { className: 'wp12-pill', 'data-tone': effortInfo.tone }, `${effortInfo.emoji} ${effortInfo.label}`),
+                                  showPlanned
+                                    ? h('span', { className: 'wp12-pill', 'data-tone': 'neutral' }, `计划：${targetEffortInfo.label}`)
+                                    : null,
                                   effortInfo.escalatedNote
                                     ? h('span', { className: 'wp12-pill', 'data-tone': 'warn' }, effortInfo.escalatedNote)
                                     : null,
@@ -1993,7 +3040,7 @@ if (loader) {
         return {
           id: MODULE_ID,
           inject: ['slots', 'locale', 'layout'],
-          components: { Dashboard, SettingsModal, HelpGuideModal, SidebarIcon, ErrorBoundary },
+          components: { Dashboard, LiveDock, SettingsModal, HelpGuideModal, SidebarIcon, ErrorBoundary },
           locales: LOCALE,
           internals: {
             normalizeList,
@@ -2015,6 +3062,7 @@ if (loader) {
             CONTROL_ENDPOINT,
             ARTIFACT_ENDPOINT,
             SETTINGS_ENDPOINT,
+            STATUS_STREAM_ENDPOINT,
             LOADING_LABEL,
           },
           apply(ctx: PluginContext): void {
@@ -2054,6 +3102,25 @@ if (loader) {
               ctx.slots.register(
                 { name: 'sidebar.panellist', id: 'workplan', order: 6, label: () => translate('panel'), locale: NAMESPACE },
                 SidebarIcon,
+              ),
+            );
+            const openWorkplanPanel = (): void => {
+              try {
+                ctx.layout?.selectPanel?.('workplan');
+              } catch {
+                // 宿主没有主面板定位接口时，按钮安静地不做事，不抛出错误。
+              }
+            };
+            const LiveDockGuarded = (props: AnyProps): any =>
+              ReactImpl!.createElement(
+                ErrorBoundary as never,
+                null,
+                ReactImpl!.createElement(LiveDock as never, { ...props, onOpen: openWorkplanPanel } as never),
+              );
+            ctx.slots.inject('conversation.input.dock', () =>
+              ctx.slots.register(
+                { name: 'conversation.input.dock', id: 'workplan-live', order: 30, locale: NAMESPACE },
+                LiveDockGuarded,
               ),
             );
           },

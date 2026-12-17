@@ -19,6 +19,7 @@ test('v12 宿主插件入口、提示段长度与 v12 HTTP 路由行为', async 
     '/dsh-workplan/v12/control',
     '/dsh-workplan/v12/artifact',
     '/dsh-workplan/v12/settings',
+    '/dsh-workplan/v12/status/stream',
   ]);
 
   const storeDir = mkdtempSync(join(tmpdir(), 'wp12-host-'));
@@ -52,7 +53,7 @@ test('v12 宿主插件入口、提示段长度与 v12 HTTP 路由行为', async 
     assert.ok(tools.includes('dsh_workplan_plan'));
     assert.ok(tools.includes('dsh_workplan_run'));
     assert.ok(tools.includes('dsh_workplan_report'));
-    assert.equal(routes.size, 4);
+    assert.equal(routes.size, 5);
 
     // 验证 /dsh-workplan/v12/settings GET & POST
     const settingsHandler = routes.get('/dsh-workplan/v12/settings');
@@ -143,6 +144,15 @@ test('v12 前端产物 client.js 可被 DSH __ModuleLoader__ 干净加载且零�
   const badge = mod.internals.effortBadgeOf('medium', 'low');
   assert.match(badge.label, /均衡思考档/);
   assert.match(badge.escalatedNote ?? '', /自动加力/);
+  const noEffortBadge = mod.internals.effortBadgeOf('fixed');
+  assert.equal(noEffortBadge.label, '档位未下发', 'DSH 没给档位信息时不能冒充模型固定档');
+  assert.equal(noEffortBadge.tone, 'warn');
+  const clientBundleForEffort = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  assert.match(clientBundleForEffort, /计划：/, '界面必须同时标出计划档位，不能只给一个模糊标签');
+  assert.match(clientBundleForEffort, /工作量字数/, '界面要显示工作账本的工作量尺子');
+  assert.match(clientBundleForEffort, /请求次数/, '界面要显示请求次数尺子');
+  assert.match(clientBundleForEffort, /回合\/返修轮/, '界面要显示回合/返修轮尺子');
+  assert.match(clientBundleForEffort, /免费模型配额日历/, '免费模型要能看到配额规则与预计天数');
 
   const prog = mod.internals.computePlanProgress({
     state: 'running',
@@ -391,7 +401,7 @@ test('v12 client.js 可被真实 DSH dsh-client-modules 系统加载、失效重
     },
     layout: { selectPanel() {} },
   });
-  assert.deepEqual(registeredSlots, ['main', 'sidebar.panellist']);
+  assert.deepEqual(registeredSlots, ['main', 'sidebar.panellist', 'conversation.input.dock']);
   assert.equal(registeredLocales.length, 2);
   assert.ok(styleNodes.has('dsh-workplan-v12-styles'));
   const eb = new exp1.components.ErrorBoundary({ children: 'ok-child' });

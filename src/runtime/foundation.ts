@@ -37,7 +37,7 @@ export const DEFAULT_FOUNDATION_SETTINGS: FoundationSettings = {
   userModelPolicy: true,
   clarificationDecisionLog: true,
   appendOnlyEvents: true,
-  shadowUsdLedger: true,
+  shadowUsdLedger: false,
   effortMode: 'adaptive',
   allowFreeBackupSwitch: false,
   assertionAudit: true,
@@ -163,10 +163,18 @@ function highestEffort(efforts: readonly string[] | undefined): string | undefin
 export async function resolveUserModelPolicy(
   agent: DshAgentLike | undefined,
   llm: LlmServiceLike | undefined,
-  signal?: AbortSignal,
+  signalOrOptions?:
+    | AbortSignal
+    | {
+        readonly signal?: AbortSignal;
+        /** Provider's own default effort, used when DSH reports supported levels but no default. */
+        readonly providerDefaultEffort?: string;
+      },
 ): Promise<UserModelPolicyRecord | undefined> {
   const selection = readAgentModelSelection(agent);
   if (!selection) return undefined;
+  const options = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : (signalOrOptions ?? {});
+  const signal = options.signal;
   let caps: ModelReasoningCapabilities | undefined;
   try {
     caps = await queryModelReasoningCapabilities(llm, selection.provider, selection.model, signal);
@@ -176,7 +184,13 @@ export async function resolveUserModelPolicy(
   const supported = caps?.supported && caps.efforts.length > 0 ? [...caps.efforts] : undefined;
   const selected = selection.reasoningEffort?.trim().toLowerCase();
   const highest = highestEffort(supported);
-  const modelDefault = caps?.defaultEffort;
+  const providerDefault = options.providerDefaultEffort?.trim().toLowerCase();
+  const providerDefaultSupported =
+    providerDefault !== undefined &&
+    supported?.some((effort) => effort.toLowerCase() === providerDefault)
+      ? providerDefault
+      : undefined;
+  const modelDefault = caps?.defaultEffort ?? providerDefaultSupported;
   const mainEffort = selected || modelDefault;
   const ceilingEffort = selected || highest;
   const effortSource: UserModelPolicyRecord['effortSource'] = selected
@@ -196,6 +210,11 @@ export async function resolveUserModelPolicy(
     capturedAt: Date.now(),
     capturedFrom: selection.source,
     ...(supported ? { supportedEfforts: supported } : {}),
+    ...(caps?.acceptedEfforts !== undefined ? { acceptedEfforts: [...caps.acceptedEfforts] } : {}),
+    ...(caps?.effectiveEfforts !== undefined ? { effectiveEfforts: [...caps.effectiveEfforts] } : {}),
+    ...(caps?.canDisable !== undefined ? { canDisable: caps.canDisable } : {}),
+    ...(caps?.profileSource !== undefined ? { effortProfileSource: caps.profileSource } : {}),
+    ...(caps?.profileCapturedAt !== undefined ? { effortProfileCapturedAt: caps.profileCapturedAt } : {}),
     ...(modelDefault ? { defaultEffort: modelDefault } : {}),
     ...foundationBuildInfo(),
   };

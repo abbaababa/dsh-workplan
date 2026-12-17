@@ -33,6 +33,15 @@ export interface ModelReasoningCapabilities {
   readonly supported: boolean;
   /** 模型真实接受的档位 ID 列表（如 DeepSeek 为 ['off','low','high','max']） */
   readonly efforts: readonly string[];
+  /** DSH/接口愿意接收的档位名；与 efforts 不同时，efforts 只保留实际生效档位。 */
+  readonly acceptedEfforts?: readonly string[];
+  /** 真正产生不同效果的档位集合（可选；查不到时等于 efforts）。 */
+  readonly effectiveEfforts?: readonly string[];
+  /** 已核实模型能否真正关闭思考。 */
+  readonly canDisable?: boolean;
+  /** 能力档案的来源与采集日期；未核实不写。 */
+  readonly profileSource?: string;
+  readonly profileCapturedAt?: string;
   readonly defaultEffort?: string;
 }
 
@@ -366,7 +375,7 @@ export function escalateEffortOneStep(
 }
 
 /**
- * 看伤开方（12.2.1 智能经济增补）：修补加力前先按“伤口大小”复评升档幅度。
+ * 看伤开方（12.3.0 智能经济增补）：修补加力前先按“伤口大小”复评升档幅度。
  * 比喻：医生按病情开药，不是人人加一片——
  * - 缺口 ≥4 条（重伤）：一次加力两档，避免一轮只加一档救得太慢；
  * - 缺口 2~3 条（中伤）：维持每轮加力一档（与既有行为一致）；
@@ -483,11 +492,42 @@ export function resolveEffectiveEffort(params: {
     const prev = wireEffort ?? displayEffort;
     const stepped = escalateEffortOneStep(wireEffort, displayEffort, params.capabilities);
     if (!stepped.escalated) break;
+    // 升档候选也必须先过用户上限：当前档低于上限，并不代表“再升一档”仍在上限内。
+    // 返修越界必须成为硬不变量，不能只在第一次映射或循环开头检查。
+    const candidateLabel = stepped.wireEffort ?? String(stepped.displayEffort);
+    const candidateRank = LADDER_RANK[candidateLabel.toLowerCase()] ?? 0;
+    if (mode !== 'auto_above_ceiling' && ceilingRank !== undefined && candidateRank > ceilingRank) {
+      break;
+    }
     if (!escalated) escalatedFrom = String(prev);
     escalatedSteps += 1;
     escalated = true;
     wireEffort = stepped.wireEffort;
     displayEffort = stepped.displayEffort;
+  }
+
+  // 兜底硬校验：任何映射/返修路径结束后，非 auto_above_ceiling 模式都不得把高于上限的档位交给调度器。
+  if (
+    wireEffort !== undefined &&
+    params.ceiling !== undefined &&
+    mode !== 'auto_above_ceiling' &&
+    params.capabilities?.supported &&
+    params.capabilities.efforts.length > 0
+  ) {
+    const finalRank = LADDER_RANK[wireEffort.toLowerCase()] ?? 0;
+    if (ceilingRank !== undefined && finalRank > ceilingRank) {
+      const lower = [...params.capabilities.efforts]
+        .filter((id) => (LADDER_RANK[id.toLowerCase()] ?? 99) <= ceilingRank)
+        .sort((a, b) => (LADDER_RANK[b.toLowerCase()] ?? 0) - (LADDER_RANK[a.toLowerCase()] ?? 0));
+      if (lower[0] !== undefined) {
+        wireEffort = lower[0];
+        displayEffort = normalizeReasoningEffort(lower[0], params.ceiling);
+      } else {
+        wireEffort = undefined;
+        displayEffort = 'fixed';
+        ceilingUnsupportedNote = `（模型不支持不高于你选的档位上限「${params.ceiling}」的档位，已不下发更高档）`;
+      }
+    }
   }
 
   const selectedLabel = wireEffort ?? String(displayEffort);
@@ -496,7 +536,11 @@ export function resolveEffectiveEffort(params: {
 
   const modeNote =
     mode === 'fixed'
-      ? `（固定档位模式：按你选的「${params.ceiling ?? selectedLabel}」执行，不降不升）`
+      ? wireEffort === undefined
+        ? `（固定档位模式：你选了「${params.ceiling ?? String(displayEffort)}」，本模型没有可用档位，本次未下发）`
+        : params.ceiling !== undefined
+          ? `（固定档位模式：你选了「${params.ceiling}」，本模型实际下发「${wireEffort}」）`
+          : `（固定档位模式：本模型实际下发「${wireEffort}」）`
       : needsHigherEffort
         ? `（按复杂度本可再高一些，但未超过你选的档位上限「${params.ceiling}」；需要更高档时先问你）`
         : '';
@@ -505,7 +549,16 @@ export function resolveEffectiveEffort(params: {
       ? `（发现缺口返修，缺口较重，已一次加力 ${escalatedSteps} 档补齐）`
       : '（发现缺口返修，已自动加力一档补齐）'
     : '';
-  const reason = `${escalated ? `${assessed.reason}${escalationNote}` : assessed.reason}${modeNote}${mappedNote}${ceilingUnsupportedNote}`;
+  // 把“到底有没有真的下发档位”说清楚：DSH 没有给出档位清单时，绝不能冒充“模型固定档”。
+  let deliveryNote = '';
+  if (params.capabilities === undefined) {
+    deliveryNote = wireEffort === undefined
+      ? '（宿主没有返回模型档位清单；未下发推理档位，无法确认模型是否接受）'
+      : '（宿主没有返回模型档位清单；档位已按计划发送，但无法确认模型是否接受）';
+  } else if (!params.capabilities.supported || params.capabilities.efforts.length === 0) {
+    deliveryNote = '（本次未下发推理档位：DSH 没有给这个模型提供可调档位信息；可能是模型不支持，也可能是这条路由没有声明 reasoningEfforts，已按模型默认行为运行）';
+  }
+  const reason = `${escalated ? `${assessed.reason}${escalationNote}` : assessed.reason}${modeNote}${mappedNote}${ceilingUnsupportedNote}${deliveryNote}`;
 
   return {
     ...(wireEffort !== undefined ? { wireEffort } : {}),
@@ -550,7 +603,7 @@ export function formatEffortChineseLabel(effort: string | undefined): string {
     case 'max':
       return '极限推理档';
     case 'fixed':
-      return '模型固定档';
+      return '档位未下发';
     default:
       return effort || '智能默认档';
   }

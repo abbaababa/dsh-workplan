@@ -243,39 +243,54 @@ function baseCtx() {
         id,
         reasoning: { efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'].map((e) => ({ id: e })), defaultEffort: 'high' },
       }),
-      complete: async () => {
+      complete: async (req) => {
+        // 终审本身必须能走通；这里仍守住“派发或预算预检失败时不得乱调模型”。
+        if (typeof req.prompt === 'string' && req.prompt.includes('最终成品核对裁判')) {
+          const ids = [...new Set(req.prompt.match(/\[A\d+\]/g) ?? [])].map((s) => s.slice(1, -1));
+          return {
+            text: JSON.stringify({
+              approved: true,
+              summary: '本批通过',
+              gaps: [],
+              assertions: ids.map((id) => ({ id, verdict: 'ok', reason: '与证据一致' })),
+              auditState: 'semantic_audited',
+            }),
+          };
+        }
         throw new Error('预算预检未通过时不应调用 LLM');
       },
     },
   };
 }
 
-test('批次3·美元硬上限在派发前生效：预留超限就不派发、暂停等用户决定', async () => {
+test('批次3·派发预检只按 token 工作额度：旧美元记录不再叫停，子步骤照常派发', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wp12-b3-dispatch-'));
   try {
     const plan = planWith(dir, 'wp12-b3-dispatch', 0.01);
     const runner = makeRunner(plan);
     const out = await runPlan({ dir, plan, runner, ctx: baseCtx() });
-    assert.equal(out.state, 'paused_budget');
-    assert.match(out.budget.pausedReason ?? '', /美元预算预检未通过|上限/);
-    assert.equal(out.units[0].state, 'pending', '预检未通过不得派发子步骤');
-    assert.ok(out.events.some((e) => e.kind === 'budget_paused'));
+    assert.equal(out.state, 'done');
+    assert.equal(out.budget.usdLimit, 0.01, '旧美元记录必须原样保留，只作为历史展示');
+    assert.equal(out.units[0].state, 'done', '旧美元记录不再阻止派发');
+    assert.equal(out.events.some((e) => e.kind === 'budget_paused'), false, '不得因美元估价暂停');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('批次3·美元硬上限在终审前生效：响应后按实际结算，超限则语义终审不执行并暂停（不判通过）', async () => {
+test('批次3·终审前只按 token 工作额度：旧美元记录不再阻断语义终审', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wp12-b3-critic-'));
   try {
-    const plan = planWith(dir, 'wp12-b3-critic', 2);
+    const base = planWith(dir, 'wp12-b3-critic', 2);
+    const legacyBudget = { ...base.budget, usdLimit: 2 };
+    delete legacyBudget.smartBudget;
+    delete legacyBudget.totalLimitTokens;
+    const plan = { ...base, budget: legacyBudget };
     const runner = makeRunner(plan, { heavyOnU2: true });
     const out = await runPlan({ dir, plan, runner, ctx: baseCtx() });
-    assert.equal(out.state, 'paused_budget');
-    assert.equal(out.criticReport?.auditState, 'unverified');
-    assert.equal(out.criticReport?.approved, false);
-    assert.equal(out.criticReport?.pausedByBudget, true);
-    assert.match(out.budget.pausedReason ?? '', /美元预算预检未通过|上限/);
+    assert.equal(out.state, 'done');
+    assert.equal(out.budget.usdLimit, 2, '旧美元记录仍然保留');
+    assert.notEqual(out.criticReport?.pausedByBudget, true, '不得因美元估算阻断终审');
     assert.equal(out.units.find((u) => u.spec.id === 'U1')?.state, 'done');
     assert.equal(out.units.find((u) => u.spec.id === 'U2')?.state, 'done');
   } finally {
@@ -283,11 +298,11 @@ test('批次3·美元硬上限在终审前生效：响应后按实际结算，�
   }
 });
 
-test('批次3·旧计划没有美元上限时仍可运行（兼容），新计划默认带上 US$2 上限', () => {
+test('批次3·新计划默认不再带美元上限，显式保留的旧美元上限仍可按兼容规则查看', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wp12-b3-compat-'));
   try {
     const plan = planWith(dir, 'wp12-b3-compat', 2);
-    assert.equal(defaultSettings().usdLimitPerTask, 2);
+    assert.equal(defaultSettings().usdLimitPerTask, undefined);
     assert.equal(plan.budget.usdLimit, 2);
     const legacy = { ...plan, budget: { limitTokens: plan.budget.limitTokens, pausedByLimit: false } };
     const gateLegacy = checkUsdBudgetGate(legacy, { phase: 'unit-dispatch' });
@@ -298,13 +313,16 @@ test('批次3·旧计划没有美元上限时仍可运行（兼容），新计�
   }
 });
 
-test('批次3·美元为主预算：有美元上限时，旧 token 预算只提醒不单独卡停计划', async () => {
+test('批次3·token 工作额度是唯一硬闸门：旧美元记录不能把超额 token 变成仅提醒', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wp12-b3-soft-'));
   try {
     const base = planWith(dir, 'wp12-b3-soft', 2);
+    const legacyBudget = { ...base.budget, limitTokens: 10_000, autoMilestone: false };
+    delete legacyBudget.smartBudget;
+    delete legacyBudget.totalLimitTokens;
     const plan = {
       ...base,
-      budget: { ...base.budget, limitTokens: 10_000 },
+      budget: legacyBudget,
       usage: {
         ...base.usage,
         requests: 1,
@@ -322,17 +340,19 @@ test('批次3·美元为主预算：有美元上限时，旧 token 预算只提�
       return { text: '{}' };
     };
     const out = await runPlan({ dir, plan, runner, ctx });
-    assert.equal(out.state, 'done', `token 预算已超但美元预算充足，应继续执行；reason=${out.budget.pausedReason ?? ''}`);
-    assert.ok(out.events.some((e) => e.text.includes('token 预算已到提醒线（仅提醒）')), 'token 预算超线应留提醒记录');
+    assert.equal(out.state, 'paused_budget', 'token 工作额度已满就必须暂停，不能被旧美元记录放行');
+    assert.equal(out.budget.usdLimit, 2, '旧美元记录仍在，但不参与判断');
+    assert.match(out.budget.pausedReason ?? '', /工作额度|上限/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('批次3·子步骤运行中实时预算监控：中途超美元上限会中断并暂停，子步骤回到待执行可续跑', async () => {
+test('批次3·子步骤运行中实时工作体力监控：中途超出 token 工作额度会中断并暂停，子步骤回到待执行可续跑', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wp12-b3-live-'));
   try {
-    const plan = planWith(dir, 'wp12-b3-live', 0.5);
+    const basePlan = planWith(dir, 'wp12-b3-live', 0.5);
+    const plan = { ...basePlan, budget: { ...basePlan.budget, limitTokens: 500_000 } };
     let measured = false;
     let interrupted = null;
     const bindingChild = 'child-b3-live';
@@ -393,10 +413,10 @@ test('批次3·子步骤运行中实时预算监控：中途超美元上限会�
       liveBudgetPollMs: 20,
     });
     assert.equal(out.state, 'paused_budget');
-    assert.match(out.budget.pausedReason ?? '', /美元预算预检未通过|上限/);
+    assert.match(out.budget.pausedReason ?? '', /工作额度|上限/);
     assert.equal(interrupted, bindingChild, '超限时应尝试中断运行中的子步骤');
     assert.equal(out.units[0].state, 'pending', '被中断的子步骤应回到 pending，便于恢复后重跑');
-    assert.ok(out.events.some((e) => e.reason === '子步骤运行中美元预算超限'));
+    assert.ok(out.events.some((e) => e.reason === '子步骤运行中达到 token 工作额度上限'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

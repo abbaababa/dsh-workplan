@@ -19,12 +19,17 @@ export interface HttpRequest {
   readonly method?: string;
   readonly url?: string;
   readonly headers?: Record<string, string | string[] | undefined>;
-  on?(event: 'data' | 'end' | 'error', listener: (...args: unknown[]) => void): void;
+  on?(event: 'data' | 'end' | 'error' | 'close', listener: (...args: unknown[]) => void): void;
 }
 
 export interface HttpResponse {
   statusCode: number;
   setHeader(name: string, value: string): void;
+  /** DSH 的 Node webServer 允许路由保持响应打开（例如 SSE）。 */
+  write?(chunk: string | Uint8Array): boolean | void;
+  flushHeaders?(): void;
+  on?(event: 'close' | 'finish', listener: (...args: unknown[]) => void): void;
+  readonly writableEnded?: boolean;
   end(body?: string | Uint8Array): void;
 }
 
@@ -149,6 +154,8 @@ export interface LlmServiceLike {
   listModels?(
     provider: string,
   ): Promise<readonly { readonly provider?: string; readonly id: string; readonly name?: string }[]>;
+  /** Host's directory of provider routes that settings can edit. */
+  listConfigurableProviders?(): readonly LlmConfigurableProviderLike[] | Promise<readonly LlmConfigurableProviderLike[]>;
   resolveModelInfo?(
     provider: string,
     model: string,
@@ -162,6 +169,46 @@ export interface LlmServiceLike {
     readonly reasoningEffort?: ReasoningEffort;
     readonly signal?: AbortSignal;
   }): Promise<LlmCompletionResult>;
+}
+
+export interface LlmConfigurableProviderLike {
+  readonly provider: string;
+  readonly displayName?: string;
+  readonly settingsNs: string;
+  readonly settingsPath: readonly string[];
+  readonly declared?: boolean;
+  readonly defaultBaseURL?: string;
+  readonly baseURLEnv?: readonly string[];
+  readonly error?: string;
+}
+
+export interface SettingsPathOpLike {
+  readonly op: 'set' | 'unset';
+  readonly path: readonly string[];
+  readonly value?: unknown;
+}
+
+export interface SettingsNamespaceViewLike {
+  readonly ns: string;
+  readonly revision: number;
+  readonly value?: unknown;
+  readonly user?: unknown;
+  readonly base?: unknown;
+}
+
+export interface SettingsDescribeLike {
+  readonly writable: boolean;
+  readonly namespaces: readonly SettingsNamespaceViewLike[];
+}
+
+/** DSH official settings surface used by the Models page; plugins may call the host owner. */
+export interface SettingsControllerLike {
+  describe(): SettingsDescribeLike | Promise<SettingsDescribeLike>;
+  mutate(
+    ns: string,
+    ops: readonly SettingsPathOpLike[],
+    expectedRevision: number | undefined,
+  ): Promise<SettingsNamespaceViewLike>;
 }
 
 export interface UserQuestionsServiceLike {
@@ -248,6 +295,10 @@ export interface WorkingDirectoryServiceLike {
 export interface TokenMeterServiceLike {
   measure?(session: DshSessionLike): {
     readonly baseline?: { readonly usage?: LlmModelUsage };
+  } | undefined;
+  contextPressure?(session: DshSessionLike): {
+    readonly pressureTokens?: number;
+    readonly contextWindow?: number;
   } | undefined;
 }
 

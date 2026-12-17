@@ -3,15 +3,20 @@ import {
   isAuthOrSetupErrorCode,
   isPaymentOrQuotaError,
   toPlainChineseError,
+  WorkplanError,
 } from '../core/errors.js';
+import { isAbsolute, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import { asFactorId, asPlanId, asSessionId, type PlanId } from '../core/ids.js';
 import {
   SCHEMA_VERSION,
   type Capability,
   type ClarificationDecision,
   type ClarificationEntry,
+  type DeliveryDecision,
   type FoundationState,
   type ModelRef,
+  type PlanCollaborationV12,
   type PlanV12,
   type ProposedQuestion,
   type RequirementLedger,
@@ -19,7 +24,23 @@ import {
   type WorkplanConfigV12,
   type WorkplanSettingsV12,
 } from '../core/types.js';
-import { createBudgetState, emptyUsage, recordPlanUsage, type TokenDelta } from '../economy/ledger.js';
+import {
+  authorityContextOf,
+  isTerminalPlan,
+  planProtectionSuspended,
+  type DshAuthorityDecision,
+} from '../core/authority.js';
+import { DshAuthorityBridge } from './authority.js';
+import {
+  addUsage,
+  applyPlanBudgetOptions,
+  createBudgetState,
+  emptyUsage,
+  ensureWorkLimits,
+  recordPlanUsage,
+  type TokenDelta,
+} from '../economy/ledger.js';
+import { applyUserCeiling, budgetHistoryFromPlans, reconcileSmartBudget } from '../economy/smart-budget.js';
 import { recordObservedUsage } from '../economy/pricing.js';
 import { normalizeReasoningEffort } from '../economy/effort.js';
 import { appendPlanEvent } from '../core/events.js';
@@ -43,6 +64,7 @@ import {
   extractChatFollowupEntry,
   extractPendingQuestionMessage,
   filterQuestionsForAsking,
+  isTaskSupplementMessage,
   mergeClarifications,
 } from '../cognitive/clarification.js';
 import {
@@ -63,9 +85,18 @@ import {
   buildClarificationDecisionPrompt,
   parseClarificationDecision,
 } from '../cognitive/understanding.js';
-import { ChildRunner, sanitizeUnitReport } from '../runtime/child-runner.js';
+import { buildTaskCharter, sameTaskIdentity } from '../core/charter.js';
+import { ChildRunner, sanitizeUnitReport, type ActiveChildBinding } from '../runtime/child-runner.js';
 import { runDeterministicChecks } from '../verify/checks.js';
+import { acceptGapsEligibility } from '../verify/quality.js';
+import { evaluateCrossSourceLayer, mergeEvidenceLedger } from '../verify/evidence.js';
 import { auditStateLabel } from '../verify/assertions.js';
+import {
+  deriveLivePlanStatus,
+  isVerifiedDelivery,
+  type LivePlanStatus,
+  type LiveWaitInfo,
+} from '../runtime/status.js';
 import {
   resolveOptionalService,
   type AgentCreatedPayload,
@@ -79,6 +110,7 @@ import {
   type PreStepPayload,
   type SubagentRunEndInfo,
   type SubagentRunInfo,
+  type SettingsControllerLike,
   type TokenMeterServiceLike,
   type ToolResultExecLike,
   type ToolResultLike,
@@ -86,8 +118,12 @@ import {
   type WorkingDirectoryServiceLike,
 } from '../runtime/host-types.js';
 import { callLlmText } from '../runtime/llm-adapter.js';
+import {
+  ensureModelReasoningRegistration,
+  type ReasoningRegistrationOutcome,
+} from '../runtime/reasoning-discovery.js';
 import { executePlanLoop } from '../runtime/scheduler.js';
-import { WorkplanStoreV12 } from '../runtime/store.js';
+import { PlanRevisionConflictError, SETTINGS_DEFAULTS_VERSION, WorkplanStoreV12 } from '../runtime/store.js';
 
 export type ControlActionV12 =
   | 'run'
@@ -98,7 +134,23 @@ export type ControlActionV12 =
   | 'replan'
   | 'archive'
   | 'split_unit'
+  | 'disable_usd_limit'
+  | 'accept_gaps'
   | 'cleanup_stale';
+
+export interface ControlParamsV12 {
+  readonly sessionId: string;
+  readonly planId: string;
+  readonly agent: DshAgentLike;
+  readonly action: ControlActionV12;
+  readonly value?: number;
+  readonly unitId?: string;
+  readonly autoResume?: boolean;
+  /** 调用通道：主代理工具不能代替用户做“停用旧美元记录/带缺口交付”这类人为决定。 */
+  readonly via?: 'root_tool' | 'web_ui' | 'internal';
+  /** DSH 本轮取消信号；目标暂停/用户停止时，由控制入口触发的续跑也必须停。 */
+  readonly signal?: AbortSignal;
+}
 
 const COMPLEX_SIGNALS = [
   '报告',
@@ -120,10 +172,22 @@ const COMPLEX_SIGNALS = [
   '系统',
 ];
 
-function extractMessageText(msg: unknown): { readonly role: string; readonly text: string } | null {
+function extractMessageText(msg: unknown): {
+  readonly role: string;
+  readonly text: string;
+  readonly sourceKind?: string;
+} | null {
   if (!msg || typeof msg !== 'object') return null;
   const rec = msg as Record<string, unknown>;
   const role = typeof rec.role === 'string' ? rec.role : typeof rec.kind === 'string' ? rec.kind : '';
+  const source =
+    rec.source && typeof rec.source === 'object' ? (rec.source as Record<string, unknown>) : undefined;
+  const sourceKind =
+    typeof source?.kind === 'string'
+      ? source.kind
+      : typeof rec.sourceKind === 'string'
+        ? rec.sourceKind
+        : '';
   let text = '';
   if (typeof rec.content === 'string') {
     text = rec.content;
@@ -141,7 +205,43 @@ function extractMessageText(msg: unknown): { readonly role: string; readonly tex
   } else if (typeof rec.text === 'string') {
     text = rec.text;
   }
-  return text.trim() ? { role, text: text.trim() } : null;
+  const clean = text.trim();
+  return clean ? { role, text: clean, ...(sourceKind ? { sourceKind } : {}) } : null;
+}
+
+/**
+ * DSH 会把目标轮次、目标完成、计划模式切换、审批策略变化、运行上下文、技能目录等
+ * 以“role=user”的内部消息投进会话。这些不是人类用户写的任务，绝不能用来自动建工作计划。
+ * 这里按来源类型和已知控制文本双重识别，同时兼容旧记录/测试替身没有 source 的情况。
+ */
+const NON_HUMAN_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  'goal',
+  'tool-goal',
+  'plan-mode',
+  'agent-instructions',
+  'runtime-context',
+  'skill-catalog',
+  'time-context',
+  'user-approval',
+  'model-selection',
+  'repeat-tool-reminder',
+  'session-reference',
+  'system',
+]);
+
+export function isHarnessControlMessage(message: {
+  readonly role?: string;
+  readonly text: string;
+  readonly sourceKind?: string;
+}): boolean {
+  if (message.role !== undefined && message.role !== 'user' && message.role !== '') return true;
+  if (message.sourceKind && NON_HUMAN_SOURCE_KINDS.has(message.sourceKind)) return true;
+  const text = message.text.trim();
+  if (/^<(goal_round|goal_complete|system-reminder|available_skills)\b/i.test(text)) return true;
+  if (/^(The user switched this session to plan mode|The user changed the approval policy)/i.test(text)) {
+    return true;
+  }
+  return false;
 }
 
 function parseJsonOrBlocks(raw: unknown): unknown {
@@ -212,6 +312,15 @@ export function isChildAgent(agent: DshAgentLike | undefined): boolean {
 }
 
 export class WorkplanServiceV12 {
+  /** 只在制定/重排计划时读取本地历史；不调用模型、不写任何记录。 */
+  private budgetHistory() {
+    try {
+      return budgetHistoryFromPlans(this.store.listPlans(false));
+    } catch {
+      return [];
+    }
+  }
+
   readonly ctx: DshContext;
   readonly config: WorkplanConfigV12;
   readonly store: WorkplanStoreV12;
@@ -223,11 +332,20 @@ export class WorkplanServiceV12 {
   private readonly askedPluginByPlan = new Set<string>();
   private readonly subagentRunToChild = new Map<string, string>();
   private readonly webSearchWarningPlans = new Set<string>();
+  /** 仅在内存中的运行等待：{ planId, wait }，按会话存；计划落盘后不保留这些临时进度。 */
+  private readonly liveWaits = new Map<string, { readonly planId: string; readonly wait: LiveWaitInfo }>();
+  private readonly liveWaitListeners = new Set<(sessionId: string) => void>();
+  private readonly authorityBridge: DshAuthorityBridge;
+  private rootUsageHookAvailable = false;
+  private readonly rootUsageListeners = new Map<string, () => void>();
+  /** 只在内存中按会话累计根代理本轮原话，等看到工作计划工具调用后再归到该任务，杜绝把闲聊算进去。 */
+  private readonly rootTurns = new Map<string, Map<number, { marked: boolean; planId?: string; pending: TokenDelta[] }>>();
   private disposed = false;
 
   constructor(ctx: DshContext, config: WorkplanConfigV12 = {}, storeDir?: string) {
     this.ctx = ctx;
     this.config = config;
+    this.authorityBridge = new DshAuthorityBridge(ctx);
     this.store = new WorkplanStoreV12(storeDir ?? config.storeDir);
     if (typeof config.defaultBudgetTokens === 'number' || typeof config.maxConcurrency === 'number') {
       const current = this.store.loadSettings();
@@ -249,6 +367,299 @@ export class WorkplanServiceV12 {
 
   private resolveUserQuestions(): UserQuestionsServiceLike | undefined {
     return resolveOptionalService<UserQuestionsServiceLike>(this.ctx, 'userQuestions');
+  }
+
+  private authorityOf(agent: DshAgentLike): DshAuthorityDecision {
+    return this.authorityBridge.read(agent);
+  }
+
+  private liveAgentOf(sessionId: string): DshAgentLike | undefined {
+    try {
+      return this.resolveAgentsRegistry()?.get(sessionId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 当前会话的 DSH 模式快照；页面只读这一份，不自己猜模式。 */
+  authorityForSession(sessionId: string): DshAuthorityDecision | undefined {
+    const agent = this.liveAgentOf(sessionId);
+    return agent ? this.authorityOf(agent) : undefined;
+  }
+
+  /**
+   * 计算协作记录的唯一入口。只往旧计划上附加可逆说明，不改变它的主状态。
+   * 计划模式 > 目标模式；已经冻结的计划不会因为模式退出而自动复活。
+   */
+  private nextCollaboration(
+    plan: PlanV12,
+    decision: DshAuthorityDecision,
+    now: number,
+  ): PlanCollaborationV12 | undefined {
+    const current = plan.collaboration;
+    const terminal = isTerminalPlan(plan);
+    const goal = decision.goal;
+    let goalBinding = current?.goal;
+    let hold = current?.hold;
+    let protectionReleased = current?.protectionReleased === true;
+
+    if (decision.planModeEngaged) {
+      protectionReleased = true;
+      if (!terminal && hold?.kind !== 'plan-mode') {
+        hold = {
+          kind: 'plan-mode',
+          since: now,
+          message:
+            'DSH 计划模式已接管规划；旧工作计划被冻结，等计划模式结束并得到你的明确确认后才能继续。',
+        };
+      }
+    } else if (goalBinding) {
+      if (!goal || goal.id !== goalBinding.id) {
+        if (terminal) protectionReleased = true;
+        else if (hold?.kind !== 'plan-mode') {
+          hold = {
+            kind: 'goal-ended',
+            since: now,
+            message: '这份工作计划所属的 DSH 目标已结束或被替换；旧计划不会自动续跑，需要你确认。',
+          };
+        }
+      } else if (goal.objectiveFingerprint !== goalBinding.objectiveFingerprint) {
+        if (terminal) protectionReleased = true;
+        else if (hold?.kind !== 'plan-mode') {
+          hold = {
+            kind: 'goal-changed',
+            since: now,
+            message: 'DSH 目标的文字已经被修改，方向可能变了；旧计划不会自动续跑，需要你确认。',
+          };
+        }
+      } else if (goal.phase === 'complete') {
+        if (terminal) protectionReleased = true;
+        else if (hold?.kind !== 'plan-mode') {
+          hold = {
+            kind: 'goal-ended',
+            since: now,
+            message: 'DSH 目标已经标记完成；剩余步骤不会自动接着跑，需要你确认。',
+          };
+        }
+      } else if (terminal) {
+        // 目标仍在进行时，已完成计划只验收了自己这一段，不能再当成文件墙卡住后续轮次。
+        protectionReleased = true;
+      }
+    } else if (goal && terminal) {
+      protectionReleased = true;
+    }
+
+    if (goalBinding && terminal && goal && goal.phase === 'active') protectionReleased = true;
+
+    if (!goalBinding && !hold && !protectionReleased) return undefined;
+    return {
+      ...(goalBinding ? { goal: goalBinding } : {}),
+      ...(hold ? { hold } : {}),
+      ...(protectionReleased ? { protectionReleased: true } : {}),
+      updatedAt: now,
+    };
+  }
+
+  private sameCollaboration(
+    left: PlanCollaborationV12 | undefined,
+    right: PlanCollaborationV12 | undefined,
+  ): boolean {
+    const meaningful = (value?: PlanCollaborationV12) =>
+      JSON.stringify({
+        goal: value?.goal
+          ? {
+              id: value.goal.id,
+              objectiveFingerprint: value.goal.objectiveFingerprint,
+              linkedAt: value.goal.linkedAt,
+            }
+          : null,
+        hold: value?.hold
+          ? { kind: value.hold.kind, since: value.hold.since, message: value.hold.message }
+          : null,
+        protectionReleased: value?.protectionReleased === true,
+      });
+    return meaningful(left) === meaningful(right);
+  }
+
+  /**
+   * 在每次步骤边界记录 DSH 是否接管。用磁盘最新版本做 CAS，失败只提示、不打断用户，
+   * 也不会覆盖计划执行中的新进度。
+   */
+  private observeAuthority(agent: DshAgentLike, decision = this.authorityOf(agent)): void {
+    const plan = this.latestPlanForSession(agent.session.id);
+    if (!plan || plan.archived || plan.state === 'cancelled') return;
+    try {
+      const now = Date.now();
+      this.store.updatePlan(plan.id, (latest) => {
+        if (latest.archived || latest.state === 'cancelled') return null;
+        const next = this.nextCollaboration(latest, decision, now);
+        if (this.sameCollaboration(latest.collaboration, next)) return null;
+        return {
+          ...latest,
+          ...(next ? { collaboration: next } : {}),
+          updatedAt: now,
+        };
+      });
+    } catch (error) {
+      this.ctx.logger?.warn?.(
+        `dsh-workplan: 记录 DSH 协作状态失败（不改变已保存进度）：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** 新建/切入目标时绑定；只做只读观察，绝不创建或修改 DSH 目标。 */
+  private bindPlanToGoal(plan: PlanV12, agent: DshAgentLike): PlanV12 {
+    if (plan.collaboration?.goal) return plan;
+    const decision = this.authorityOf(agent);
+    const goal = decision.goal;
+    if (!goal || goal.phase !== 'active') return plan;
+    return {
+      ...plan,
+      collaboration: {
+        ...(plan.collaboration ?? {}),
+        goal: {
+          id: goal.id,
+          objectiveFingerprint: goal.objectiveFingerprint,
+          linkedAt: Date.now(),
+        },
+        updatedAt: Date.now(),
+      },
+    };
+  }
+
+  /** 目标没改、计划没被模式冻结时才能直接启动；返回的是纯阻断原因，不弹窗。 */
+  private blindRunBlock(plan: PlanV12, decision: DshAuthorityDecision): string | undefined {
+    if (!decision.executeAllowed) return decision.message || '现在是 DSH 计划模式，插件已自动让路。';
+    if (plan.collaboration?.hold) return plan.collaboration.hold.message;
+    if (decision.planModeHandoff) {
+      return 'DSH 计划评审刚刚结束，旧工作计划可能已经过期；需要你确认后才能继续。';
+    }
+    const binding = plan.collaboration?.goal;
+    if (!binding) return undefined;
+    if (!decision.goal) return '这份计划所属的 DSH 目标已经结束或被清空；需要你确认才能继续。';
+    if (decision.goal.id !== binding.id) {
+      return '这份计划绑定的 DSH 目标已经换成另一个目标；需要你确认才能继续。';
+    }
+    if (decision.goal.objectiveFingerprint !== binding.objectiveFingerprint) {
+      return 'DSH 目标的文字已经被修改；旧计划需要你确认才能继续。';
+    }
+    if (decision.goal.phase !== 'active') {
+      return `DSH 目标当前是“${
+        decision.goal.phase === 'paused' ? '已暂停' : decision.goal.phase === 'blocked' ? '受阻' : '已完成'
+      }”，插件不会绕过目标状态继续执行；请先在 DSH 里推进目标。`;
+    }
+    return undefined;
+  }
+
+  /** 询问渠道是 DSH 原生的；模型只能请求，不能替用户点“继续”。 */
+  private async askHumanToResume(agent: DshAgentLike, plan: PlanV12, reason: string): Promise<boolean> {
+    const questions = this.resolveUserQuestions();
+    if (!questions?.ask) return false;
+    try {
+      const answer = await questions.ask({
+        agent,
+        questions: [
+          {
+            id: 'wp12-resume-after-mode',
+            header: '继续旧工作计划？',
+            question:
+              `这份工作计划《${plan.title}》之前被 DSH 的模式切换暂停了。${reason} ` +
+              '要按这份旧计划继续吗？',
+            options: [
+              { label: '继续这份旧计划', description: '沿用原来的步骤与验收要求继续执行。' },
+              { label: '先不继续', description: '保持暂停，不删除已有进度。' },
+            ],
+          },
+        ],
+      });
+      const item = answer.answers.find((entry) => entry.id === 'wp12-resume-after-mode');
+      return item?.selected.length === 1 && item.selected[0] === '继续这份旧计划';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 用户确认后解除冻结。只在当前确实不再处于计划模式时生效；
+   * 目标在此期间又变了会重新评估，绝不复用过期授权。
+   */
+  private confirmAndReleaseHold(agent: DshAgentLike, planId: string): boolean {
+    const decision = this.authorityOf(agent);
+    if (decision.planModeActive) return false;
+    const now = Date.now();
+    let released = false;
+    try {
+      this.store.updatePlan(planId, (latest) => {
+        if (latest.archived || latest.state === 'cancelled' || isTerminalPlan(latest)) return null;
+        const current = latest.collaboration;
+        const goal = decision.goal;
+        const goalBinding =
+          goal && goal.phase === 'active'
+            ? {
+                id: goal.id,
+                objectiveFingerprint: goal.objectiveFingerprint,
+                linkedAt: current?.goal?.id === goal.id ? current?.goal?.linkedAt ?? now : now,
+              }
+            : undefined;
+        // 人刚确认要继续，就把旧冻结撤掉并恢复默认封条；目标后续完成/更换时再重新评估。
+        const next: PlanCollaborationV12 = {
+          ...(goalBinding ? { goal: goalBinding } : {}),
+          updatedAt: now,
+        };
+        released = true;
+        return { ...latest, collaboration: next, updatedAt: now };
+      });
+      this.observeAuthority(agent);
+    } catch (error) {
+      this.ctx.logger?.warn?.(
+        `dsh-workplan: 解除外部冻结失败，继续保留暂停：${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+    return released;
+  }
+
+  /** 自动规划和手动建计划都先问这一句：现在是 DSH 计划模式吗？ */
+  planCreationBlock(agent: DshAgentLike): string | undefined {
+    const decision = this.authorityOf(agent);
+    return decision.autoPlanAllowed
+      ? undefined
+      : decision.message || '现在是 DSH 计划模式，插件不在此时创建工作计划。';
+  }
+
+  /**
+   * 所有会执行、续跑或重新规划工作计划的入口，在动手前统一调用。
+   * 返回 undefined 表示可以动手；返回字符串是给人和模型看的大白话原因。
+   */
+  async authorizeExecution(
+    agent: DshAgentLike,
+    planId: string | undefined,
+    via: 'root_tool' | 'web_ui' | 'internal',
+  ): Promise<string | undefined> {
+    const decision = this.authorityOf(agent);
+    if (!decision.executeAllowed) return decision.message || '现在是 DSH 计划模式，插件已自动让路。';
+    const plan = planId ? this.store.loadPlan(planId) : this.latestPlanForSession(agent.session.id);
+    if (!plan) return undefined;
+    if (plan.archived || isTerminalPlan(plan)) return undefined;
+    const block = this.blindRunBlock(plan, decision);
+    if (!block) return undefined;
+    // DSH 目标处于暂停/受阻/完成时，不弹确认框绕过目标状态。
+    if (decision.goal && decision.goal.phase !== 'active') return block;
+
+    if (via === 'web_ui') {
+      // 用户自己点了界面上的继续按钮，这本身就是人工确认。
+      const released = this.confirmAndReleaseHold(agent, plan.id);
+      return released ? undefined : block;
+    }
+
+    const accepted = await this.askHumanToResume(agent, plan, block);
+    if (!accepted) {
+      return '没有收到你的明确确认，旧工作计划继续暂停，已有进度没有丢失。';
+    }
+    const released = this.confirmAndReleaseHold(agent, plan.id);
+    if (!released) return '确认时 DSH 模式或目标又发生了变化，本次没有启动；请看清最新状态后再决定。';
+    const recheck = this.blindRunBlock(this.store.loadPlan(plan.id) ?? plan, this.authorityOf(agent));
+    return recheck;
   }
 
   private resolveCwd(agent: DshAgentLike): string {
@@ -275,6 +686,20 @@ export class WorkplanServiceV12 {
 
   updateSettings(patch: Partial<WorkplanSettingsV12>): WorkplanSettingsV12 {
     const prev = this.store.loadSettings();
+    const prevWallet = prev.walletGuard ?? { enabled: false };
+    const patchWallet = patch.walletGuard;
+    const walletLimitRaw = patchWallet?.limitUsd;
+    const walletLimit =
+      typeof walletLimitRaw === 'number' && Number.isFinite(walletLimitRaw) && walletLimitRaw >= 0.01
+        ? Math.round(walletLimitRaw * 100) / 100
+        : prevWallet.limitUsd;
+    const walletEnabled = patchWallet
+      ? patchWallet.enabled === true && walletLimit !== undefined
+      : prevWallet.enabled === true && prevWallet.limitUsd !== undefined;
+    const walletGuard = {
+      enabled: walletEnabled,
+      ...(walletLimit !== undefined ? { limitUsd: walletLimit } : {}),
+    };
     const nextUsdLimit =
       typeof patch.usdLimitPerTask === 'number' &&
       Number.isFinite(patch.usdLimitPerTask) &&
@@ -283,6 +708,7 @@ export class WorkplanServiceV12 {
         : prev.usdLimitPerTask;
     const next: WorkplanSettingsV12 = {
       schemaVersion: prev.schemaVersion,
+      defaultsVersion: SETTINGS_DEFAULTS_VERSION,
       defaultBudgetTokens:
         typeof patch.defaultBudgetTokens === 'number' &&
         Number.isFinite(patch.defaultBudgetTokens) &&
@@ -305,6 +731,25 @@ export class WorkplanServiceV12 {
         patch.effortPolicy === 'quality_first'
           ? patch.effortPolicy
           : (prev.effortPolicy ?? 'balanced'),
+      auditReviewMode:
+        patch.auditReviewMode === 'always'
+          ? 'always'
+          : patch.auditReviewMode === 'smart'
+            ? 'smart'
+            : (prev.auditReviewMode ?? 'smart'),
+      reasoningAutoRegister:
+        typeof patch.reasoningAutoRegister === 'boolean'
+          ? patch.reasoningAutoRegister
+          : (prev.reasoningAutoRegister ?? true),
+      milestoneMode:
+        patch.milestoneMode === 'auto' || patch.milestoneMode === 'off'
+          ? patch.milestoneMode
+          : (prev.milestoneMode ?? 'auto'),
+      autoBudgetMode:
+        patch.autoBudgetMode === 'smart' || patch.autoBudgetMode === 'milestone' || patch.autoBudgetMode === 'fixed'
+          ? patch.autoBudgetMode
+          : (prev.autoBudgetMode ?? 'smart'),
+      walletGuard,
       sidekick: patch.sidekick
         ? {
             enabled: Boolean(patch.sidekick.enabled),
@@ -364,10 +809,196 @@ export class WorkplanServiceV12 {
     return { provider: 'default', model: 'default' };
   }
 
+  /**
+   * 只为当前模型补齐 DSH 路由里缺失的、提供方明确支持的推理档位。
+   * 通过 DSH 官方设置接口写入，不碰 DSH 内核、不覆盖用户已有声明；任何失败都只降级，不阻断计划。
+   */
+  private async ensureModelReasoning(
+    provider: string,
+    model: string,
+  ): Promise<ReasoningRegistrationOutcome | undefined> {
+    if (!provider || !model || provider === 'default' || model === 'default') return undefined;
+    try {
+      return await ensureModelReasoningRegistration({
+        llm: this.ctx.llm,
+        settings: resolveOptionalService<SettingsControllerLike>(this.ctx, 'settingsController'),
+        provider,
+        model,
+        enabled: this.getSettings().reasoningAutoRegister !== false,
+        ...(this.ctx.logger !== undefined ? { logger: this.ctx.logger } : {}),
+      });
+    } catch (error) {
+      this.ctx.logger?.warn?.(
+        `dsh-workplan: 推理档位自动登记跳过（${provider}/${model}）：${error instanceof Error ? error.message : String(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /** 诊断工具入口：检查当前 Agent 所用模型的推理档位，并在允许时通过 DSH 官方设置接口补齐。 */
+  async refreshModelReasoningForAgent(agent: DshAgentLike): Promise<{
+    readonly provider: string;
+    readonly model: string;
+    readonly result?: ReasoningRegistrationOutcome;
+  }> {
+    const primary = this.primaryModelOf(agent);
+    const result = await this.ensureModelReasoning(primary.provider, primary.model);
+    return {
+      provider: primary.provider,
+      model: primary.model,
+      ...(result !== undefined ? { result } : {}),
+    };
+  }
+
   /** 查找当前会话最新的未归档工作计划。 */
   latestPlanForSession(sessionId: string): PlanV12 | null {
     const all = this.store.listPlans(false).filter((p) => p.sessionId === sessionId);
     return all[0] ?? null;
+  }
+
+  /** 读取 DSH 自己测到的当前对话上下文压力（拿不到就留空，不猜）。 */
+  private contextPressureOf(plan: PlanV12): { pressureTokens?: number; contextWindow?: number } | undefined {
+    try {
+      const meter = resolveOptionalService<TokenMeterServiceLike>(this.ctx, 'tokenMeter');
+      if (!meter?.contextPressure) return undefined;
+      const session = this.resolveAgentsRegistry()?.get(plan.sessionId)?.session ?? { id: plan.sessionId };
+      const pressure = meter.contextPressure(session);
+      if (!pressure) return undefined;
+      const out: { pressureTokens?: number; contextWindow?: number } = {};
+      if (
+        typeof pressure.pressureTokens === 'number' &&
+        Number.isFinite(pressure.pressureTokens) &&
+        pressure.pressureTokens >= 0
+      ) {
+        out.pressureTokens = pressure.pressureTokens;
+      }
+      if (typeof pressure.contextWindow === 'number' && Number.isFinite(pressure.contextWindow) && pressure.contextWindow > 0) {
+        out.contextWindow = pressure.contextWindow;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 订阅“等什么”的实时变化；SSE 只在等待内容改变时推当前会话的新快照。 */
+  onLiveWaitChange(listener: (sessionId: string) => void): () => void {
+    this.liveWaitListeners.add(listener);
+    return () => this.liveWaitListeners.delete(listener);
+  }
+
+  /** 调度器每进入/离开一个等待点时回报；只影响内存状态，不写计划文件、不涨修订号。 */
+  reportLiveWait(planId: string, sessionId: string, wait: LiveWaitInfo | null): void {
+    const current = this.liveWaits.get(sessionId);
+    if (wait) {
+      this.liveWaits.set(sessionId, { planId, wait });
+    } else if (current?.planId === planId) {
+      this.liveWaits.delete(sessionId);
+    } else {
+      return;
+    }
+    for (const listener of this.liveWaitListeners) {
+      try {
+        listener(sessionId);
+      } catch {
+        // 一个订阅方坏了不能影响计划执行或其它订阅方。
+      }
+    }
+  }
+
+  /** 宿主是否成功接上官方会话事件；没接上就如实标为未统计。 */
+  noteRootUsageHook(available: boolean): void {
+    this.rootUsageHookAvailable = available;
+  }
+
+  /**
+   * 只处理当前计划所属根会话的事件：有工作计划工具调用的轮次，才把该轮根代理真实用量记入该计划；
+   * 一轮结束时清空缓冲，子任务会话天然被 sessionId 过滤，不会重复计费。
+   */
+  onRootSessionEvent(sessionId: string, rawEvent: unknown): void {
+    if (!sessionId || !rawEvent || typeof rawEvent !== 'object') return;
+    const event = rawEvent as { type?: unknown; data?: Record<string, unknown> };
+    if (typeof event.type !== 'string' || !event.data || typeof event.data.turn !== 'number') return;
+    const turn = event.data.turn;
+    let turns = this.rootTurns.get(sessionId);
+    if (!turns) {
+      turns = new Map();
+      this.rootTurns.set(sessionId, turns);
+    }
+    if (event.type === 'assistant/message') {
+      const usage = event.data.usage as { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } | undefined;
+      if (!usage) return;
+      const delta = usageToDelta(usage, 1);
+      if (!delta) return;
+      let state = turns.get(turn);
+      if (!state) {
+        state = { marked: false, pending: [] };
+        turns.set(turn, state);
+      }
+      // 先放在本轮缓冲里；调用工具的这句话可能发生在建计划之前，等计划存在或本轮结束再归属。
+      state.pending.push(delta);
+      if (state.marked && this.latestPlanForSession(sessionId)) {
+        const pending = state.pending;
+        state.pending = [];
+        this.recordRootUsage(sessionId, state.planId, pending);
+      }
+      return;
+    }
+    if (event.type === 'tool/call') {
+      const name = typeof event.data.name === 'string' ? event.data.name : '';
+      if (!name.startsWith('dsh_workplan_')) return;
+      let state = turns.get(turn);
+      if (!state) {
+        state = { marked: false, pending: [] };
+        turns.set(turn, state);
+      }
+      if (!state.marked) state.marked = true;
+      return;
+    }
+    if (event.type === 'turn/end') {
+      const state = turns.get(turn);
+      if (state?.marked && state.pending.length > 0) {
+        this.recordRootUsage(sessionId, state.planId, state.pending);
+      }
+      turns.delete(turn);
+      if (turns.size === 0) this.rootTurns.delete(sessionId);
+    }
+  }
+
+  private recordRootUsage(sessionId: string, _planId: string | undefined, deltas: readonly TokenDelta[]): void {
+    // 以记录时的最新计划为准：调用工具的这句话发生在建计划之前，等工具结果回来才知道要记给哪份计划。
+    const id = this.latestPlanForSession(sessionId)?.id;
+    if (!id) return;
+    for (const delta of deltas) {
+      this.store.updatePlan(id, (latest) => {
+        if (latest.sessionId !== sessionId || latest.archived) return null;
+        const next = recordPlanUsage(latest, delta);
+        return {
+          ...next,
+          rootUsage: addUsage(latest.rootUsage ?? emptyUsage(), {
+            requests: delta.requests ?? 1,
+            ...(delta.inputTokens !== undefined ? { inputTokens: delta.inputTokens } : {}),
+            ...(delta.outputTokens !== undefined ? { outputTokens: delta.outputTokens } : {}),
+            ...(delta.cacheReadTokens !== undefined ? { cacheReadTokens: delta.cacheReadTokens } : {}),
+            ...(delta.cacheWriteTokens !== undefined ? { cacheWriteTokens: delta.cacheWriteTokens } : {}),
+          }),
+          rootUsageStatus: 'observed' as const,
+        };
+      });
+    }
+  }
+
+  /** 单一权威状态快照：工具、主面板和会话底部条都读这一份派生结果。 */
+  liveStatus(plan: PlanV12): LivePlanStatus {
+    const entry = this.liveWaits.get(plan.sessionId);
+    const wait = entry?.planId === plan.id ? entry.wait : undefined;
+    return deriveLivePlanStatus(plan, this.contextPressureOf(plan), Date.now(), wait);
+  }
+
+  liveStatusForSession(sessionId: string): { readonly plan: PlanV12; readonly status: LivePlanStatus } | null {
+    const plan = this.latestPlanForSession(sessionId);
+    if (!plan) return null;
+    return { plan, status: this.liveStatus(plan) };
   }
 
   detail(planId: string): (PlanV12 & { readonly sessionOnline: boolean }) | null {
@@ -394,9 +1025,31 @@ export class WorkplanServiceV12 {
   notice(sessionId: string): string {
     if (!sessionId) return '';
     const plan = this.latestPlanForSession(sessionId);
-    if (!plan) return '';
+    const agent = this.liveAgentOf(sessionId);
+    const decision = agent ? this.authorityOf(agent) : undefined;
+
+    if (decision && !decision.executeAllowed) {
+      const frozen = plan && !isTerminalPlan(plan) ? '旧工作计划已冻结，不会自己运行。' : '';
+      return `【dsh-workplan】${decision.headline}。${decision.message}${frozen}`;
+    }
+    if (!plan) {
+      return decision?.message
+        ? `【dsh-workplan】${decision.headline}。${decision.message}`
+        : '';
+    }
+    if (plan.collaboration?.hold) {
+      return (
+        `【dsh-workplan】${decision?.headline ?? 'DSH 路线发生变化'}。` +
+        `${plan.collaboration.hold.message} 当前计划《${plan.title}》不会被自动执行；只有你明确确认后才会继续。`
+      );
+    }
+    if (decision?.planModeHandoff) {
+      return `【dsh-workplan】${decision.message}`;
+    }
+
     const done = plan.units.filter((u) => u.state === 'done').length;
     const total = plan.units.length;
+    const goalManaged = Boolean(decision?.goalPresent);
     const askFirstPending =
       (plan.state === 'ready' || plan.state === 'awaiting_clarification') &&
       requiresUserClarificationFirst(plan.ledger) &&
@@ -404,25 +1057,47 @@ export class WorkplanServiceV12 {
     const stateLabel = askFirstPending
       ? '用户要求先问清楚再开始：请先调用 ask_user_question 一次性问清关键问题；用户回答后插件会自动无损融合，再调用一次 dsh_workplan_run 开始执行'
       : plan.state === 'ready'
-        ? '已按融合需求与全维度要素拆解就绪，请调用 dsh_workplan_run 开始执行并等待交付'
+        ? goalManaged
+          ? '已按融合需求与全维度要素拆解就绪；只有在当前 DSH 目标轮次确实需要时才调用一次 dsh_workplan_run，这段计划完成不代表目标完成'
+          : '已按融合需求与全维度要素拆解就绪，请调用 dsh_workplan_run 开始执行并等待交付'
         : plan.state === 'awaiting_clarification'
           ? '等待用户回答补充问题后即可自动融合开工'
           : plan.state === 'running'
             ? `正在推进中（已完成 ${done}/${total} 步）`
             : plan.state === 'paused_budget'
-              ? '已到达安全花费上限并暂停，请提醒用户确认预算'
+              ? '已达到 token 工作额度并暂停，请提醒用户确认是否加工作额度或缩小范围'
               : plan.state === 'done'
-                ? `步骤已完成，终审状态：${auditStateLabel(plan.criticReport?.auditState)}；请依据返回摘要如实汇报（若为“仅结构核对”或“未验证”必须说明）并调用 present 展示成品文件，切勿再全文 read 大型成品文件`
+                ? goalManaged
+                  ? `当前这一段步骤已完成，终审状态：${auditStateLabel(plan.criticReport?.auditState)}；请如实说明这只是目标中的当前一段，不要替 DSH 宣布整个目标完成，也不要再全文 read 大型成品文件`
+                  : `步骤已完成，终审状态：${auditStateLabel(plan.criticReport?.auditState)}；请依据返回摘要如实汇报（若为“仅结构核对”或“未验证”必须说明）并调用 present 展示成品文件，切勿再全文 read 大型成品文件`
                 : plan.state === 'blocked'
                   ? '有步骤受阻，等待查看或重试'
                   : '已暂停';
-    return `【工作计划 ${plan.id}】${plan.title}｜状态：${stateLabel}（${done}/${total} 步，已用 ${plan.usage.billedTokens} 额度 / 上限 ${plan.budget.limitTokens}）。`;
+    return (
+      `【工作计划 ${plan.id}】${plan.title}｜状态：${stateLabel}（${done}/${total} 步，已用 ${plan.usage.billedTokens} 额度 / 上限 ${plan.budget.limitTokens}）。` +
+      (goalManaged && decision?.message ? ` ${decision.message}` : '')
+    );
   }
 
   onAgentCreated(payload: AgentCreatedPayload): void {
     const agent = payload.agent;
     const hostTools = this.availableHostToolNames(agent);
     const isManagedChild = this.childRunner.onAgentCreated(agent, hostTools);
+    if (!isManagedChild && !isChildAgent(agent) && agent.ctx && typeof agent.ctx.on === 'function') {
+      try {
+        this.rootUsageListeners.get(agent.id)?.();
+        const dispose = agent.ctx.on('session/event', (session: unknown, event: unknown) => {
+          const id = session && typeof session === 'object' && typeof (session as { id?: unknown }).id === 'string'
+            ? (session as { id: string }).id
+            : agent.session?.id;
+          if (id) this.onRootSessionEvent(id, event);
+        });
+        if (typeof dispose === 'function') this.rootUsageListeners.set(agent.id, dispose);
+        this.noteRootUsageHook(typeof dispose === 'function');
+      } catch {
+        this.noteRootUsageHook(false);
+      }
+    }
     if (!isManagedChild && !isChildAgent(agent) && typeof agent.ctx?.tools?.restrict === 'function') {
       try {
         agent.ctx.tools.restrict({ deny: ['dsh_workplan_report'] });
@@ -434,6 +1109,11 @@ export class WorkplanServiceV12 {
 
   onAgentDisposed(payload: AgentDisposedPayload): void {
     const id = payload.agent.id;
+    const disposeRootUsage = this.rootUsageListeners.get(id);
+    if (disposeRootUsage) {
+      try { disposeRootUsage(); } catch { /* 监听释放不能拖垮暂停保存 */ }
+      this.rootUsageListeners.delete(id);
+    }
     // DSH 在子代理回合结束后会进入空闲休眠触发 agent/disposed；
     // 此时只释放瞬时内存句柄，绝不注销工牌绑定，保证热唤醒后能继续交卷！
     if (this.childRunner.getBinding(id)) {
@@ -455,11 +1135,24 @@ export class WorkplanServiceV12 {
     const delta = this.childRunner.measureIncrementalUsage(this.ctx, childId, info.usage);
     if (!delta) return;
     recordObservedUsage(binding.model, delta);
-
-    const plan = this.store.loadPlan(binding.planId);
-    if (!plan) return;
-    const updated = recordPlanUsage(plan, delta, binding.unitId);
-    this.store.savePlan(updated);
+    // 统一走 CAS 更新：不再绕过计划修订号直接覆盖。这样即使界面/调度同时保存，
+    // 本次增量用量也会落在最新计划上，而不是被旧快照盖掉。
+    const persistUsage = (remainingRetries: number): void => {
+      try {
+        this.store.updatePlan(binding.planId, (latest) => recordPlanUsage(latest, delta, binding.unitId));
+      } catch (error) {
+        if (remainingRetries > 0) {
+          // 极端并发写盘冲突时稍后把同一笔增量补写到最新版本；子会话的用量水位已前进，
+          // 这里只能补写原增量，不能再重复计量。
+          setTimeout(() => persistUsage(remainingRetries - 1), 800);
+          return;
+        }
+        this.ctx.logger?.warn?.(
+          `dsh-workplan: 子代理用量入账失败（重试后仍冲突，已保留原进度，不静默覆盖新状态）: ${String(error)}`,
+        );
+      }
+    };
+    persistUsage(2);
   }
 
   /**
@@ -555,18 +1248,43 @@ export class WorkplanServiceV12 {
         answeredDecision,
       );
       this.store.savePlan(regenerated);
-    } else if (existingPlan && existingPlan.state === 'blocked') {
-      this.store.savePlan(
-        this.attachClarificationDecision(
-          appendPlanEvent(
-            { ...existingPlan, ledger: merged },
-            'clarified',
-            `已将用户新回答无损记录进需求总账（第 ${merged.revision} 版）`,
-            { operator: 'user-answer' },
-          ),
-          answeredDecision,
-        ),
-      );
+    } else if (
+      existingPlan &&
+      existingPlan.state !== 'done' &&
+      existingPlan.state !== 'done_with_gaps' &&
+      existingPlan.state !== 'cancelled'
+    ) {
+      // 执行中/暂停/受阻时收到新回答或补充：不能再静默丢弃。
+      // 用 CAS 把新需求合并进最新计划总账；尚未开始的步骤与终审会按新要求执行，已完成的步骤保留。
+      try {
+        let latestMerged = merged;
+        this.store.updatePlan(existingPlan.id, (latest) => {
+          if (
+            latest.archived ||
+            latest.state === 'done' ||
+            latest.state === 'done_with_gaps' ||
+            latest.state === 'cancelled'
+          ) {
+            return null;
+          }
+          latestMerged = mergeClarifications(latest.ledger, entries);
+          this.sessionLedgers.set(sessionId, latestMerged);
+          return this.attachClarificationDecision(
+            appendPlanEvent(
+              { ...latest, ledger: latestMerged, charter: buildTaskCharter(latestMerged) },
+              'clarified',
+              `已将用户新的补充无损记录进需求总账（第 ${latestMerged.revision} 版）；尚未开始的步骤与终审会按新要求执行，已完成步骤保留`,
+              { operator: 'user-answer', reason: '计划执行中/暂停/受阻时收到用户补充' },
+            ),
+            answeredDecision,
+          );
+        });
+        this.sessionLedgers.set(sessionId, latestMerged);
+      } catch (error) {
+        this.ctx.logger?.warn?.(
+          `dsh-workplan: 暂停/执行中的计划未能把用户补充写入文件，已先保存在内存并保留现场，请在恢复前重试: ${String(error)}`,
+        );
+      }
     }
     return merged;
   }
@@ -580,6 +1298,7 @@ export class WorkplanServiceV12 {
           ...existing,
           state: 'ready',
           ledger: mergedLedger,
+          charter: buildTaskCharter(mergedLedger),
           compiledLedgerRevision: 0,
           pendingQuestions: [],
         },
@@ -605,6 +1324,7 @@ export class WorkplanServiceV12 {
           ...existing,
           state: existing.state === 'awaiting_clarification' ? 'ready' : existing.state,
           ledger: nextLedger,
+          charter: buildTaskCharter(nextLedger),
           compiledLedgerRevision: existing.compiledLedgerRevision ?? 0,
           pendingQuestions: [],
         },
@@ -628,6 +1348,7 @@ export class WorkplanServiceV12 {
       availableCapabilities: existing.availableCapabilities,
       settings,
       title: existing.title,
+      budgetHistory: this.budgetHistory(),
     });
     return appendPlanEvent(
       {
@@ -656,12 +1377,16 @@ export class WorkplanServiceV12 {
     const settings = this.getSettings();
     const hostTools = this.availableHostToolNames(params.agent);
     const availableCapabilities = detectAvailableCapabilities(hostTools);
+    const primary = this.primaryModelOf(params.agent);
     const ledger = createLedger(params.taskText);
     this.sessionLedgers.set(sessionId, ledger);
     const title = ledger.originalTask.replace(/\s+/g, ' ').trim().slice(0, 44) || '待澄清复杂任务';
     const foundationSettings = normalizeFoundationSettings(settings.foundation);
+    const reasoning = await this.ensureModelReasoning(primary.provider, primary.model);
     const userPolicy = foundationSettings.userModelPolicy
-      ? await resolveUserModelPolicy(params.agent, this.ctx.llm)
+      ? await resolveUserModelPolicy(params.agent, this.ctx.llm, {
+          ...(reasoning?.defaultEffort !== undefined ? { providerDefaultEffort: reasoning.defaultEffort } : {}),
+        })
       : undefined;
     const planId = asPlanId(`wp12-${now.toString(36).slice(-6)}`);
     const foundation = createFoundationState({
@@ -684,12 +1409,13 @@ export class WorkplanServiceV12 {
       decompositionRationale: '你要求先问清楚再动手，插件已省下提前规划额度；等你回答完问题再一次性深度拆解。',
       availableCapabilities,
       ledger,
+      charter: buildTaskCharter(ledger),
       compiledLedgerRevision: 0,
       factors: [],
       contract: { sharedFiles: [], namingRules: [] },
       blackboard: [],
       units: [],
-      budget: createBudgetState(settings.defaultBudgetTokens, settings.usdLimitPerTask),
+      budget: createBudgetState(settings.defaultBudgetTokens),
       usage: emptyUsage(),
       pendingQuestions: [],
       events: [
@@ -723,8 +1449,9 @@ export class WorkplanServiceV12 {
       updatedAt: now,
       archived: false,
     };
-    this.store.savePlan(placeholder);
-    return placeholder;
+    const bound = this.bindPlanToGoal(placeholder, params.agent);
+    this.store.savePlan(bound);
+    return bound;
   }
 
   /**
@@ -734,15 +1461,33 @@ export class WorkplanServiceV12 {
    * 3. 严格防毒害：若首次规划因 401/鉴权或网络报错失败，绝不写入残废计划，也不把消息标为已处理！
    */
   async onPreStep(payload: PreStepPayload, next: () => Promise<PreStepDecision>): Promise<PreStepDecision> {
-    if (this.disposed || isChildAgent(payload.agent)) {
+    if (this.disposed) {
+      return next();
+    }
+    if (isChildAgent(payload.agent)) {
+      try {
+        // 每个子任务步骤开始前再核一次工具门禁：DSH 的联网工具可能在子代理创建之后才就绪，
+        // 这里把父代理真实可继承的新工具补进白名单；已经是正确白名单时不做任何改动。
+        this.childRunner.refreshChildToolGate(payload.agent, this.ctx);
+      } catch {
+        // 兼容没有工具注册表的老宿主/测试替身；刷新失败不阻断正在执行的步骤。
+      }
       return next();
     }
 
     const sessionId = payload.agent.session.id;
+    // 每次步骤边界先看一眼 DSH：计划模式和目标的权威高于插件自己的自动规划。
+    const decision = this.authorityOf(payload.agent);
+    this.observeAuthority(payload.agent, decision);
     const messages = payload.messages ?? payload.agent.session.messages ?? [];
     const userMessages = messages
       .map(extractMessageText)
-      .filter((m): m is { role: string; text: string } => m !== null && (m.role === 'user' || m.role === ''));
+      .filter(
+        (m): m is { role: string; text: string; sourceKind?: string } =>
+          m !== null &&
+          (m.role === 'user' || m.role === '') &&
+          !isHarnessControlMessage(m),
+      );
 
     const latestUser = userMessages[userMessages.length - 1];
     if (latestUser) {
@@ -752,27 +1497,68 @@ export class WorkplanServiceV12 {
         return next();
       }
 
+      if (!decision.autoPlanAllowed) {
+        // 计划模式的任务文字不能被插件当成自己的新任务；这里不标记已读，只让 DSH 自己处理。
+        return next();
+      }
+
       const dedupKey = `${sessionId}:${userMessages.length}:${latestUser.text.slice(0, 80)}`;
       if (!this.handledInputs.has(dedupKey)) {
         const activePlan = this.latestPlanForSession(sessionId);
+        const terminalPlan =
+          activePlan && (activePlan.state === 'done' || activePlan.state === 'done_with_gaps' || activePlan.state === 'cancelled');
         if (
           activePlan &&
+          !terminalPlan &&
           (activePlan.state === 'draft' ||
             activePlan.state === 'ready' ||
             activePlan.state === 'awaiting_clarification') &&
           activePlan.ledger.originalTask !== latestUser.text
         ) {
-          const followup = extractChatFollowupEntry(latestUser.text, String(userMessages.length));
-          if (followup) {
-            this.ingestClarifications(sessionId, [followup]);
-            this.handledInputs.add(dedupKey);
+          const waitingForAnswer =
+            activePlan.state === 'awaiting_clarification' || activePlan.pendingQuestions.length > 0;
+          // 仅等待回答/明确补充任务要求时吸收聊天内容；'继续'、'先压缩再继续'、
+          // '重启完成' 等过程指令绝不能改写任务合同。
+          if (waitingForAnswer || isTaskSupplementMessage(latestUser.text)) {
+            const followup = extractChatFollowupEntry(latestUser.text, String(userMessages.length));
+            if (followup) {
+              this.ingestClarifications(sessionId, [followup]);
+              this.handledInputs.add(dedupKey);
+            }
           }
           return next();
         }
 
-        if (!activePlan && isComplexTaskText(latestUser.text, this.config.minComplexityScore ?? 2)) {
+        // 计划处于执行中/暂停/受阻时，用户发来的真实补充不能再被静默丢掉。
+        // 先无损记进需求总账；尚未开始的步骤与终审会按新要求执行，已完成的步骤保留。
+        if (
+          activePlan &&
+          !terminalPlan &&
+          activePlan.ledger.originalTask !== latestUser.text &&
+          (activePlan.state === 'running' ||
+            activePlan.state === 'paused_user' ||
+            activePlan.state === 'paused_budget' ||
+            activePlan.state === 'blocked')
+        ) {
+          const waitingForAnswer = activePlan.pendingQuestions.length > 0;
+          if (waitingForAnswer || isTaskSupplementMessage(latestUser.text)) {
+            const followup = extractChatFollowupEntry(latestUser.text, String(userMessages.length));
+            if (followup) {
+              this.ingestClarifications(sessionId, [followup]);
+              this.handledInputs.add(dedupKey);
+            }
+          }
+          return next();
+        }
+
+        if ((!activePlan || terminalPlan) && isComplexTaskText(latestUser.text, this.config.minComplexityScore ?? 2)) {
           const previewLedger = createLedger(latestUser.text);
-          const hasStoredClarifications = (this.sessionLedgers.get(sessionId)?.entries.length ?? 0) > 0;
+          const storedClarifications = this.sessionLedgers.get(sessionId);
+          const hasStoredClarifications = Boolean(
+            storedClarifications &&
+              storedClarifications.entries.length > 0 &&
+              sameTaskIdentity(storedClarifications.originalTask, latestUser.text),
+          );
           if (requiresUserClarificationFirst(previewLedger) && !hasStoredClarifications) {
             await this.createClarificationPlaceholderPlan({
               agent: payload.agent,
@@ -818,8 +1604,11 @@ export class WorkplanServiceV12 {
     const availableCapabilities: Capability[] = detectAvailableCapabilities(hostTools);
     const primary = this.primaryModelOf(params.agent);
     const foundationSettings = normalizeFoundationSettings(settings.foundation);
+    const reasoning = await this.ensureModelReasoning(primary.provider, primary.model);
     const userPolicy = foundationSettings.userModelPolicy
-      ? await resolveUserModelPolicy(params.agent, this.ctx.llm)
+      ? await resolveUserModelPolicy(params.agent, this.ctx.llm, {
+          ...(reasoning?.defaultEffort !== undefined ? { providerDefaultEffort: reasoning.defaultEffort } : {}),
+        })
       : undefined;
     const catalogSnapshot = await captureCatalogSnapshot(this.ctx.llm, {
       provider: primary.provider,
@@ -829,10 +1618,22 @@ export class WorkplanServiceV12 {
       ? normalizeReasoningEffort(userPolicy.mainEffort, 'medium')
       : 'medium';
 
-    const existingLedger = this.sessionLedgers.get(sessionId);
+    const storedLedger = this.sessionLedgers.get(sessionId);
+    // 上一题的题干与回答不能变成下一题的默认标准。只有同一道题（或还没填入题干的占位）才继承。
+    const existingLedger =
+      storedLedger && (storedLedger.originalTask === '' || sameTaskIdentity(storedLedger.originalTask, params.taskText))
+        ? storedLedger
+        : undefined;
+    if (!existingLedger) this.sessionLedgers.delete(sessionId);
     const sessionLatest = this.latestPlanForSession(sessionId);
+    const explicitExisting = params.existingPlan && sameTaskIdentity(params.existingPlan.ledger.originalTask, params.taskText)
+      ? params.existingPlan
+      : undefined;
     const targetExistingPlan =
-      params.existingPlan ?? (sessionLatest && sessionLatest.units.length === 0 ? sessionLatest : undefined);
+      explicitExisting ??
+      (sessionLatest && sessionLatest.units.length === 0 && sameTaskIdentity(sessionLatest.ledger.originalTask, params.taskText)
+        ? sessionLatest
+        : undefined);
     const baseLedger =
       existingLedger && existingLedger.originalTask.length > 0
         ? existingLedger
@@ -1052,6 +1853,7 @@ export class WorkplanServiceV12 {
       availableCapabilities,
       settings,
       ...(title ? { title } : {}),
+      budgetHistory: this.budgetHistory(),
     });
 
     const existingFoundation = targetExistingPlan?.foundation;
@@ -1096,8 +1898,19 @@ export class WorkplanServiceV12 {
           {
             ...compiledPlan,
             ...(isolateCwd ? { cwd: isolateCwd } : {}),
-            budget: targetExistingPlan.budget,
+            // 0 步骤占位草稿升级为新任务时，使用刚算好的智能额度；已有步骤的旧计划保留原规则，不偷偷切换。
+            budget: targetExistingPlan
+              ? targetExistingPlan.units.length > 0
+                ? applyPlanBudgetOptions(targetExistingPlan.budget, compiledPlan.units.length, settings)
+                : compiledPlan.budget
+              : compiledPlan.budget,
             usage: targetExistingPlan.usage,
+            ...(targetExistingPlan.rootUsage
+              ? { rootUsage: targetExistingPlan.rootUsage, rootUsageStatus: targetExistingPlan.rootUsageStatus ?? 'unavailable' }
+              : {
+                  rootUsage: emptyUsage(),
+                  rootUsageStatus: this.rootUsageHookAvailable ? 'observed' as const : 'unavailable' as const,
+                }),
             events: targetExistingPlan.events,
             createdAt: targetExistingPlan.createdAt,
             foundation,
@@ -1109,6 +1922,8 @@ export class WorkplanServiceV12 {
       : {
           ...compiledPlan,
           ...(isolateCwd ? { cwd: isolateCwd } : {}),
+          rootUsage: emptyUsage(),
+          rootUsageStatus: this.rootUsageHookAvailable ? 'observed' as const : 'unavailable' as const,
           foundation,
         };
 
@@ -1214,31 +2029,56 @@ export class WorkplanServiceV12 {
             operator: 'user-answer',
           },
         );
-        this.store.savePlan(recompiled);
-        return recompiled;
+        const boundRecompiled = this.bindPlanToGoal(recompiled, params.agent);
+        this.store.savePlan(boundRecompiled);
+        return boundRecompiled;
       }
       const readyAfterSkip: PlanV12 = { ...awaiting, state: 'ready', pendingQuestions: [] };
-      this.store.savePlan(readyAfterSkip);
-      return readyAfterSkip;
+      const boundReady = this.bindPlanToGoal(readyAfterSkip, params.agent);
+      this.store.savePlan(boundReady);
+      return boundReady;
     }
 
-    this.store.savePlan(plan);
-    return plan;
+    const boundPlan = this.bindPlanToGoal(plan, params.agent);
+    this.store.savePlan(boundPlan);
+    return boundPlan;
   }
 
   async runPlan(params: {
     readonly agent: DshAgentLike;
     readonly planId?: string;
+    /** DSH 本轮取消信号；目标暂停、用户停止时不能让插件继续花钱和改文件。 */
+    readonly signal?: AbortSignal;
   }): Promise<PlanV12> {
     const sessionId = params.agent.session.id;
     let plan = params.planId
       ? this.store.loadPlan(params.planId)
       : this.latestPlanForSession(sessionId);
 
+    if (
+      plan &&
+      (isVerifiedDelivery(plan) ||
+        plan.state === 'done_with_gaps' ||
+        plan.state === 'cancelled' ||
+        plan.archived)
+    ) {
+      return plan;
+    }
+
+    const authority = this.authorityOf(params.agent);
+    if (!authority.executeAllowed) {
+      throw new WorkplanError('MODE_DEFERRED', authority.message || '现在是 DSH 计划模式，插件已自动让路。');
+    }
+    const existingBlock = plan ? this.blindRunBlock(plan, authority) : undefined;
+    if (existingBlock) throw new WorkplanError('MODE_DEFERRED', existingBlock);
+
     if (!plan) {
       const latestMsg = [...(params.agent.session.messages ?? [])]
         .map(extractMessageText)
-        .filter((m): m is { role: string; text: string } => m !== null && m.role === 'user')
+        .filter(
+          (m): m is { role: string; text: string; sourceKind?: string } =>
+            m !== null && m.role === 'user' && !isHarnessControlMessage(m),
+        )
         .at(-1);
       plan = await this.createOrRefreshPlan({
         agent: params.agent,
@@ -1256,11 +2096,21 @@ export class WorkplanServiceV12 {
       });
     }
 
+    // 在目标下启动的计划绑定目标身份与文字指纹；不调用任何目标改状态接口。
+    const boundPlan = this.bindPlanToGoal(plan, params.agent);
+    if (boundPlan !== plan) {
+      plan = this.store.savePlan(boundPlan);
+    }
+
     if (this.runningControllers.has(plan.id)) {
       return this.store.loadPlan(plan.id) ?? plan;
     }
 
     const controller = new AbortController();
+    const externalSignal = params.signal;
+    const forwardAbort = (): void => controller.abort(externalSignal?.reason);
+    if (externalSignal?.aborted) controller.abort(externalSignal.reason);
+    else externalSignal?.addEventListener('abort', forwardAbort, { once: true });
     this.runningControllers.set(plan.id, controller);
     let latest: PlanV12 = plan;
 
@@ -1279,6 +2129,13 @@ export class WorkplanServiceV12 {
         primaryModel: this.primaryModelOf(params.agent),
         hostToolNames: this.availableHostToolNames(params.agent),
         signal: controller.signal,
+        hooks: {
+          onWait: (wait) => this.reportLiveWait(plan.id, plan.sessionId, wait),
+          getExternalHold: () => {
+            const current = this.store.loadPlan(plan.id) ?? plan;
+            return this.blindRunBlock(current, this.authorityOf(params.agent));
+          },
+        },
       });
       if (result.state !== 'done' || !result.foundation) {
         return result;
@@ -1297,16 +2154,147 @@ export class WorkplanServiceV12 {
         if (missing.length > 0) {
           parts.push(`未找到可发布成品：${missing.map((c) => c.relPath).join('、')}`);
         }
-        finalPlan = appendPlanEvent(finalPlan, 'completed', `交付发布提示：${parts.join('；')}`, {
-          operator: 'plugin',
-          reason: '交付发布防覆盖检查',
-        });
+        // 发布没有全部成功就不能叫 done。以前只追加一条事件，CLI/界面仍可能把计划当完成。
+        // 现在改为 blocked（等用户决定），并把原因写清：要么处理冲突后再继续，要么由用户确认带缺口交付。
+        finalPlan = appendPlanEvent(
+          { ...finalPlan, state: 'blocked', updatedAt: Date.now() },
+          'blocked',
+          `交付发布受阻：${parts.join('；')}`,
+          {
+            operator: 'plugin',
+            reason: '交付发布未全部成功，不能显示为已核验交付',
+            before: finalPlan.state,
+            after: 'blocked',
+          },
+        );
         this.store.savePlan(finalPlan);
       }
       return finalPlan;
     } finally {
+      externalSignal?.removeEventListener('abort', forwardAbort);
+      this.reportLiveWait(plan.id, plan.sessionId, null);
       this.runningControllers.delete(plan.id);
     }
+  }
+
+  /**
+   * 子步骤收卷后仍保留绑定：同一执行单元再交一次修订版，不改“投胎重跑”，只重验本步并标记下游待重做。
+   * 这只处理没有活跃等待器的保留绑定；正常运行中的报告仍走原调度器等待流程。
+   */
+  private applyRetainedRevision(
+    binding: ActiveChildBinding,
+    report: UnitReport,
+  ): { readonly ok: boolean; readonly message: string; readonly gaps?: readonly string[] } {
+    const plan = this.store.loadPlan(binding.planId);
+    if (!plan) return { ok: false, message: '这份修订对应的计划已经不存在。' };
+    if (plan.archived || plan.state === 'cancelled') {
+      return { ok: false, message: '计划已归档或取消，修订通道已关闭；请开新计划。' };
+    }
+    const unit = plan.units.find((u) => u.spec.id === binding.unitId);
+    if (!unit) return { ok: false, message: '修订对应的步骤已经不在这份计划里。' };
+
+    const factors = plan.factors;
+    const disclosed = new Set(factors.filter((f) => f.status === 'gap_disclosed').map((f) => f.id));
+    const gapText = report.gaps.join('；');
+    for (const fid of report.coveredFactorIds) {
+      if (gapText.includes(String(fid))) disclosed.add(fid);
+    }
+    const cwd = binding.cwd ?? plan.cwd;
+    const verify = runDeterministicChecks(cwd, binding.unitSpec.checks, factors, disclosed);
+    if (!verify.passed) {
+      return {
+        ok: false,
+        gaps: verify.gaps,
+        message:
+          `修订版没有通过本步确定性重验，暂不接收：\n${verify.gaps.map((g, i) => `${i + 1}. ${g}`).join('\n')}` +
+          '\n请直接在当前回合补齐后再次提交 dsh_workplan_report；原绑定仍然有效。',
+      };
+    }
+
+    const evidenceLedger =
+      plan.foundation?.switches.evidenceLedger === false
+        ? plan.evidenceLedger
+        : mergeEvidenceLedger(plan.evidenceLedger, report, String(binding.unitId));
+    if (evidenceLedger) {
+      const cross = evaluateCrossSourceLayer(evidenceLedger, String(binding.unitId));
+      if (cross.checkedClaims > 0 && !cross.passed) {
+        return {
+          ok: false,
+          gaps: cross.gaps,
+          message:
+            `修订版的证据核对还没通过（${cross.gaps.slice(0, 3).join('；')}）。请把证据补真实，或把没有证据的话改成明确缺口；原绑定仍然有效。`,
+        };
+      }
+    }
+
+    const accepted = this.childRunner.acceptReport(binding.childId, report);
+    if (!accepted) return { ok: false, message: `未找到可接收修订的工作单元绑定 (${binding.childId})` };
+    this.childRunner.releaseConcludeGuard(binding.childId);
+
+    // 找全部传递下游：改了上游，就让依赖它的步骤重新执行；交付物改动则只重新终审。
+    const downstream = new Set<string>();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const candidate of plan.units) {
+        if (candidate.spec.id === binding.unitId || downstream.has(candidate.spec.id)) continue;
+        if (candidate.spec.dependsOn.some((dep) => dep === binding.unitId || downstream.has(dep))) {
+          downstream.add(candidate.spec.id);
+          grew = true;
+        }
+      }
+    }
+    const nextVersion = (unit.reportVersion ?? (unit.report ? 1 : 0)) + 1;
+    const updatedFactors = factors.map((factor) => {
+      if (!report.coveredFactorIds.includes(factor.id)) return factor;
+      const nextStatus = gapText.includes(String(factor.id)) ? ('gap_disclosed' as const) : ('covered' as const);
+      return nextStatus === factor.status ? factor : { ...factor, status: nextStatus };
+    });
+    const units = plan.units.map((candidate) => {
+      if (candidate.spec.id === binding.unitId) {
+        const { failureMessage: _failureMessage, repairInstruction: _repairInstruction, ...rest } = candidate;
+        return {
+          ...rest,
+          state: 'done' as const,
+          report,
+          reportVersion: nextVersion,
+          verifyResult: verify,
+          finishedAt: Date.now(),
+        };
+      }
+      if (downstream.has(candidate.spec.id)) {
+        return { ...candidate, state: 'pending' as const };
+      }
+      return candidate;
+    });
+    const { criticReport: _priorCritic, ...withoutCritic } = plan;
+    const baseNext: PlanV12 = {
+      ...withoutCritic,
+      factors: updatedFactors,
+      units,
+      state: 'blocked',
+    };
+    const withLedger = evidenceLedger ? { ...baseNext, evidenceLedger } : baseNext;
+    const next = appendPlanEvent(
+      withLedger,
+      'unit_revised',
+      `步骤 ${unit.spec.title} 提交修订版 v${nextVersion} 并通过本步重验；${downstream.size > 0 ? `下游 ${downstream.size} 个步骤已退回待重跑，` : ''}终审已失效，需重新核对后再交付。`,
+      {
+        operator: `agent:${binding.childId}`,
+        reason: '子步骤收卷后修订',
+        before: plan.state,
+        after: 'blocked',
+      },
+    );
+    this.store.savePlan(next);
+    return {
+      ok: true,
+      message:
+        `已接收 ${unit.spec.title} 的修订版 v${nextVersion}，本步重验通过并保存。` +
+        (downstream.size > 0
+          ? `下游 ${downstream.size} 个步骤将按新内容重做，请调用 dsh_workplan_run 继续。`
+          : '终审已失效，请调用 dsh_workplan_run 重新核对后再交付。'),
+    };
   }
 
   acceptChildReport(
@@ -1333,6 +2321,11 @@ export class WorkplanServiceV12 {
     const binding = this.childRunner.getBinding(childId);
     if (!binding) {
       return { ok: false, message: `未找到正在运行的工作单元绑定 (${childId})` };
+    }
+
+    // 收卷后保留的工牌没有活跃等待器：走修订重验，不让它报“绑定不存在”。
+    if (!binding.reportWaiter) {
+      return this.applyRetainedRevision(binding, report);
     }
 
     if (options?.enforceInTurnPrecheck) {
@@ -1367,17 +2360,117 @@ export class WorkplanServiceV12 {
     return { ok: true, message: '已通过宿主 0 额度预检并接收结构化报告' };
   }
 
-  async control(params: {
-    readonly sessionId: string;
-    readonly planId: string;
-    readonly agent: DshAgentLike;
-    readonly action: ControlActionV12;
-    readonly value?: number;
-    readonly unitId?: string;
-    readonly autoResume?: boolean;
-  }): Promise<{ readonly ok: boolean; readonly note: string; readonly plan?: PlanV12 }> {
+  /**
+   * 控制入口：用最新磁盘版本执行动作。若写入时遇到并发冲突，
+   * 对不触发模型工作的动作自动重读重试；其余动作如实返回冲突，绝不用旧对象覆盖新版本。
+   */
+  async control(params: ControlParamsV12): Promise<{ readonly ok: boolean; readonly note: string; readonly plan?: PlanV12 }> {
+    // 先看 DSH 模式，再看计划是否存在。这样即使计划不存在，计划模式下也不会探测性触发执行入口。
+    const authority = this.authorityOf(params.agent);
+    if (!authority.executeAllowed && !['hold', 'cancel', 'archive'].includes(params.action)) {
+      const currentPlan = this.store.loadPlan(params.planId);
+      return {
+        ok: false,
+        note: authority.message || '现在是 DSH 计划模式，插件只允许暂停或收走旧计划。',
+        ...(currentPlan ? { plan: currentPlan } : {}),
+      };
+    }
+    const currentPlan = this.store.loadPlan(params.planId);
+    if (!currentPlan) return { ok: false, note: '找不到该工作计划' };
+    const executesNow =
+      params.action === 'run' ||
+      params.action === 'resume' ||
+      // 重新规划会生成一份没有旧冻结标记的新计划，必须和续跑一样经过人工确认，不能成为绕路。
+      params.action === 'replan' ||
+      (params.autoResume === true && (params.action === 'budget' || params.action === 'disable_usd_limit'));
+    const currentAllowed = this.liveStatus(currentPlan).allowedActions.includes(params.action);
+    if (executesNow && currentAllowed) {
+      const refusal = await this.authorizeExecution(params.agent, currentPlan.id, params.via ?? 'internal');
+      if (refusal) return { ok: false, note: refusal, plan: this.store.loadPlan(params.planId) ?? currentPlan };
+    }
+    const retryable = new Set<ControlActionV12>([
+      'hold',
+      'cancel',
+      'archive',
+      'budget',
+      'disable_usd_limit',
+      'accept_gaps',
+      'split_unit',
+    ]);
+    const mayRetry = retryable.has(params.action) && !params.autoResume;
+    for (let attempt = 0; attempt < (mayRetry ? 3 : 1); attempt += 1) {
+      try {
+        return await this.controlOnce(params);
+      } catch (error) {
+        if (error instanceof PlanRevisionConflictError) {
+          if (mayRetry && attempt < 2) continue;
+          const latest = this.store.loadPlan(params.planId);
+          return {
+            ok: false,
+            note: '这份计划刚刚被另一个操作更新，为避免覆盖新进度，本次操作没有生效；请再看一眼最新状态后重试。',
+            ...(latest ? { plan: latest } : {}),
+          };
+        }
+        if (error instanceof WorkplanError && error.code === 'MODE_DEFERRED') {
+          let latest = this.store.loadPlan(params.planId);
+          // 控制动作可能先把状态改成了 running，随后才被模式门禁拦下；这里把无人接管的 running 收回暂停，避免卡死。
+          if (latest?.state === 'running' && !this.runningControllers.has(params.planId)) {
+            try {
+              latest = this.store.updatePlan(params.planId, (current) => {
+                if (current.state !== 'running') return null;
+                return appendPlanEvent(
+                  { ...current, state: 'paused_user', updatedAt: Date.now() },
+                  'paused',
+                  'DSH 模式或目标刚刚发生变化，本轮没有启动；进度已保留，等你确认后再继续。',
+                  {
+                    operator: 'plugin',
+                    reason: '运行前被 DSH 模式/目标门禁拦下',
+                    before: current.state,
+                    after: 'paused_user',
+                  },
+                );
+              });
+            } catch {
+              // 保底展示真实错误；不为了修一个收尾再制造一个覆盖风险。
+            }
+          }
+          return {
+            ok: false,
+            note: error.plainMessage,
+            ...(latest ? { plan: latest } : {}),
+          };
+        }
+        throw error;
+      }
+    }
+    return { ok: false, note: '计划更新冲突，请重试。' };
+  }
+
+  private async controlOnce(params: ControlParamsV12): Promise<{ readonly ok: boolean; readonly note: string; readonly plan?: PlanV12 }> {
     const plan = this.store.loadPlan(params.planId);
     if (!plan) return { ok: false, note: '找不到该工作计划' };
+    const save = (next: PlanV12, expected = plan.revision ?? 0): PlanV12 =>
+      this.store.savePlan(next, { expectedRevision: expected });
+    if (params.action === 'cleanup_stale') {
+      return { ok: true, note: '清理完成' };
+    }
+    const via = params.via ?? 'internal';
+    const USER_ONLY_ACTIONS: ReadonlySet<ControlActionV12> = new Set(['accept_gaps', 'disable_usd_limit']);
+    if (via === 'root_tool' && USER_ONLY_ACTIONS.has(params.action)) {
+      return {
+        ok: false,
+        note: '这个动作必须由用户在界面里明确确认，主模型不能代为决定。',
+        plan,
+      };
+    }
+    const allowedActions = this.liveStatus(plan).allowedActions;
+    if (!allowedActions.includes(params.action)) {
+      return {
+        ok: false,
+        note: `当前状态（${this.liveStatus(plan).statusLabel}）不允许执行该动作。可用的动作：${allowedActions.join('、') || '无'}。`,
+        plan,
+      };
+    }
 
     switch (params.action) {
       case 'hold': {
@@ -1388,7 +2481,7 @@ export class WorkplanServiceV12 {
           '已按你的要求暂停',
           { operator: 'user', reason: '用户要求暂停', before: plan.state, after: 'paused_user' },
         );
-        this.store.savePlan(paused);
+        save(paused);
         return { ok: true, note: '计划已暂停，已完成进度已全部保留', plan: paused };
       }
       case 'cancel': {
@@ -1399,32 +2492,225 @@ export class WorkplanServiceV12 {
           '计划已取消',
           { operator: 'user', reason: '用户取消', before: plan.state, after: 'cancelled' },
         );
-        this.store.savePlan(cancelled);
+        save(cancelled);
+        void this.childRunner.disposePlanBindings(plan.id);
         return { ok: true, note: '计划已取消', plan: cancelled };
       }
       case 'archive': {
         this.runningControllers.get(plan.id)?.abort();
         const archived: PlanV12 = { ...plan, archived: true, updatedAt: Date.now() };
-        this.store.savePlan(archived);
+        save(archived);
+        void this.childRunner.disposePlanBindings(plan.id);
         return { ok: true, note: '已归档收进历史记录', plan: archived };
       }
       case 'budget': {
-        const nextLimit =
-          typeof params.value === 'number' && Number.isFinite(params.value) && params.value >= 10_000
-            ? Math.floor(params.value)
-            : plan.budget.limitTokens + 400_000;
+        if (typeof params.value !== 'number' || !Number.isFinite(params.value) || params.value < 10_000) {
+          return {
+            ok: false,
+            note: '预算操作只接受不少于 10,000 的 token 工作额度；不会再把 4、6 这类小数字猜成“加 40 万字”或删掉旧美元上限。若想停用旧美元上限，请明确调用 disable_usd_limit。',
+            plan,
+          };
+        }
+        const nextLimit = Math.floor(params.value);
+        if (plan.budget.smartBudget && plan.budget.autoMilestone !== true) {
+          const oldCeiling = Math.max(
+            10_000,
+            plan.budget.smartBudget.userCeilingTokens ??
+              Math.min(plan.budget.smartBudget.autoCeilingTokens, plan.budget.smartBudget.hardCeilingTokens),
+          );
+          const scale = nextLimit > oldCeiling ? nextLimit / oldCeiling : 1;
+          const baseBudget = ensureWorkLimits(plan.budget, plan.units.length);
+          const updatedSmart = applyUserCeiling(plan, nextLimit, params.autoResume !== false);
+          const nextRequests = baseBudget.limitRequests !== undefined
+            ? Math.max(baseBudget.limitRequests, Math.ceil(baseBudget.limitRequests * scale))
+            : undefined;
+          const nextRounds = baseBudget.limitRounds !== undefined
+            ? Math.max(baseBudget.limitRounds, Math.ceil(baseBudget.limitRounds * scale))
+            : undefined;
+          const withLimits: PlanV12 = {
+            ...updatedSmart,
+            budget: {
+              ...updatedSmart.budget,
+              ...(nextRequests !== undefined ? { limitRequests: nextRequests } : {}),
+              ...(nextRounds !== undefined ? { limitRounds: nextRounds } : {}),
+            },
+          };
+          save(withLimits);
+          if (params.autoResume !== false) {
+            const finalPlan = await this.runPlan({ agent: params.agent, planId: plan.id, ...(params.signal ? { signal: params.signal } : {}) });
+            return { ok: true, note: '已将本次智能上限设为您亲手指定的数值并继续执行；自动机制不会越过它。', plan: finalPlan };
+          }
+          return {
+            ok: true,
+            note: `已将本次智能上限设为 ${nextLimit.toLocaleString('en-US')} token；自动机制不会越过您亲手设的值。`,
+            plan: withLimits,
+          };
+        }
+        const baseBudget = ensureWorkLimits(plan.budget, plan.units.length);
+        const hasMilestoneTotal = typeof plan.budget.totalLimitTokens === 'number';
+        const oldLimitForScale = Math.max(
+          10_000,
+          hasMilestoneTotal ? plan.budget.totalLimitTokens! : plan.budget.limitTokens,
+        );
+        const scale = nextLimit > oldLimitForScale ? nextLimit / oldLimitForScale : 1;
+        const nextLimitRequests =
+          baseBudget.limitRequests !== undefined
+            ? Math.max(baseBudget.limitRequests, Math.ceil(baseBudget.limitRequests * scale))
+            : undefined;
+        const nextLimitRounds =
+          baseBudget.limitRounds !== undefined
+            ? Math.max(baseBudget.limitRounds, Math.ceil(baseBudget.limitRounds * scale))
+            : undefined;
+        const nextMilestoneTotal = hasMilestoneTotal
+          ? Math.max(plan.budget.totalLimitTokens!, nextLimit)
+          : undefined;
+        const nextEffectiveLimit = hasMilestoneTotal
+          ? Math.max(plan.budget.limitTokens, nextLimit)
+          : nextLimit;
+        const legacyUsdPaused = typeof plan.budget.usdLimit === 'number' &&
+          /美元/.test(plan.budget.pausedReason ?? '');
         const updated: PlanV12 = {
           ...plan,
-          budget: { limitTokens: nextLimit, pausedByLimit: false },
+          budget: {
+            ...plan.budget,
+            workLimitsVersion: 1,
+            limitTokens: nextEffectiveLimit,
+            ...(nextMilestoneTotal !== undefined ? { totalLimitTokens: nextMilestoneTotal } : {}),
+            ...(nextLimitRequests !== undefined ? { limitRequests: nextLimitRequests } : {}),
+            ...(nextLimitRounds !== undefined ? { limitRounds: nextLimitRounds } : {}),
+            pausedByLimit: legacyUsdPaused,
+            ...(legacyUsdPaused && plan.budget.pausedReason ? { pausedReason: plan.budget.pausedReason } : {}),
+          },
           state: plan.state === 'paused_budget' && !params.autoResume ? 'paused_user' : plan.state,
           updatedAt: Date.now(),
         };
-        this.store.savePlan(updated);
-        if (params.autoResume) {
-          const finalPlan = await this.runPlan({ agent: params.agent, planId: plan.id });
-          return { ok: true, note: '已调高安全预算上限并继续执行', plan: finalPlan };
+        save(updated);
+        if (params.autoResume && !legacyUsdPaused) {
+          const finalPlan = await this.runPlan({ agent: params.agent, planId: plan.id, ...(params.signal ? { signal: params.signal } : {}) });
+          return { ok: true, note: '已调高 token 工作额度并继续执行', plan: finalPlan };
         }
-        return { ok: true, note: `已将安全预算上限调整为 ${nextLimit.toLocaleString('en-US')}`, plan: updated };
+        return {
+          ok: true,
+          note: legacyUsdPaused
+            ? `已将 token 工作额度调整为 ${nextLimit.toLocaleString('en-US')}；旧美元上限仍保留且未自动续跑，若要改按工作体力走，请明确停用它。`
+            : `已将 token 工作额度调整为 ${nextLimit.toLocaleString('en-US')}；请求次数上限与回合上限也按比例提高；没有改动或删除任何旧美元记录。`,
+          plan: updated,
+        };
+      }
+      case 'accept_gaps': {
+        const eligibility = acceptGapsEligibility(plan);
+        if (!eligibility.ok) {
+          return { ok: false, note: eligibility.reason ?? '当前情况不允许带缺口交付。', plan };
+        }
+        if (plan.state !== 'blocked') {
+          return { ok: false, note: '只有终审受阻、等您决定的计划才能确认带缺口交付。', plan };
+        }
+        if (params.via === 'root_tool') {
+          return { ok: false, note: '带缺口交付必须由用户在界面里明确确认，主模型不能代为决定。', plan };
+        }
+        const deliverableOutputs = plan.units
+          .filter((u) => u.spec.deliverable)
+          .flatMap((u) => u.spec.outputs);
+        const missing = deliverableOutputs.filter((rel) => {
+          const abs = resolve(plan.cwd, rel);
+          return !existsSync(abs);
+        });
+        if (deliverableOutputs.length === 0 || missing.length > 0) {
+          return {
+            ok: false,
+            note: `成品文件还没有全部到位，不能确认交付：${missing.join('、') || '未登记成品文件'}。`,
+            plan,
+          };
+        }
+        const decision: DeliveryDecision = {
+          kind: 'with_gaps',
+          decidedAt: Date.now(),
+          decidedBy: 'user',
+          gaps: eligibility.gaps,
+          note: '用户在界面明确确认：已知这些缺口，仍按现有成品交付；终审未通过与质量卡全部保留，不冒充已通过。',
+        };
+        const accepted: PlanV12 = appendPlanEvent(
+          {
+            ...plan,
+            state: 'done_with_gaps',
+            deliveryDecision: decision,
+            updatedAt: Date.now(),
+          },
+          'delivery_decision',
+          `用户确认带 ${eligibility.gaps.length} 个已知缺口交付`,
+          {
+            operator: 'user',
+            reason: '用户明确选择在已知缺口下交付',
+            before: plan.state,
+            after: 'done_with_gaps',
+          },
+        );
+        // 用户确认只决定“是否接受内容缺口”，不跳过发布防覆盖与来源登记。
+        const published = publishPlanDeliverables(accepted, this.resolveCwd(params.agent));
+        const failed = published.results.filter((r) => !r.ok);
+        if (failed.length > 0) {
+          return {
+            ok: false,
+            note:
+              `带缺口交付的发布没有全部成功，计划仍停在“受阻”，没有记成交付：${failed
+                .map((r) => `${r.relPath}（${r.message}）`)
+                .join('；')}。请先处理目标位置冲突，再重新确认。`,
+            plan,
+          };
+        }
+        const finalPlan: PlanV12 = {
+          ...published.plan,
+          updatedAt: Date.now(),
+        };
+        save(finalPlan);
+        return {
+          ok: true,
+          note:
+            `已按您的确认带 ${eligibility.gaps.length} 个已知缺口交付。终审仍未通过、质量卡与全部缺口已保留，没有伪装成“已核验通过”。` +
+            (published.results.length > 0
+              ? `成品位置：${published.results.map((r) => r.targetPath).join('、')}。`
+              : ''),
+          plan: finalPlan,
+        };
+      }
+      case 'disable_usd_limit': {
+        if (typeof plan.budget.usdLimit !== 'number') {
+          return { ok: false, note: '当前计划没有旧美元上限，不需要停用。', plan };
+        }
+        const tokenExhausted = plan.usage.billedTokens >= plan.budget.limitTokens;
+        const wasPausedByLimit = plan.state === 'paused_budget';
+        const nextState = wasPausedByLimit && tokenExhausted ? 'paused_budget' : wasPausedByLimit ? 'ready' : plan.state;
+        const nextPausedByLimit = nextState === 'paused_budget' && tokenExhausted;
+        const updated: PlanV12 = appendPlanEvent(
+          {
+            ...plan,
+            state: nextState,
+            budget: {
+              limitTokens: plan.budget.limitTokens,
+              pausedByLimit: nextPausedByLimit,
+              ...(nextPausedByLimit
+                ? { pausedReason: `已达到 token 工作额度（${plan.budget.limitTokens.toLocaleString('en-US')} tokens），先暂停等你确认` }
+                : {}),
+            },
+            updatedAt: Date.now(),
+          },
+          wasPausedByLimit && !tokenExhausted ? 'resumed' : 'clarified',
+          wasPausedByLimit && !tokenExhausted
+            ? '用户明确停用旧美元上限；旧的美元暂停已解除，计划回到准备中（尚未自动执行），需要时请点继续'
+            : '用户明确停用旧美元上限；旧记录会保留在历史事件中，token 工作额度仍继续生效',
+          {
+            operator: 'user',
+            reason: '停用旧美元上限，改按工作体力和 token 工作额度管理',
+            before: plan.state,
+            after: nextState,
+          },
+        );
+        save(updated);
+        if (params.autoResume) {
+          const finalPlan = await this.runPlan({ agent: params.agent, planId: plan.id, ...(params.signal ? { signal: params.signal } : {}) });
+          return { ok: true, note: '已停用旧美元上限并继续执行', plan: finalPlan };
+        }
+        return { ok: true, note: '已停用旧美元上限；不再按美元金额叫停，token 工作额度继续有效。', plan: updated };
       }
       case 'run':
       case 'resume': {
@@ -1436,7 +2722,15 @@ export class WorkplanServiceV12 {
         // 终审未通过后恢复：不重跑上游，只把交付步骤重新派发做一次“按缺口定向修补”。
         // ②只重审不重写例外：终审返回无法解析＝审计通道故障而非成品缺口，
         // 此时不给交付步骤下发修补重写指令，让调度器保留成品、直接重跑终审。
-        const auditChannelFailure = Boolean(plan.criticReport?.auditUnparsable);
+        // 只要还有真正的内容缺口才下发修补指令；漏审/通道故障只重审，绝不重写成品。
+        const hasContentGaps = Boolean(
+          plan.criticReport?.gaps.some(
+            (g) => g.kind !== 'coverage' && g.kind !== 'channel' && g.kind !== 'budget',
+          ),
+        );
+        const auditChannelFailure = Boolean(
+          (plan.criticReport?.auditUnparsable || plan.criticReport?.auditIncomplete) && !hasContentGaps,
+        );
         if (
           plan.state === 'blocked' &&
           plan.criticReport &&
@@ -1445,9 +2739,12 @@ export class WorkplanServiceV12 {
         ) {
           const deliverable = plan.units.find((u) => u.spec.deliverable);
           if (deliverable) {
+            const repairableGaps = plan.criticReport.gaps.filter(
+              (g) => g.kind !== 'coverage' && g.kind !== 'channel' && g.kind !== 'budget',
+            );
             const gapItems = [
-              ...(plan.criticReport.gaps.length > 0
-                ? plan.criticReport.gaps
+              ...(repairableGaps.length > 0
+                ? repairableGaps
                 : [{ issue: plan.criticReport.summary, patchInstruction: '按终审意见补齐来源或改为明确标注的假设。' }]),
             ];
             if (deliverable.state === 'blocked' && deliverable.failureMessage) {
@@ -1483,8 +2780,8 @@ export class WorkplanServiceV12 {
             : '正在从断点继续执行',
           { operator: 'user', reason: '用户继续执行', before: plan.state, after: 'running' },
         );
-        this.store.savePlan(readyToRun);
-        const result = await this.runPlan({ agent: params.agent, planId: plan.id });
+        save(readyToRun);
+        const result = await this.runPlan({ agent: params.agent, planId: plan.id, ...(params.signal ? { signal: params.signal } : {}) });
         return { ok: true, note: '已从上次断点接着运行完毕', plan: result };
       }
       case 'split_unit': {
@@ -1500,7 +2797,7 @@ export class WorkplanServiceV12 {
         if (!split) {
           return { ok: false, note: `步骤 ${targetId} 不存在或不是受阻状态，无法裂解`, plan };
         }
-        this.store.savePlan(split);
+        save(split);
         return {
           ok: true,
           note: `已把受阻大步骤 ${targetId} 裂解成更小的链式子步骤（继承全部要素、条款与依赖契约）；现在调用 dsh_workplan_control action=resume 即可从裂解后的第一步继续。`,
@@ -1514,9 +2811,6 @@ export class WorkplanServiceV12 {
         });
         return { ok: true, note: '已重新整合全维度需求并生成新方案', plan: replanned };
       }
-      case 'cleanup_stale': {
-        return { ok: true, note: '清理完成' };
-      }
     }
   }
 
@@ -1527,6 +2821,7 @@ export class WorkplanServiceV12 {
       const online = Boolean(agents?.get(plan.sessionId));
       if (!online && plan.state !== 'done' && plan.state !== 'cancelled') {
         this.store.savePlan({ ...plan, archived: true, updatedAt: Date.now() });
+        void this.childRunner.disposePlanBindings(plan.id);
         archivedCount += 1;
       }
     }
@@ -1546,6 +2841,99 @@ export class WorkplanServiceV12 {
           : '主代理不能调用子步骤专属工具 dsh_workplan_report。',
       };
     }
+    // 根模型不能绕过质量门直接改成品或提前展示半成品。子代理（受工牌保护的执行单元）照常工作。
+    const agent = exec.agent;
+    if (agent && !isChildAgent(agent)) {
+      const tool = exec.name;
+      const rawArgs = exec.args ?? exec.arguments;
+      const args = rawArgs && typeof rawArgs === 'object' ? (rawArgs as Record<string, unknown>) : {};
+      const decision = this.authorityOf(agent);
+      if (decision.planModeActive) {
+        // 计划模式只允许停下来，不允许插件再规划或执行；旧计划冻结由 service 进一步确认。
+        if (tool === 'dsh_workplan_plan' || tool === 'dsh_workplan_run') {
+          return {
+            reason:
+              '现在是 DSH 计划模式。dsh-workplan 不会在批准前另建或执行自己的工作计划；请先用 DSH 的 exit_plan_mode 完成计划评审。',
+          };
+        }
+        if (tool === 'dsh_workplan_control') {
+          const action = typeof args.action === 'string' ? args.action : '';
+          if (!['hold', 'cancel', 'archive'].includes(action)) {
+            return {
+              reason:
+                '现在是 DSH 计划模式。旧工作计划只能查看、暂停、取消或归档，不能在这里续跑或重新规划；请先完成 DSH 的计划评审。',
+            };
+          }
+        }
+      }
+      const plan = this.latestPlanForSession(agent.session.id);
+      const protectionSuspended = plan ? planProtectionSuspended(plan, authorityContextOf(decision)) : false;
+      if (plan && !plan.archived && plan.state !== 'cancelled' && (!protectionSuspended || tool === 'present')) {
+        if (!protectionSuspended && FILE_MUTATION_TOOLS.has(tool)) {
+          // 写门只保护这份计划自己的产物与发布路径，不再把整个会话的其它文件一起锁死。
+          // 这样计划运行期间，主模型仍能改与交付物无关的文件；真正需要保护的成品仍由计划负责。
+          const paths = mutationTargetsOf(tool, args);
+          const rootCwd = agent.session.cwd ?? plan.cwd;
+          const protectedPaths = protectedPlanFilePaths(plan, rootCwd);
+          const touched = paths === null
+            ? []
+            : paths.map((p) => resolve(rootCwd, p)).filter((p) => protectedPaths.has(p));
+          if (paths === null || touched.length > 0) {
+            return {
+              reason:
+                `当前会话有受保护的${plan.state === 'done' || plan.state === 'done_with_gaps' ? '已交付' : '工作计划'} ${plan.id}；` +
+                (paths === null
+                  ? '这个工具无法判断具体会改哪些文件，为防绕过交付门，暂不允许。只读检查可以继续，写文件请用明确路径的文件工具或交给计划里的子步骤。'
+                  : `以下路径属于本计划的产物或发布位置，主模型不能绕过插件直接改：${touched.join('、')}。`) +
+                '无关文件可以直接改；计划产物需要修改时，请用 dsh_workplan_control 的正式动作（重新规划 / 让对应子步骤修订 / 由用户确认带缺口交付）。',
+            };
+          }
+        }
+        if (!protectionSuspended && OPAQUE_EXEC_TOOLS.has(tool)) {
+          return {
+            reason:
+              '当前会话有受保护的工作计划；主模型不能用可任意写文件的代码执行通道绕过交付门。只读检查请用明确只读的工具，写文件和生成成品请交给计划里的子步骤。',
+          };
+        }
+        if (!protectionSuspended && SHELL_TOOLS.has(tool) && commandLooksMutating(args)) {
+          return {
+            reason:
+              '当前会话有受保护的工作计划；主模型不能通过命令行绕过交付门写文件，也不能打开可写终端。只读检查可以继续，写文件请通过计划里的子步骤执行。',
+          };
+        }
+        if (tool === 'present') {
+          const filePaths = Array.isArray(args.files)
+            ? args.files
+                .map((entry) => (entry && typeof entry === 'object' ? (entry as Record<string, unknown>).path : entry))
+                .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+            : [];
+          const verified = isVerifiedDelivery(plan);
+          const userAcceptedGaps =
+            plan.state === 'done_with_gaps' && plan.deliveryDecision?.kind === 'with_gaps' && plan.deliveryDecision.decidedBy === 'user';
+          if (!verified && !userAcceptedGaps) {
+            return {
+              reason:
+                '这个计划还没有通过语义终审，也没有经过用户明确的“带缺口交付”确认，不能把半成品或未核验稿当最终成品展示。请先调用 dsh_workplan_run 完成核验；若当前受阻，向用户如实说明缺口。',
+            };
+          }
+          if (filePaths.length > 0 && hasDeliverable(plan)) {
+            const allowedPaths = allowedPresentationPaths(plan, agent.session.cwd ?? plan.cwd);
+            const rootCwd = agent.session.cwd ?? plan.cwd;
+            const outside = filePaths.filter((p) => {
+              const abs = resolve(rootCwd, p);
+              return !allowedPaths.has(abs);
+            });
+            if (outside.length > 0) {
+              return {
+                reason:
+                  `只能展示插件登记并正式发布的成品；以下文件没有通过本计划的交付门，不能当最终成果展示：${outside.join('、')}。` +
+                  '若确实改过文件，请把新文件交回对应步骤重新核验，或由用户明确选择带缺口交付。',
+              };
+            }
+          }
+        }
+      }
+    }
     return undefined;
   }
 
@@ -1555,6 +2943,7 @@ export class WorkplanServiceV12 {
       ctrl.abort();
     }
     this.runningControllers.clear();
+    void this.childRunner.disposeAllBindings();
   }
 }
 
@@ -1566,6 +2955,119 @@ const ROOT_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 const CHILD_TOOLS: ReadonlySet<string> = new Set(['dsh_workplan_report']);
+
+const FILE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
+  'write',
+  'write_file',
+  'edit',
+  'edit_file',
+  'apply_patch',
+  'create_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
+const SHELL_TOOLS: ReadonlySet<string> = new Set([
+  'bash',
+  'shell',
+  'exec',
+  'run_command',
+]);
+
+/** 无法从参数判断会不会写文件的“通用执行器”：有保护计划时直接挡住，避免绕过交付门。 */
+const OPAQUE_EXEC_TOOLS: ReadonlySet<string> = new Set([
+  'run_code',
+  'python',
+  'python_repl',
+  'execute_code',
+  'code_interpreter',
+  'terminal_open',
+  'terminal_write',
+]);
+
+function commandLooksMutating(args: Record<string, unknown>): boolean {
+  const command = String(args.command ?? args.cmd ?? args.script ?? '');
+  if (!command.trim()) return false;
+  return (
+    /(?:^|[;&|]\s*)(?:cp|mv|rm|touch|tee|mkdir|chmod|chown|install|ln|unzip|zip|tar|patch|dd)\b/i.test(command) ||
+    /(?:^|[;&|]\s*)(?:npm|pnpm|yarn|pip|pip3|brew|apt|apt-get)\s+(?:install|add|remove|uninstall|update|upgrade|i)\b/i.test(command) ||
+    /(?:^|[;&|]\s*)git\s+(?:apply|checkout|switch|reset|clean|restore|commit|pull|merge|rebase|stash)\b/i.test(command) ||
+    /\b(?:curl|wget)\b[\s\S]*(?:-o\b|--output\b|--output-document\b|-O\b)/i.test(command) ||
+    /\bsed\s+-i\b/i.test(command) ||
+    /\b(?:python3?|node|perl|ruby)\b[\s\S]*(?:writeFile|open\s*\([^)]*['"][wa]['"]|shutil\.(?:copy|move)|fs\.(?:write|copy|rename))/i.test(command) ||
+    /\b(?:cat|echo|printf|tee)\b[\s\S]*>{1,2}\s*[^&\s]/i.test(command) ||
+    />{1,2}\s*[^&\s]/i.test(command)
+  );
+}
+
+function hasDeliverable(plan: PlanV12): boolean {
+  return plan.units.some((u) => u.spec.deliverable);
+}
+
+/** 这份计划真正受保护的路径：所有单元的产物文件 + 成品发布目标。
+ * 主代理不能绕过插件改它们；同一会话里与这份计划无关的文件不受影响。 */
+function protectedPlanFilePaths(plan: PlanV12, rootCwd: string): Set<string> {
+  const out = new Set<string>();
+  for (const unit of plan.units) {
+    for (const rel of unit.spec.outputs) {
+      if (!rel.trim()) continue;
+      out.add(resolve(plan.cwd, rel));
+      if (unit.spec.deliverable && !isAbsolute(rel)) out.add(resolve(rootCwd, rel));
+    }
+  }
+  for (const entry of plan.foundation?.deliveryPublishLog ?? []) {
+    out.add(resolve(entry.targetPath));
+    out.add(resolve(entry.sourcePath));
+  }
+  return out;
+}
+
+/** 从文件类工具参数中提取将改动的路径；提取不出时返回 null（保守拦截）。 */
+function mutationTargetsOf(tool: string, args: Record<string, unknown>): string[] | null {
+  const directKeys = ['path', 'file_path', 'filePath', 'target', 'target_file', 'filename', 'file'];
+  const found: string[] = [];
+  for (const key of directKeys) {
+    const value = args[key];
+    if (typeof value === 'string' && value.trim()) found.push(value.trim());
+  }
+  if (Array.isArray(args.files)) {
+    for (const entry of args.files) {
+      if (typeof entry === 'string' && entry.trim()) found.push(entry.trim());
+      else if (entry && typeof entry === 'object' && typeof (entry as { path?: unknown }).path === 'string') {
+        found.push(String((entry as { path: string }).path));
+      }
+    }
+  }
+  if (found.length > 0) return found;
+
+  if (tool === 'apply_patch') {
+    const raw = args.patch ?? args.input ?? args.text ?? args.diff;
+    if (typeof raw === 'string') {
+      for (const line of raw.split(/\r?\n/)) {
+        const m = /^\*\*\*\s+(?:Update|Add|Delete) File:\s*(.+?)\s*$/.exec(line);
+        if (m && m[1]) found.push(m[1].trim());
+      }
+    }
+  }
+  return found.length > 0 ? found : null;
+}
+
+function allowedPresentationPaths(plan: PlanV12, rootCwd: string): Set<string> {
+  const allowed = new Set<string>();
+  const logs = plan.foundation?.deliveryPublishLog ?? [];
+  for (const entry of logs) {
+    if (entry.ok) allowed.add(resolve(entry.targetPath));
+  }
+  for (const unit of plan.units.filter((u) => u.spec.deliverable)) {
+    for (const rel of unit.spec.outputs) {
+      const related = logs.filter((entry) => entry.relPath === rel);
+      // 已经明确冲突/失败的目标不当作已交付；没有日志的旧计划才回退到原定最终位置。
+      if (related.some((entry) => !entry.ok)) continue;
+      if (related.length === 0) allowed.add(resolve(rootCwd, rel));
+    }
+  }
+  return allowed;
+}
 
 /** 严格划分根代理与子步骤可用工具边界，彻底修复工具泄漏问题。 */
 export function toolAdmittedFor(toolName: string, agent: unknown): boolean {

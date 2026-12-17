@@ -76,7 +76,7 @@ test('v12 预算门禁（默认 80 万）+ 缓存不重复计费 + 根/子工具
   plan = recordPlanUsage(plan, { requests: 1, inputTokens: 700_000, outputTokens: 5_000 }, 'U2');
   const over = checkBudgetGate(plan);
   assert.equal(over.ok, false);
-  assert.match(over.plainNotice, /安全花费上限/);
+  assert.match(over.plainNotice, /token 工作额度/);
 
   const rootAgent = { id: 'root-s1', session: { id: 'root-s1', header: {} } };
   const childAgent = { id: 'child-1', session: { id: 'child-1', header: { parentSession: 'root-s1', origin: 'subagent' } } };

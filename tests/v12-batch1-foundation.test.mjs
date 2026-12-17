@@ -177,7 +177,7 @@ test('批次1·美元影子账：与旧token账并行、差异可解释、未知
     const ledger = createLedger('影子账测试');
     let plan = makePlan(ledger, dir, undefined);
     const foundation = createFoundationState({
-      settings: defaultSettings().foundation,
+      settings: { ...defaultSettings().foundation, shadowUsdLedger: true },
       storeRootDir: join(dir, 'store'),
       planId: plan.id,
       userModelPolicy: {
@@ -212,11 +212,11 @@ test('批次1·美元影子账：与旧token账并行、差异可解释、未知
     assert.ok(shadow.reconciliation.explanations.some((x) => x.includes('主会话')));
     // 不改变旧预算闸门：仍只按 token 判断，缓存读取不抬高旧 billedTokens
     assert.equal(plan.usage.billedTokens, 550_000);
-    assert.equal(checkBudgetGate(plan).ok, true);
+    assert.equal(checkBudgetGate({ ...plan, budget: { ...plan.budget, limitTokens: 1_000_000 } }).ok, true);
 
     // 未知模型：美元金额必须为 null，而不是假装 0
     const unknown = createFoundationState({
-      settings: defaultSettings().foundation,
+      settings: { ...defaultSettings().foundation, shadowUsdLedger: true },
       storeRootDir: join(dir, 'store'),
       planId: 'wp12-b1-u',
       userModelPolicy: {

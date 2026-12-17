@@ -234,6 +234,8 @@ export interface UnitRuntime {
   readonly startedAt?: number;
   readonly finishedAt?: number;
   readonly report?: UnitReport;
+  /** 子步骤报告的修订号；首次交卷为 1，收卷后再次修订递增。 */
+  readonly reportVersion?: number;
   readonly verifyResult?: VerifyResult;
   readonly failureMessage?: string;
   /** 终审未通过后“继续”时，给交付步骤附加的定向修补指令（只补缺口，不重做上游）。 */
@@ -241,17 +243,70 @@ export interface UnitRuntime {
   readonly tokens: TokenUsageSnapshot;
 }
 
+/**
+ * 智能额度：按任务结构、历史真实用量和验收进度决定本次自动上限与当前可用额度。
+ * 旧计划没有这个字段，仍按原来的固定/里程碑规则运行，绝不自动升级。
+ */
+export interface SmartBudgetState {
+  readonly version: 1;
+  /** 估算的生产工作量（不含验收专款），用于向用户解释。 */
+  readonly estimateTokens: number;
+  /** 对外展示的当前自动顶线；只有验收过的进展或任务要求变化才能把它调高。 */
+  readonly autoCeilingTokens: number;
+  /** 插件允许自己使用的绝对上限；只有用户手动加额度才能越过它。 */
+  readonly hardCeilingTokens: number;
+  /** 预留给最终核对与定向返工的额度，生产步骤不能挪用。 */
+  readonly qualityReserveTokens: number;
+  /** 验收阶段是否已放行验收专款。 */
+  readonly reserveReleased: boolean;
+  /** 每个步骤的初始估算；步骤被裂解后找不到估算时用任务均值兜底。 */
+  readonly unitForecasts: Readonly<Record<string, number>>;
+  /** 估算参考了多少条真实子步骤用量。 */
+  readonly historySamples: number;
+  readonly basis: string;
+  /** 用户亲手设的上限；存在时自动机制不能越过它。 */
+  readonly userCeilingTokens?: number;
+  /** 最近一次自动调整的原因，供透明展示。 */
+  readonly lastDecision?: string;
+  readonly lastChangedAt?: number;
+}
+
 export interface BudgetState {
   readonly limitTokens: number;
-  /** 美元硬上限（每个复杂任务；缺省表示该计划未启用美元上限，保留旧行为）。 */
+  /** 请求次数工作上限（新计划启用；旧计划没有则保持只按 token 额度）。 */
+  readonly limitRequests?: number;
+  /** 回合/返修轮工作上限（新计划启用；旧计划没有则保持只按 token 额度）。 */
+  readonly limitRounds?: number;
+  /** 四把尺子规则版本；没有这个标记的旧计划不突然套用新的请求/轮数上限。 */
+  readonly workLimitsVersion?: 1;
+  /** 里程碑模式：当前 limitTokens 只是一段，总上限（可选）与每段大小。 */
+  readonly totalLimitTokens?: number;
+  readonly milestoneTokens?: number;
+  readonly autoMilestone?: boolean;
+  /** 可选钱包护栏：只有用户明确开启且单价可核实时才自动停；未知价只提示。 */
+  readonly walletGuardLimitUsd?: number;
+  /** 旧版美元记录（只展示；不参与暂停、放行或费用估算）。 */
   readonly usdLimit?: number;
   readonly pausedByLimit: boolean;
   readonly pausedReason?: string;
+  /** 新计划默认使用；与 autoMilestone 互斥，旧计划没有这个字段。 */
+  readonly smartBudget?: SmartBudgetState;
 }
 
 export interface CriticGap {
   readonly factorId?: FactorId;
   readonly clauseId?: string;
+  /** 缺口性质：内容错误、审计覆盖不足、通道故障、预算不足、结构问题。 */
+  readonly kind?: 'content' | 'coverage' | 'channel' | 'budget' | 'structure' | 'advice';
+  /**
+   * 缺口处置：defect 需要修补并阻断交付；disclosed 是成品已如实披露的缺口；
+   * advice 只是建议。旧响应没有这个字段时按 defect 处理，保持严格。
+   */
+  readonly disposition?: 'defect' | 'disclosed' | 'advice';
+  /** 当 disposition=disclosed 时，引用计划或步骤报告里已经登记的缺口编号。 */
+  readonly disclosedGapId?: string;
+  /** 成品中对应的披露原文摘录，供程序核对确实写过，防止把“已披露”当挡箭牌。 */
+  readonly disclosureQuote?: string;
   readonly issue: string;
   readonly patchInstruction: string;
 }
@@ -269,6 +324,20 @@ export interface QualityBill {
   readonly reviewerDisagreements?: number;
   /** 复算一致率：两位医生独立看片结论的一致比例。 */
   readonly recomputeAgreementRate?: number;
+  /** 复核到底是不是独立模型；同模型采样两次只能叫复检。 */
+  readonly reviewMode?: 'single' | 'same_model_recheck' | 'independent_model';
+  readonly reviewer?: ModelRef;
+}
+
+/** 对用户诚实展示的质量卡：不夸大独立复核，也不把建议项当硬伤。 */
+export interface QualityCard {
+  readonly checkedAt: number;
+  readonly blockers: readonly string[];
+  readonly advisories: readonly string[];
+  readonly dataUse: 'consistent' | 'contradiction' | 'not_checked';
+  readonly repetitionWarnings: number;
+  readonly internalLabelWarnings: number;
+  readonly independentReview: 'not_enabled' | 'same_model' | 'independent_model';
 }
 
 export interface CriticReport {
@@ -296,6 +365,16 @@ export interface CriticReport {
   readonly qualityBill?: QualityBill;
   /** ⑧1 参谋建议书：双采样合议的分歧点清单，作为修补建议递给子代理——只递条子不夺帅印。 */
   readonly reviewerAdvice?: readonly string[];
+  /** 至少一条必需断言没有被审到：只能重审，不能把未审当内容错误。 */
+  readonly auditIncomplete?: boolean;
+  readonly auditCoverage?: {
+    readonly expected: number;
+    readonly audited: number;
+    readonly missing: number;
+  };
+  readonly reviewKind?: 'single' | 'same_model_recheck' | 'independent_model';
+  readonly independentReviewer?: ModelRef;
+  readonly qualityCard?: QualityCard;
 }
 
 export interface PlanEvent {
@@ -321,14 +400,18 @@ export interface PlanEvent {
     | 'unit_done'
     | 'unit_repaired'
     | 'unit_split'
+    | 'unit_revised'
+    | 'capability_guard'
     | 'throttled'
     | 'budget_paused'
+    | 'budget_released'
     | 'resumed'
     | 'critic_checked'
     | 'completed'
     | 'blocked'
     | 'paused'
-    | 'cancelled';
+    | 'cancelled'
+    | 'delivery_decision';
   readonly text: string;
 }
 
@@ -341,7 +424,26 @@ export type PlanState =
   | 'paused_user'
   | 'blocked'
   | 'done'
+  | 'done_with_gaps'
   | 'cancelled';
+
+/** 固定格式的任务合同：由原题与用户回答确定性生成，模型不能偷偷改题。 */
+export interface TaskCharter {
+  readonly version: 1;
+  readonly fingerprint: string;
+  readonly revision: number;
+  readonly goal: string;
+  readonly deliverable: {
+    readonly kind: 'html' | 'markdown' | 'text' | 'json' | 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'other';
+    readonly audience: string;
+    readonly openWith: string;
+  };
+  readonly mustInclude: readonly { readonly id: string; readonly text: string; readonly source: string }[];
+  readonly mustNot: readonly string[];
+  readonly assumptions: readonly string[];
+  readonly risks: readonly string[];
+  readonly completionRule: string;
+}
 
 export interface ProposedQuestionOption {
   readonly label: string;
@@ -357,9 +459,30 @@ export interface ProposedQuestion {
   readonly options?: readonly ProposedQuestionOption[];
 }
 
+/** 计划与 DSH /plan、/goal 的协作记录；旧计划没有该字段时按正常模式处理。 */
+export interface PlanCollaborationV12 {
+  /** 计划是在哪个 DSH 目标下建立的；只记录身份和文字指纹，不新增目标权限。 */
+  readonly goal?: {
+    readonly id: string;
+    readonly objectiveFingerprint: string;
+    readonly linkedAt: number;
+  };
+  /** 外部路线发生变化，需要人确认后才能继续。 */
+  readonly hold?: {
+    readonly kind: 'plan-mode' | 'goal-changed' | 'goal-ended';
+    readonly since: number;
+    readonly message: string;
+  };
+  /** 成品封条已因 DSH 接管而释放；正常模式下的成品仍按原逻辑保护。 */
+  readonly protectionReleased?: boolean;
+  readonly updatedAt?: number;
+}
+
 export interface PlanV12 {
   readonly schemaVersion: typeof SCHEMA_VERSION;
   readonly id: PlanId;
+  /** 单一权威状态版本号；每次持久化提交递增。旧计划缺省按 0 处理。 */
+  readonly revision?: number;
   readonly sessionId: SessionId;
   readonly cwd: string;
   readonly title: string;
@@ -367,6 +490,8 @@ export interface PlanV12 {
   readonly decompositionRationale?: string;
   readonly availableCapabilities: readonly Capability[];
   readonly ledger: RequirementLedger;
+  /** 任务合同：固定原题、交付物和用户补充要求，跨模型共享。 */
+  readonly charter?: TaskCharter;
   readonly compiledLedgerRevision?: number;
   readonly factors: readonly FactorItem[];
   readonly contract: BlackboardContract;
@@ -374,13 +499,22 @@ export interface PlanV12 {
   readonly units: readonly UnitRuntime[];
   readonly budget: BudgetState;
   readonly usage: TokenUsageSnapshot;
+  /** 根代理在同一任务相关轮次里的真实用量；缺失表示旧计划或接口未收到，不能虚构为 0。 */
+  readonly rootUsage?: TokenUsageSnapshot;
+  readonly rootUsageStatus?: 'observed' | 'unavailable';
   readonly criticReport?: CriticReport;
+  /** 只有用户明确同意后才会写入的带缺口交付决定；模型不能自行填写。 */
+  readonly deliveryDecision?: DeliveryDecision;
+  /** 与 DSH 计划模式、目标模式的协作记录；不改变原有主状态和读取方式。 */
+  readonly collaboration?: PlanCollaborationV12;
   readonly pendingQuestions: readonly ProposedQuestion[];
   readonly pacerNote?: string;
   readonly events: readonly PlanEvent[];
   readonly foundation?: FoundationState;
   readonly evidenceLedger?: EvidenceLedger;
   readonly createdAt: number;
+  /** 第一次真正派发步骤的时间；只用于判断状态条是否该出现，未开工时不存在。 */
+  readonly executionStartedAt?: number;
   readonly updatedAt: number;
   readonly archived: boolean;
 }
@@ -428,8 +562,16 @@ export interface UserModelPolicyRecord {
   readonly effortSource: 'user-selected' | 'model-default' | 'model-highest' | 'unknown';
   readonly capturedAt: number;
   readonly capturedFrom: string;
-  /** 模型目录里查到的可用档位（查不到就不写）。 */
+  /** 模型目录里查到的可用档位（查不到就不写）；存在生效集合时这里只写生效档位。 */
   readonly supportedEfforts?: readonly string[];
+  /** 提供方愿意接受、但可能折叠到生效档位的别名集合。 */
+  readonly acceptedEfforts?: readonly string[];
+  /** 按已核实档案得到的真正生效档位集合。 */
+  readonly effectiveEfforts?: readonly string[];
+  /** 已核实模型能否真正关闭思考；本机路由可能尚未暴露 off。 */
+  readonly canDisable?: boolean;
+  readonly effortProfileSource?: string;
+  readonly effortProfileCapturedAt?: string;
   readonly defaultEffort?: string;
   readonly pluginVersion?: string;
   readonly pluginGitHead?: string;
@@ -582,6 +724,15 @@ export interface DeliveryPublishRecord {
   readonly message: string;
 }
 
+/** 用户亲自确认的交付决定：带缺口交付不是模型的自选动作，必须留下人和理由。 */
+export interface DeliveryDecision {
+  readonly kind: 'with_gaps';
+  readonly decidedAt: number;
+  readonly decidedBy: 'user';
+  readonly gaps: readonly string[];
+  readonly note: string;
+}
+
 /** 运行中真实发生过的模型切换记录：无授权时不应出现，出现则必须带授权来源。 */
 export interface ModelSwitchRecord {
   readonly at: number;
@@ -616,12 +767,30 @@ export interface FoundationState {
 
 export interface WorkplanSettingsV12 {
   readonly schemaVersion: typeof SCHEMA_VERSION;
+  /** 设置默认值的迁移版本；缺失表示 12.3.0 之前的旧设置（旧版影子美元默认开启）。 */
+  readonly defaultsVersion?: number;
   readonly defaultBudgetTokens: number;
   readonly maxConcurrency: number;
   readonly clarificationMode: ClarificationMode;
   readonly effortPolicy?: EffortPolicy;
+  /**
+   * 终审复核方式：smart（默认）有独立复核模型才双采样，否则一次完整核对；
+   * always 保留旧行为，同模型也再核对一遍。两种方式都保持断言全覆盖与预算闸门。
+   */
+  readonly auditReviewMode?: 'smart' | 'always';
+  /** 允许插件通过 DSH 官方设置接口，为缺少声明的模型路由补写其真实支持的推理档位。 */
+  readonly reasoningAutoRegister?: boolean;
+  /** 里程碑模式：默认 auto；显式 off 可关闭。 */
+  readonly milestoneMode?: 'off' | 'auto';
+  /** 新任务的自动额度方式：smart 按任务大小与验收进度；milestone 旧规则；fixed 不自动追加。 */
+  readonly autoBudgetMode?: 'smart' | 'milestone' | 'fixed';
+  /** 可选美元钱包护栏：默认关闭；只有明确开启才存在。 */
+  readonly walletGuard?: {
+    readonly enabled: boolean;
+    readonly limitUsd?: number;
+  };
   readonly sidekick: SidekickConfig;
-  /** 每个复杂任务的美元硬上限（默认 US$2.00，用户 2026-12-15 认可的建议默认）。 */
+  /** 旧版设置字段（12.3.0 起新计划不再继承；保留历史值供查询，不参与任何新计划的暂停或放行）。 */
   readonly usdLimitPerTask?: number;
   readonly foundation?: FoundationSettings;
 }

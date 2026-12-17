@@ -26,15 +26,38 @@ export function defaultV12StoreDir(): string {
   return join(homedir(), '.dsh', 'workplan', 'v12');
 }
 
+/** 乐观并发冲突：读取的修订号已经不是磁盘上的最新版；禁止用旧对象覆盖新进度。 */
+export class PlanRevisionConflictError extends Error {
+  readonly planId: string;
+  readonly expectedRevision: number;
+  readonly actualRevision: number;
+
+  constructor(planId: string, expectedRevision: number, actualRevision: number) {
+    super(`工作计划 ${planId} 已被更新（本地第 ${expectedRevision} 版，磁盘第 ${actualRevision} 版），不能覆盖新进度。`);
+    this.name = 'PlanRevisionConflictError';
+    this.planId = planId;
+    this.expectedRevision = expectedRevision;
+    this.actualRevision = actualRevision;
+  }
+}
+
+/** 12.3.0 的设置默认值迁移号：旧文件没有这个字段，读到时清掉旧版默认开启的影子美元开关。 */
+export const SETTINGS_DEFAULTS_VERSION = 3 as const;
+
 export function defaultSettings(): WorkplanSettingsV12 {
   return {
     schemaVersion: SCHEMA_VERSION,
+    defaultsVersion: SETTINGS_DEFAULTS_VERSION,
     defaultBudgetTokens: DEFAULT_BUDGET_TOKENS,
     maxConcurrency: DEFAULT_MAX_CONCURRENCY,
     clarificationMode: 'once_fused',
     effortPolicy: 'balanced',
+    auditReviewMode: 'smart',
+    reasoningAutoRegister: true,
+    milestoneMode: 'auto',
+    autoBudgetMode: 'smart',
+    walletGuard: { enabled: false },
     sidekick: { enabled: false },
-    usdLimitPerTask: 2,
     foundation: DEFAULT_FOUNDATION_SETTINGS,
   };
 }
@@ -109,6 +132,7 @@ export class WorkplanStoreV12 {
   readonly rootDir: string;
   readonly plansDir: string;
   readonly settingsPath: string;
+  private readonly planListeners = new Set<(plan: PlanV12) => void>();
 
   constructor(storeDir?: string) {
     this.rootDir = storeDir ? resolve(storeDir) : defaultV12StoreDir();
@@ -130,8 +154,72 @@ export class WorkplanStoreV12 {
     renameSync(tmpPath, targetPath);
   }
 
-  savePlan(plan: PlanV12): void {
-    this.writeAtomic(this.planPath(plan.id), plan);
+  /** 订阅持久化提交：只通知已经写盘的权威版本，界面不根据中间内存状态猜测。 */
+  onPlanChange(listener: (plan: PlanV12) => void): () => void {
+    this.planListeners.add(listener);
+    return () => {
+      this.planListeners.delete(listener);
+    };
+  }
+
+  /**
+   * 每次保存递增 revision；传入 expectedRevision 时做严格 CAS：
+   * 本地版本 !== 磁盘版本就拒绝写入，绝不用旧快照覆盖别人刚保存的进度。
+   * 返回真正写入的版本，供上层把它作为唯一状态快照。
+   */
+  savePlan(plan: PlanV12, options?: { readonly expectedRevision?: number }): PlanV12 {
+    const path = this.planPath(plan.id);
+    let previousRevision = 0;
+    try {
+      if (existsSync(path)) {
+        const previous = JSON.parse(readFileSync(path, 'utf8')) as { revision?: unknown };
+        if (typeof previous.revision === 'number' && Number.isFinite(previous.revision) && previous.revision > 0) {
+          previousRevision = previous.revision;
+        }
+      }
+    } catch {
+      previousRevision = 0;
+    }
+    if (options?.expectedRevision !== undefined && options.expectedRevision !== previousRevision) {
+      throw new PlanRevisionConflictError(plan.id, options.expectedRevision, previousRevision);
+    }
+    const revision = Math.max(previousRevision, plan.revision ?? 0) + 1;
+    const saved: PlanV12 = { ...plan, revision };
+    this.writeAtomic(path, saved);
+    for (const listener of this.planListeners) {
+      try {
+        listener(saved);
+      } catch {
+        // 单个界面订阅者出错不能影响计划真正落盘。
+      }
+    }
+    return saved;
+  }
+
+  /**
+   * 对最新磁盘版本做“读取 → 修改 → CAS 写入”，冲突时自动重读重试。
+   * updater 必须基于传入的最新计划构造完整新计划，不能依赖调用方捕获的旧对象。
+   * 返回 null 表示计划不存在或 updater 明确拒绝本次修改。
+   */
+  updatePlan(
+    planId: PlanId | string,
+    updater: (latest: PlanV12) => PlanV12 | null,
+    maxRetries = 3,
+  ): PlanV12 | null {
+    let lastConflict: PlanRevisionConflictError | undefined;
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      const latest = this.loadPlan(planId);
+      if (!latest) return null;
+      const next = updater(latest);
+      if (next === null) return null;
+      try {
+        return this.savePlan(next, { expectedRevision: latest.revision ?? 0 });
+      } catch (error) {
+        if (!(error instanceof PlanRevisionConflictError)) throw error;
+        lastConflict = error;
+      }
+    }
+    throw lastConflict ?? new PlanRevisionConflictError(String(planId), 0, 0);
   }
 
   loadPlan(planId: PlanId | string): PlanV12 | null {
@@ -195,6 +283,24 @@ export class WorkplanStoreV12 {
         raw.effortPolicy === 'quality_first'
           ? raw.effortPolicy
           : base.effortPolicy;
+      const auditReviewMode = raw.auditReviewMode === 'always' ? 'always' : 'smart';
+      const milestoneMode = raw.milestoneMode === 'off' ? 'off' : raw.milestoneMode === 'auto' ? 'auto' : (base.milestoneMode ?? 'off');
+      const autoBudgetMode =
+        raw.autoBudgetMode === 'smart' || raw.autoBudgetMode === 'milestone' || raw.autoBudgetMode === 'fixed'
+          ? raw.autoBudgetMode
+          : raw.milestoneMode === 'off'
+            ? 'fixed'
+            : 'smart';
+      const reasoningAutoRegister = raw.reasoningAutoRegister === false ? false : base.reasoningAutoRegister !== false;
+      const walletLimitRaw = raw.walletGuard?.limitUsd;
+      const walletLimit =
+        typeof walletLimitRaw === 'number' && Number.isFinite(walletLimitRaw) && walletLimitRaw >= 0.01
+          ? Math.round(walletLimitRaw * 100) / 100
+          : undefined;
+      const walletGuard = {
+        enabled: raw.walletGuard?.enabled === true && walletLimit !== undefined,
+        ...(walletLimit !== undefined ? { limitUsd: walletLimit } : {}),
+      };
       const sidekick = raw.sidekick && typeof raw.sidekick === 'object'
         ? {
             enabled: Boolean(raw.sidekick.enabled),
@@ -208,15 +314,28 @@ export class WorkplanStoreV12 {
         raw.usdLimitPerTask >= 0.01
           ? Math.round(raw.usdLimitPerTask * 100) / 100
           : base.usdLimitPerTask;
+      // 旧设置的 shadowUsdLedger=true 来自旧版默认值，不是用户这次升级后的选择：
+      // 缺 defaultsVersion 时按新默认关闭；用户之后通过设置接口显式开启会带上新版本号并照常生效。
+      const legacyShadowDefault =
+        raw.defaultsVersion === undefined &&
+        raw.foundation !== undefined &&
+        raw.foundation.shadowUsdLedger === true;
+      const foundation = normalizeFoundationSettings(raw.foundation);
       return {
         schemaVersion: SCHEMA_VERSION,
+        defaultsVersion: SETTINGS_DEFAULTS_VERSION,
         defaultBudgetTokens: budget,
         maxConcurrency: conc,
         clarificationMode: mode,
         ...(effortPolicy ? { effortPolicy } : {}),
+        auditReviewMode,
+        reasoningAutoRegister,
+        milestoneMode,
+        autoBudgetMode,
+        walletGuard,
         sidekick,
         ...(usdLimitPerTask !== undefined ? { usdLimitPerTask } : {}),
-        foundation: normalizeFoundationSettings(raw.foundation),
+        foundation: legacyShadowDefault ? { ...foundation, shadowUsdLedger: false } : foundation,
       };
     } catch {
       return defaultSettings();

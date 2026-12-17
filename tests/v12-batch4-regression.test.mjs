@@ -66,9 +66,13 @@ test('RT-04 返修前预检：已花 + 返修预留超过美元上限时，暂�
       ],
     });
     // 未知单价（保守上界约 $0.467/次预留）；上限 $0.50；U1 花 $0.10 后返修预检将超限
+    const legacyBudget = { ...compiled.budget, limitTokens: 15_000, autoMilestone: false, usdLimit: 0.5 };
+    delete legacyBudget.smartBudget;
+    delete legacyBudget.totalLimitTokens;
     const plan = {
       ...compiled,
-      budget: { ...compiled.budget, limitTokens: 10_000_000, usdLimit: 0.5 },
+      // 工作额度只给 1.5 万 token：首次派发时够用，U1 用量入账后就会在返修前触到真实上限。
+      budget: legacyBudget,
       foundation: {
         switches: defaultSettings().foundation,
         effortMode: 'adaptive',
@@ -154,7 +158,8 @@ test('RT-04 返修前预检：已花 + 返修预留超过美元上限时，暂�
     });
     assert.equal(out.state, 'paused_budget');
     assert.equal(continueCalled, false, '返修预检不过时不得继续调用模型花钱');
-    assert.match(out.budget.pausedReason ?? '', /美元预算预检未通过/);
+    assert.match(out.budget.pausedReason ?? '', /工作额度|上限/);
+    assert.equal(out.budget.usdLimit, 0.5, '旧美元记录保留，但不参与暂停');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

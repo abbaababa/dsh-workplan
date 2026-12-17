@@ -17,6 +17,22 @@ import { WorkplanServiceV12 } from '../lib/service/service.js';
 const RANK = { off: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 const ALL_EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
 
+function auditReply(prompt) {
+  if (typeof prompt === 'string' && prompt.includes('最终成品核对裁判')) {
+    const ids = [...new Set(prompt.match(/\[A\d+\]/g) ?? [])].map((s) => s.slice(1, -1));
+    return {
+      approved: true,
+      summary: '全部断言已逐条核对',
+      gaps: [],
+      ...(ids.length > 0
+        ? { assertions: ids.map((id) => ({ id, verdict: 'ok', reason: '依据：正文' })) }
+        : {}),
+      auditState: 'semantic_audited',
+    };
+  }
+  return null;
+}
+
 function capsMock(model = 'x-model') {
   return {
     resolveModelInfo: async (provider, id) => ({
@@ -31,8 +47,10 @@ function capsMock(model = 'x-model') {
       { provider: 'muse', id: 'meta/muse-ember-1.1:free' },
       { provider: 'muse', id: 'qwen/qwen3-coder:free' },
     ],
-    stream: async function* () {
-      yield { type: 'text-delta', text: JSON.stringify({ approved: true, summary: '通过', gaps: [] }) };
+    stream: async function* (req) {
+      const prompt = req?.messages?.[0]?.content?.[0]?.text ?? '';
+      const audit = auditReply(prompt);
+      yield { type: 'text-delta', text: JSON.stringify(audit ?? { approved: true, summary: '通过', gaps: [] }) };
     },
     _model: model,
   };
@@ -51,7 +69,7 @@ function serviceCtx(overrides = {}) {
       complete: async (req) => {
         overrides.seenEfforts?.push(req.reasoningEffort);
         if (typeof req.prompt === 'string' && req.prompt.includes('最终成品核对裁判')) {
-          return { text: JSON.stringify({ approved: true, summary: '通过', gaps: [] }) };
+          return { text: JSON.stringify(auditReply(req.prompt)) };
         }
         const units = overrides.units ?? [
           {
@@ -420,7 +438,7 @@ test('修复·全部新能力开关关闭时可回落旧行为', async () => {
   }
 });
 
-test('修复·隔离计划的成品交付自动发布到用户目录，遇到不同内容文件只报冲突不覆盖', async () => {
+test('修复·隔离计划的成品交付遇到不同内容文件只报冲突不覆盖，并停在受阻而不是伪装完成', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wp12-fix-publish-'));
   try {
     const deliverableUnits = [
@@ -500,15 +518,18 @@ test('修复·隔离计划的成品交付自动发布到用户目录，遇到不
       return { done, origin, reportContent };
     };
 
-    // 情况一：最终位置已有不同内容文件 → 绝不覆盖，记录冲突
+    // 情况一：最终位置已有不同内容文件 → 绝不覆盖，记录冲突，且不能显示完成
     const conflictCase = await runCase('conflict', '旧报告内容，不能被静默覆盖');
-    assert.equal(conflictCase.done.state, 'done', conflictCase.done.units[0]?.failureMessage ?? '');
+    assert.equal(conflictCase.done.state, 'blocked', conflictCase.done.units[0]?.failureMessage ?? '');
+    assert.ok(
+      conflictCase.done.events.some((e) => e.text.includes('交付发布受阻')),
+      '必须留下可读的受阻原因，不能只当成功发布手记',
+    );
     assert.equal(readFileSync(join(conflictCase.origin, 'report.md'), 'utf8'), '旧报告内容，不能被静默覆盖');
     const conflictLog = conflictCase.done.foundation?.deliveryPublishLog ?? [];
     assert.equal(conflictLog.length, 1);
     assert.equal(conflictLog[0].ok, false);
     assert.equal(conflictLog[0].conflict, true);
-    assert.ok(conflictCase.done.events.some((e) => e.text.includes('交付发布提示')));
 
     // 情况二：最终位置没有同名文件 → 正常发布并写来源头
     const cleanCase = await runCase('clean', undefined);

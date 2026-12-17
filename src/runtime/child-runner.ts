@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AssignedModelRef, Capability, FactorItem, UnitReport, UnitSpec } from '../core/types.js';
 import type { PlanId, UnitId } from '../core/ids.js';
+import { formatEffortChineseLabel } from '../economy/effort.js';
 import { computeOutputsFingerprint, runDeterministicChecks } from '../verify/checks.js';
 import {
   resolveOptionalService,
@@ -13,6 +14,15 @@ import {
   type SubagentManagerLike,
   type TokenMeterServiceLike,
 } from './host-types.js';
+
+/** 一次子任务运行/续跑回合的最长等待。到点仍无收尾就自动停下，绝不无限挂起。 */
+const CHILD_TURN_TIMEOUT_MS = 20 * 60_000;
+
+function childTurnTimeoutError(ms: number): Error {
+  const error = new Error(`子任务在 ${Math.max(1, Math.round(ms / 60_000))} 分钟内没有完成收尾，已自动停止并保留现场`);
+  error.name = 'ChildTurnTimeoutError';
+  return error;
+}
 
 export interface ChildTurnEnd {
   readonly stopReason: string;
@@ -57,14 +67,25 @@ export interface ActiveChildBinding {
   readonly unitSpec: UnitSpec;
   cwd?: string;
   planFactors?: readonly FactorItem[];
+  /** 父代理真实可见、子代理可继承的工具名。用于在 DSH 联网工具异步就绪前提前留好门。 */
+  hostToolNames?: readonly string[];
+  /** 父代理 ID，供每个步骤前刷新工具门禁时重新读取父代理当前工具。 */
+  parentAgentId?: string;
+  /** 当前已经安装的白名单，刷新时用来判断是否需要重装。 */
+  allowedToolNames?: readonly string[];
+  /** 上一次尝试安装但被宿主拒绝的白名单，防止每个步骤都重复撞同一扇门。 */
+  lastAttemptedToolNames?: readonly string[];
   model: AssignedModelRef;
   wireEffort?: string;
   agent?: DshAgentLike;
+  activationReceipt?: SubagentActivationReceipt;
   restrictDisposer?: () => void;
   suppressDisposer?: () => void;
   concludeDisposer?: () => void;
   postPassSpinDisposer?: () => void;
   usageListenerDisposer?: () => void;
+  /** 每次收到新的 assistant/message 用量时通知调度器及时入账（替代固定 15 秒轮询）。 */
+  onUsage?: () => void;
   inTurnRejectCount: number;
   verifiedPassFingerprint?: string;
   postPassZeroGainScore: number;
@@ -139,6 +160,7 @@ function isDeniedForChild(toolName: string): boolean {
 export function allowedToolsForCapabilities(
   capabilities: readonly Capability[],
   inheritedTools?: readonly string[],
+  hostTools?: readonly string[],
 ): string[] {
   const candidates = new Set<string>(['dsh_workplan_report']);
   for (const cap of capabilities) {
@@ -146,20 +168,44 @@ export function allowedToolsForCapabilities(
       candidates.add(candidate);
     }
   }
-  if (!inheritedTools || inheritedTools.length === 0) {
+  // 旧调用只传 inheritedTools：保持原语义（没有任何线索时列出能力候选，由上层决定）。
+  const offeredNames = new Set<string>([...(inheritedTools ?? []), ...(hostTools ?? [])]);
+  if (offeredNames.size === 0) {
     return [...candidates];
   }
 
+  // 关键修复：hostTools 是父代理此刻真实可继承的工具。DSH 的联网工具要等异步就绪检查过了
+  // 才会出现在子代理的可见列表里；如果只看“此刻子代理看得见什么”，就会漏掉它。
+  // 把 hostTools 也放进“宿主可提供”集合，就能提前把 web_search/web_fetch 写进白名单；
+  // DSH 允许白名单提前点名“稍后才加入子代理的继承工具”，不会扩大权限。
   const allowed: string[] = [];
-  const seen = new Set<string>();
-  for (const toolName of inheritedTools) {
-    if (!toolName || seen.has(toolName) || isDeniedForChild(toolName)) continue;
-    if (candidates.has(toolName)) {
-      seen.add(toolName);
-      allowed.push(toolName);
-    }
+  for (const toolName of candidates) {
+    if (!offeredNames.has(toolName) || isDeniedForChild(toolName)) continue;
+    allowed.push(toolName);
   }
   return allowed;
+}
+
+const READ_ONLY_CHILD_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'grep',
+  'glob',
+  'ls',
+  'find_by_name',
+  'list_dir',
+  'web_search',
+  'web_fetch',
+  'search_web',
+  'read_url',
+  'read_image',
+]);
+
+/** 只有可能改动产物的工具才需要重读并哈希文件；未知工具按“可能改动”保守处理。 */
+export function toolMayMutateOutputs(toolName: string): boolean {
+  if (READ_ONLY_CHILD_TOOLS.has(toolName)) return false;
+  return true;
 }
 
 function posUsageInt(v: unknown): number {
@@ -184,6 +230,8 @@ export class ChildRunner {
     childId?: string;
     cwd?: string;
     planFactors?: readonly FactorItem[];
+    hostToolNames?: readonly string[];
+    parentAgentId?: string;
   }): ActiveChildBinding {
     const childId = params.childId ?? `wp12-child-${randomUUID()}`;
     const binding: ActiveChildBinding = {
@@ -193,6 +241,8 @@ export class ChildRunner {
       unitSpec: params.unitSpec,
       ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
       ...(params.planFactors !== undefined ? { planFactors: params.planFactors } : {}),
+      ...(params.hostToolNames !== undefined ? { hostToolNames: params.hostToolNames } : {}),
+      ...(params.parentAgentId !== undefined ? { parentAgentId: params.parentAgentId } : {}),
       model: params.model,
       ...(params.wireEffort !== undefined ? { wireEffort: params.wireEffort } : {}),
       inTurnRejectCount: 0,
@@ -256,6 +306,57 @@ export class ChildRunner {
       return;
     }
 
+    const isMutating = toolMayMutateOutputs(params.toolName);
+    if (!isMutating) {
+      // 只读/联网工具不可能改动磁盘产物：未通过本地验收前无需读文件；
+      // 通过验收后也直接沿用已验证的指纹，只累计“重复自检”分数，避免每次工具返回都重读并哈希全部成品。
+      if (!binding.verifiedPassFingerprint) return;
+      const targetPath = String(
+        params.args?.file_path ?? params.args?.path ?? params.args?.pattern ?? params.args?.command ?? '',
+      ).slice(0, 160);
+      const sig = `${params.toolName}:${targetPath}`;
+      const isOwnOutputRead =
+        params.toolName === 'read' &&
+        binding.unitSpec.outputs.some(
+          (o) =>
+            targetPath === o ||
+            targetPath.endsWith(`/${o}`) ||
+            targetPath.endsWith(`\\${o}`) ||
+            targetPath.endsWith(o),
+        );
+      const isRepeat = binding.seenPostPassInspections.has(sig);
+      const weight = isOwnOutputRead || isRepeat ? 1.5 : 1.0;
+
+      binding.seenPostPassInspections.add(sig);
+      binding.postPassZeroGainScore += weight;
+
+      if (
+        binding.postPassZeroGainScore >= 3.0 &&
+        !binding.postPassSpinDisposer &&
+        binding.agent?.ctx?.tools?.guard
+      ) {
+        try {
+          const disp = binding.agent.ctx.tools.guard((exec) => {
+            if (exec.name === 'dsh_workplan_report') return undefined;
+            if (exec.name === 'write' || exec.name === 'edit' || exec.name === 'apply_patch') {
+              this.releasePostPassSpinGuard(binding);
+              binding.postPassZeroGainScore = 0;
+              binding.seenPostPassInspections.clear();
+              return undefined;
+            }
+            return {
+              reason:
+                '【宿主 0 额度验真通行证】系统已对你的磁盘产物完成全量结构、字段、标签/CSS样式与洁净度核验（100% 通过，产物字节指纹未变且无任何报错）。请勿继续重复读取自检以免白白消耗额度；若确实发现问题可直接调用 edit/write 修改，否则请立即调用 dsh_workplan_report 提交交卷！',
+            };
+          });
+          if (typeof disp === 'function') binding.postPassSpinDisposer = disp;
+        } catch {
+          // 兼容无 guard 的宿主替身
+        }
+      }
+      return;
+    }
+
     const fp = computeOutputsFingerprint(binding.cwd, binding.unitSpec.outputs);
     if (!fp) {
       delete binding.verifiedPassFingerprint;
@@ -275,48 +376,10 @@ export class ChildRunner {
       return;
     }
 
-    const isMutatingTool =
-      params.toolName === 'write' || params.toolName === 'edit' || params.toolName === 'apply_patch';
-    if (isMutatingTool) {
-      binding.postPassZeroGainScore = 0;
-      binding.seenPostPassInspections.clear();
-      this.releasePostPassSpinGuard(binding);
-      return;
-    }
-
-    const targetPath = String(
-      params.args?.file_path ?? params.args?.path ?? params.args?.pattern ?? params.args?.command ?? '',
-    ).slice(0, 160);
-    const sig = `${params.toolName}:${targetPath}`;
-    const isOwnOutputRead =
-      params.toolName === 'read' &&
-      binding.unitSpec.outputs.some((o) => targetPath === o || targetPath.endsWith(`/${o}`) || targetPath.endsWith(`\\${o}`) || targetPath.endsWith(o));
-    const isRepeat = binding.seenPostPassInspections.has(sig);
-    const weight = isOwnOutputRead || isRepeat ? 1.5 : 1.0;
-
-    binding.seenPostPassInspections.add(sig);
-    binding.postPassZeroGainScore += weight;
-
-    if (binding.postPassZeroGainScore >= 3.0 && !binding.postPassSpinDisposer && binding.agent?.ctx?.tools?.guard) {
-      try {
-        const disp = binding.agent.ctx.tools.guard((exec) => {
-          if (exec.name === 'dsh_workplan_report') return undefined;
-          if (exec.name === 'write' || exec.name === 'edit' || exec.name === 'apply_patch') {
-            this.releasePostPassSpinGuard(binding);
-            binding.postPassZeroGainScore = 0;
-            binding.seenPostPassInspections.clear();
-            return undefined;
-          }
-          return {
-            reason:
-              '【宿主 0 额度验真通行证】系统已对你的磁盘产物完成全量结构、字段、标签/CSS样式与洁净度核验（100% 通过，产物字节指纹未变且无任何报错）。请勿继续重复读取自检以免白白消耗额度；若确实发现问题可直接调用 edit/write 修改，否则请立即调用 dsh_workplan_report 提交交卷！',
-          };
-        });
-        if (typeof disp === 'function') binding.postPassSpinDisposer = disp;
-      } catch {
-        // 兼容无 guard 的宿主替身
-      }
-    }
+    // 会改文件的工具即使这次没改内容，也要给后续修补留出机会，不能一直锁在“已通过”的门里。
+    binding.postPassZeroGainScore = 0;
+    binding.seenPostPassInspections.clear();
+    this.releasePostPassSpinGuard(binding);
   }
 
   private recordAssistantEventUsage(binding: ActiveChildBinding, event: unknown): void {
@@ -339,6 +402,11 @@ export class ChildRunner {
     binding.cumulativeUsage.outputTokens += outTok;
     binding.cumulativeUsage.cacheReadTokens += readTok;
     binding.cumulativeUsage.cacheWriteTokens += writeTok;
+    try {
+      binding.onUsage?.();
+    } catch {
+      // 实时入账失败不能打断子助手正在做的事，调度器仍有低频兜底。
+    }
   }
 
   /**
@@ -443,6 +511,123 @@ export class ChildRunner {
     return this.bindings.get(sessionId);
   }
 
+  private childVisibleToolNames(agent: DshAgentLike): string[] {
+    const tools = agent.ctx?.tools;
+    if (typeof tools?.getAll !== 'function') return [];
+    try {
+      return tools
+        .getAll(agent)
+        .map((t) => t?.name)
+        .filter((n): n is string => typeof n === 'string' && n.length > 0 && n !== 'run_code');
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 给子代理安装精简白名单。关键点：白名单的来源同时包含“子代理此刻看得见的工具”和
+   * “父代理真实可继承的工具”。DSH 的 web_search/web_fetch 是异步检查就绪后才加入子代理的；
+   * 只按创建瞬间的可见列表写白名单，会把稍后才到达的联网工具永久挡在门外。
+   */
+  private installToolGate(
+    agent: DshAgentLike,
+    binding: ActiveChildBinding,
+    hostToolNames?: readonly string[],
+  ): void {
+    const agentCtx = agent.ctx;
+    if (!agentCtx || typeof agentCtx.tools?.restrict !== 'function') return;
+    const visible = this.childVisibleToolNames(agent);
+    const host = [
+      ...new Set(
+        [...(binding.hostToolNames ?? []), ...(hostToolNames ?? []), 'dsh_workplan_report'].filter(
+          (name): name is string => typeof name === 'string' && name.length > 0 && name !== 'run_code',
+        ),
+      ),
+    ];
+    const allow = allowedToolsForCapabilities(binding.unitSpec.capabilities, visible, host);
+    const previousAllow = binding.allowedToolNames;
+    const previousDisposer = binding.restrictDisposer;
+    try {
+      previousDisposer?.();
+    } catch {
+      // 旧门禁已失效不影响下面重新安装
+    }
+    delete binding.restrictDisposer;
+    delete binding.allowedToolNames;
+    binding.lastAttemptedToolNames = allow;
+
+    if (allow.length > 0) {
+      try {
+        const disp = agentCtx.tools.restrict({ allow });
+        if (typeof disp === 'function') binding.restrictDisposer = disp;
+        binding.allowedToolNames = allow;
+        return;
+      } catch {
+        // allow 里可能有当前继承链不认识的名字（宿主把联网工具放在另一个预设层）；
+        // 先退回“当前确实看得见的工具”，绝不让整步子代理因门禁安装失败而死掉。
+        const visibleAllow = allow.filter((name) => visible.includes(name));
+        if (visibleAllow.length > 0 && visibleAllow.length !== allow.length) {
+          try {
+            const disp = agentCtx.tools.restrict({ allow: visibleAllow });
+            if (typeof disp === 'function') binding.restrictDisposer = disp;
+            binding.allowedToolNames = visibleAllow;
+            return;
+          } catch {
+            // 继续走恢复/兜底
+          }
+        }
+      }
+    }
+
+    if (previousAllow && previousAllow.length > 0) {
+      try {
+        const disp = agentCtx.tools.restrict({ allow: previousAllow });
+        if (typeof disp === 'function') binding.restrictDisposer = disp;
+        binding.allowedToolNames = previousAllow;
+        return;
+      } catch {
+        // 旧白名单也装不回去时，至少用 deny 兜底
+      }
+    }
+    try {
+      const disp = agentCtx.tools.restrict({ deny: CHILD_DENY_ROOT_TOOLS });
+      if (typeof disp === 'function') binding.restrictDisposer = disp;
+    } catch {
+      // 兼容无 restrict 的轻量宿主替身
+    }
+  }
+
+  /**
+   * 每个子任务步骤开始前重新核对工具门禁。
+   * 适用场景：插件要在子代理创建后才收到父代理新增的工具（典型是联网工具异步就绪）、
+   * 或者宿主热重载后工具目录变化。没有变化时零操作，不反复叠门禁层。
+   */
+  refreshChildToolGate(agent: DshAgentLike, ctx: DshContext): boolean {
+    const binding = this.bindings.get(agent.id) ?? this.bindings.get(agent.session.id);
+    if (!binding || !agent.ctx || typeof agent.ctx.tools?.restrict !== 'function') return false;
+    const agents = resolveOptionalService<{ get(id: string): DshAgentLike | undefined }>(ctx, 'agents');
+    const parent = binding.parentAgentId ? agents?.get(binding.parentAgentId) : undefined;
+    const liveParentTools = parent ? this.childVisibleToolNames(parent) : [];
+    const host = [...new Set([...(binding.hostToolNames ?? []), ...liveParentTools, 'dsh_workplan_report'])];
+    const hostChanged =
+      host.length !== (binding.hostToolNames?.length ?? 0) ||
+      host.some((name, i) => binding.hostToolNames?.[i] !== name);
+    if (hostChanged) {
+      binding.hostToolNames = host;
+    }
+    const visible = this.childVisibleToolNames(agent);
+    const allow = allowedToolsForCapabilities(binding.unitSpec.capabilities, visible, host);
+    const current = binding.allowedToolNames ?? [];
+    const same = (a: readonly string[], b: readonly string[]): boolean =>
+      a.length === b.length && a.every((name, i) => b[i] === name);
+    if (same(allow, current)) return false;
+    // 同一份白名单已经被宿主拒绝过一次（例如某个工具在另一套预设里），
+    // 不要每个步骤都重复撞墙；等宿主工具清单真的变化时再试。
+    if (binding.lastAttemptedToolNames && same(allow, binding.lastAttemptedToolNames)) return false;
+    this.installToolGate(agent, binding, host);
+    return true;
+  }
+
   /** 在 `agent/created`（包括首次创建及 DSH 休眠唤醒恢复）时安装精简工具白名单、静默上下文与用量监听。 */
   onAgentCreated(agent: DshAgentLike, hostToolNames?: readonly string[]): boolean {
     const binding = this.bindings.get(agent.id) ?? this.bindings.get(agent.session.id);
@@ -454,6 +639,8 @@ export class ChildRunner {
     binding.suppressDisposer?.();
     binding.usageListenerDisposer?.();
     delete binding.restrictDisposer;
+    delete binding.allowedToolNames;
+    delete binding.lastAttemptedToolNames;
     delete binding.suppressDisposer;
     delete binding.usageListenerDisposer;
 
@@ -477,38 +664,7 @@ export class ChildRunner {
           // 兼容无 suppressRuntimeContext 的宿主/替身
         }
       }
-      if (typeof agentCtx.tools?.restrict === 'function') {
-        try {
-          const childInherited =
-            typeof agentCtx.tools.getAll === 'function'
-              ? agentCtx.tools
-                  .getAll(agent)
-                  .map((t) => t?.name)
-                  .filter((n): n is string => typeof n === 'string' && n.length > 0 && n !== 'run_code')
-              : (hostToolNames ?? []).filter((n) => n !== 'run_code');
-
-          if (childInherited.length > 0) {
-            const allow = allowedToolsForCapabilities(binding.unitSpec.capabilities, childInherited);
-            if (allow.length > 0 && allow.length < childInherited.length) {
-              const disp = agentCtx.tools.restrict({ allow });
-              if (typeof disp === 'function') binding.restrictDisposer = disp;
-            } else {
-              const disp = agentCtx.tools.restrict({ deny: CHILD_DENY_ROOT_TOOLS });
-              if (typeof disp === 'function') binding.restrictDisposer = disp;
-            }
-          } else {
-            const disp = agentCtx.tools.restrict({ deny: CHILD_DENY_ROOT_TOOLS });
-            if (typeof disp === 'function') binding.restrictDisposer = disp;
-          }
-        } catch {
-          try {
-            const disp = agentCtx.tools.restrict({ deny: CHILD_DENY_ROOT_TOOLS });
-            if (typeof disp === 'function') binding.restrictDisposer = disp;
-          } catch {
-            // ignore
-          }
-        }
-      }
+      this.installToolGate(agent, binding, hostToolNames);
     }
     return true;
   }
@@ -613,6 +769,8 @@ export class ChildRunner {
     prompt: string;
     cwd?: string;
     signal?: AbortSignal;
+    /** 测试/调试可缩短；默认 20 分钟一次子任务收尾上限。 */
+    turnTimeoutMs?: number;
   }): Promise<{ readonly receipt: SubagentActivationReceipt; readonly report: UnitReport; readonly outcome: ChildRunOutcome }> {
     const { ctx, parent, binding, prompt, cwd, signal } = params;
     const subagents = this.resolveSubagents(ctx);
@@ -630,6 +788,11 @@ export class ChildRunner {
 
     const controller = new AbortController();
     const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const timeoutMs = params.turnTimeoutMs ?? CHILD_TURN_TIMEOUT_MS;
+    const timeoutTimer = setTimeout(() => {
+      controller.abort(childTurnTimeoutError(timeoutMs));
+    }, Math.max(1, timeoutMs));
+    timeoutTimer.unref?.();
     const abortHandler = (): void => {
       try {
         subagents.interrupt?.(binding.childId, parent);
@@ -652,7 +815,9 @@ export class ChildRunner {
         parent,
         prompt: promptBlocks,
         delivery: 'caller',
-        label: `${binding.unitId} · ${binding.unitSpec.title}`,
+        label: `${binding.unitId} · ${binding.unitSpec.title} · ${
+          binding.wireEffort !== undefined ? `实际档：${formatEffortChineseLabel(binding.wireEffort)}` : '档位未下发'
+        }`,
         childId: binding.childId,
         cwd: resolvedCwd,
         ...depthField,
@@ -690,6 +855,7 @@ export class ChildRunner {
       const report = outcome.kind === 'reported' ? outcome.report : outcome.fallbackReport;
       return { receipt, report, outcome };
     } finally {
+      clearTimeout(timeoutTimer);
       if (!settled) {
         delete binding.reportWaiter;
       }
@@ -710,6 +876,8 @@ export class ChildRunner {
       readonly wireEffort?: string;
     };
     signal?: AbortSignal;
+    /** 测试/调试可缩短；默认 20 分钟一次续跑回合上限。 */
+    turnTimeoutMs?: number;
   }): Promise<UnitReport & { readonly __outcome?: ChildRunOutcome }> {
     const { ctx, parent, binding, patchPrompt, nextSelection, signal } = params;
     const subagents = this.resolveSubagents(ctx);
@@ -717,7 +885,8 @@ export class ChildRunner {
       throw new Error('当前宿主不支持原地热续跑通信');
     }
 
-    const effectiveSignal = signal ?? new AbortController().signal;
+    const controller = new AbortController();
+    const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     if (effectiveSignal.aborted) {
       throw effectiveSignal.reason ?? new Error('aborted');
     }
@@ -755,6 +924,7 @@ export class ChildRunner {
     delete binding.latestReport;
 
     let cancelHandler: (() => void) | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const nextReportPromise = new Promise<ChildRunOutcome>((resolve, reject) => {
         binding.reportWaiter = {
@@ -796,6 +966,12 @@ export class ChildRunner {
         effectiveSignal.addEventListener('abort', cancelHandler, { once: true });
       });
 
+      const timeoutMs = params.turnTimeoutMs ?? CHILD_TURN_TIMEOUT_MS;
+      timeoutTimer = setTimeout(() => {
+        controller.abort(childTurnTimeoutError(timeoutMs));
+      }, Math.max(1, timeoutMs));
+      timeoutTimer.unref?.();
+
       await subagents.sendMessage(
         parent,
         binding.childId,
@@ -809,6 +985,7 @@ export class ChildRunner {
       Object.defineProperty(report, '__outcome', { value: outcome, enumerable: false, configurable: true });
       return report as UnitReport & { readonly __outcome?: ChildRunOutcome };
     } finally {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
       delete binding.reportWaiter;
       delete binding.turnEndWaiter;
       if (cancelHandler) effectiveSignal.removeEventListener('abort', cancelHandler);
@@ -834,6 +1011,32 @@ export class ChildRunner {
       } catch {
         // 清理失败不影响主流程
       }
+    }
+  }
+
+  /** 收卷后不撕工牌：释放临时收尾门，保留绑定，让同一子步骤还能提交修订版报告。 */
+  retainBinding(childId: string, receipt?: SubagentActivationReceipt): void {
+    const binding = this.bindings.get(childId);
+    if (!binding) return;
+    if (receipt) binding.activationReceipt = receipt;
+    this.releaseConcludeGuard(childId);
+    this.releasePostPassSpinGuard(binding);
+  }
+
+  /** 归档、取消或插件卸载时，才真正收回该计划全部修订通道。 */
+  async disposePlanBindings(planId: PlanId | string): Promise<void> {
+    const ids = [...this.bindings.values()].filter((b) => b.planId === planId).map((b) => b.childId);
+    for (const id of ids) {
+      const receipt = this.bindings.get(id)?.activationReceipt;
+      await this.disposeBinding(id, receipt);
+    }
+  }
+
+  async disposeAllBindings(): Promise<void> {
+    const ids = [...this.bindings.keys()];
+    for (const id of ids) {
+      const receipt = this.bindings.get(id)?.activationReceipt;
+      await this.disposeBinding(id, receipt);
     }
   }
 }

@@ -81,7 +81,16 @@ function ctxFor() {
     llm: {
       complete: async (req) => {
         if (typeof req.prompt === 'string' && req.prompt.includes('最终成品核对裁判')) {
-          return { text: JSON.stringify({ approved: true, summary: '通过', gaps: [] }) };
+          const ids = [...new Set(req.prompt.match(/\[A\d+\]/g) ?? [])].map((s) => s.slice(1, -1));
+          return {
+            text: JSON.stringify({
+              approved: true,
+              summary: '全部断言已逐条核对',
+              gaps: [],
+              assertions: ids.map((id) => ({ id, verdict: 'ok', reason: '依据：正文' })),
+              auditState: 'semantic_audited',
+            }),
+          };
         }
         return { text: '{}' };
       },

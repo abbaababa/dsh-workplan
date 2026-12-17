@@ -25,9 +25,11 @@ import {
 import { SCHEMA_VERSION } from '../core/types.js';
 import { appendPlanEvent } from '../core/events.js';
 import { assessUnitComplexity, normalizeReasoningEffort } from '../economy/effort.js';
-import { createBudgetState, emptyUsage } from '../economy/ledger.js';
+import { emptyUsage } from '../economy/ledger.js';
+import { createSmartBudget, type BudgetHistorySample } from '../economy/smart-budget.js';
 import { normalizeCharsBounds } from '../verify/checks.js';
 import { assignClauseCoverage } from './clarification.js';
+import { buildTaskCharter, charterPromptBlock } from '../core/charter.js';
 import { parseFactorDiscoveryJson } from './factor-discovery.js';
 
 const MIN_UNITS = 2;
@@ -127,6 +129,9 @@ export function buildJointDiscoveryAndPlanPrompt(
       ],
     }),
     '',
+    charterPromptBlock(buildTaskCharter(ledger)),
+    '',
+    '【用户融合需求全文】',
     ledger.fusedBrief,
   ].join('\n');
 }
@@ -191,6 +196,9 @@ export function buildPlannerPrompt(
       ],
     }),
     '',
+    charterPromptBlock(buildTaskCharter(ledger)),
+    '',
+    '【用户融合需求全文】',
     ledger.fusedBrief,
   ].join('\n');
 }
@@ -357,6 +365,8 @@ export interface CompilePlanParams {
   readonly availableCapabilities: readonly Capability[];
   readonly settings: WorkplanSettingsV12;
   readonly title?: string;
+  /** 本机历史子步骤真实用量；只用于估算，不传给模型，也不产生额外调用。 */
+  readonly budgetHistory?: readonly BudgetHistorySample[];
 }
 
 export function compilePlanDraft(params: CompilePlanParams): PlanV12 {
@@ -538,6 +548,7 @@ export function compilePlanDraft(params: CompilePlanParams): PlanV12 {
     title,
     state: 'ready',
     decompositionRationale: rationale,
+    charter: buildTaskCharter(updatedLedger),
     availableCapabilities: [...params.availableCapabilities],
     ledger: updatedLedger,
     compiledLedgerRevision: updatedLedger.revision,
@@ -545,7 +556,7 @@ export function compilePlanDraft(params: CompilePlanParams): PlanV12 {
     contract,
     blackboard: [],
     units,
-    budget: createBudgetState(params.settings.defaultBudgetTokens, params.settings.usdLimitPerTask),
+    budget: createSmartBudget(units, params.settings, params.budgetHistory),
     usage: emptyUsage(),
     pendingQuestions: [],
     events: [
@@ -733,7 +744,7 @@ function tryParsePlannerJson(raw: string | undefined): {
 }
 
 /**
- * ①大步裂解（12.2.1 智能拆解增补）：把一个修补两轮仍不通过的受阻大步骤，
+ * ①大步裂解（12.3.0 智能拆解增补）：把一个修补两轮仍不通过的受阻大步骤，
  * 按其验收缺口裂解成 2~3 个链式小步骤（一道大菜总做砸，就拆成备料/烹制/摆盘三道小工序）。
  * - 中间小步：目标单一、只专注消化分到的缺口并写出中间产物（轻/中档即可）；
  * - 收尾小步：完整继承原步骤的目标、产物、校验、要素/条款责任与成品标记；

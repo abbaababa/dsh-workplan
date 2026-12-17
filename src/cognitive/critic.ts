@@ -1,5 +1,7 @@
 import type { CriticGap, CriticReport, PlanV12, UnitRuntime } from '../core/types.js';
 import { asFactorId } from '../core/ids.js';
+import { charterPromptBlock } from '../core/charter.js';
+import { parseJsonTolerant } from '../verify/assertions.js';
 
 /**
  * 构建最终交付物语义终审提示词：
@@ -26,6 +28,8 @@ export function buildDeliverableCriticPrompt(
     '【用户融合需求条款】',
     clauseLines.join('\n'),
     '',
+    charterPromptBlock(plan.charter),
+    '',
     '【全方位要素清单】',
     factorLines.join('\n'),
     '',
@@ -42,17 +46,10 @@ export function parseCriticResponse(
   deliverableUnit: UnitRuntime,
   now = Date.now(),
 ): CriticReport {
-  const match = /\{[\s\S]*\}/.exec(rawText);
-  if (match) {
-    try {
-      const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+  try {
+    const parsed = parseJsonTolerant(rawText);
+    if (parsed) {
       const approved = Boolean(parsed.approved);
-      const summary =
-        typeof parsed.summary === 'string' && parsed.summary.trim()
-          ? parsed.summary.trim()
-          : approved
-            ? '最终成品已对照需求与全维度清单核对通过。'
-            : '发现部分关键内容需要原地补齐。';
       const gaps: CriticGap[] = [];
       if (Array.isArray(parsed.gaps)) {
         for (const item of parsed.gaps) {
@@ -64,6 +61,7 @@ export function parseCriticResponse(
           const fid = typeof r.factorId === 'string' && r.factorId.trim() ? asFactorId(r.factorId.trim()) : undefined;
           const cid = typeof r.clauseId === 'string' && r.clauseId.trim() ? r.clauseId.trim() : undefined;
           gaps.push({
+            kind: 'content',
             ...(fid ? { factorId: fid } : {}),
             ...(cid ? { clauseId: cid } : {}),
             issue,
@@ -71,24 +69,41 @@ export function parseCriticResponse(
           });
         }
       }
+      const finalApproved = approved && gaps.length === 0;
+      const rawSummary =
+        typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : undefined;
+      const summary =
+        approved && gaps.length > 0
+          ? '终审结果自相矛盾：文字说通过，却同时列出缺口，按未通过处理。'
+          : rawSummary ??
+            (finalApproved ? '最终成品已对照需求与全维度清单核对通过。' : '发现部分关键内容需要原地补齐。');
       return {
-        approved: approved && gaps.length === 0,
+        approved: finalApproved,
         summary,
         deliverableUnitId: deliverableUnit.spec.id,
         gaps,
         checkedAt: now,
+        auditState: 'structure_only',
       };
-    } catch {
-      // 解析失败时下面做安全核对
     }
+  } catch {
+    // 解析失败只能是“不知道”，绝不能当成通过。
   }
 
   return {
-    approved: true,
-    summary: '最终成品已通过结构与交付核对。',
+    approved: false,
+    summary: '终审返回无法解析，按未验证处理，不能判为通过。',
     deliverableUnitId: deliverableUnit.spec.id,
-    gaps: [],
+    gaps: [
+      {
+        kind: 'channel',
+        issue: '终审返回无法解析',
+        patchInstruction: '成品保持原样，只重试终审，不要改写成品。',
+      },
+    ],
     checkedAt: now,
+    auditState: 'unverified',
+    auditUnparsable: true,
   };
 }
 

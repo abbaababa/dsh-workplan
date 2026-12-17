@@ -57,11 +57,12 @@ test('v12.1.0 智能推理选档：精准对齐 DeepSeek / Qwen / 全五档 / �
   const balCollect = resolveEffectiveEffort({ spec: collectSpec, policy: 'balanced', capabilities: fullCaps });
   assert.equal(balCollect.wireEffort, 'low');
 
-  // 4) 非推理免费模型（supported: false）：绝不传 reasoningEffort，显示「模型固定档」
+  // 4) DSH 没给出可调档位（supported: false）：绝不传 reasoningEffort，如实显示「档位未下发」
   const fixedDecision = resolveEffectiveEffort({ spec: synthSpec, policy: 'quality_first', capabilities: fixedCaps });
   assert.equal(fixedDecision.wireEffort, undefined);
   assert.equal(fixedDecision.displayEffort, 'fixed');
-  assert.equal(formatEffortChineseLabel(fixedDecision.displayEffort), '模型固定档');
+  assert.equal(formatEffortChineseLabel(fixedDecision.displayEffort), '档位未下发');
+  assert.match(fixedDecision.reason, /未下发推理档位/);
 
   // 5) 三套用户偏好策略差异验证（ultra_saver vs quality_first）
   const analyzeSpec = makeUnit({ id: 'U3', role: 'analyze', effort: 'high', complexityScore: 76 });
@@ -69,6 +70,47 @@ test('v12.1.0 智能推理选档：精准对齐 DeepSeek / Qwen / 全五档 / �
   const qual = resolveEffectiveEffort({ spec: analyzeSpec, policy: 'quality_first', capabilities: fullCaps });
   assert.equal(ultra.wireEffort, 'medium');
   assert.equal(qual.wireEffort, 'high');
+});
+
+
+test('P0修复：返修升档候选不得越过用户上限；固定档位说明写实际下发值', () => {
+  const qwenCaps = { supported: true, efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'medium' };
+  const synthSpec = makeUnit({
+    id: 'U4',
+    role: 'synthesize',
+    deliverable: true,
+    effort: 'high',
+    complexityScore: 80,
+    factorIds: ['F1', 'F2', 'F3', 'F4'],
+  });
+
+  // 初始 high 在 low/medium/xhigh 阶梯上会映射到 medium（受 high 上限约束）。
+  // 返修再升一档的候选是 xhigh，高于上限 high，必须停住而不是直接下发。
+  const repaired = resolveEffectiveEffort({
+    spec: synthSpec,
+    policy: 'balanced',
+    capabilities: qwenCaps,
+    ceiling: 'high',
+    mode: 'adaptive',
+    repairRound: 1,
+  });
+  assert.equal(repaired.wireEffort, 'medium', '返修候选 xhigh 超过上限 high，必须保留 medium');
+  assert.equal(repaired.withinCeiling, true);
+  assert.equal(repaired.escalated, false, '没有在上限内成功升档时不能声称已加力');
+
+  // 固定档位模式请求 high，但模型真实可用档位为 low/medium/xhigh；实际只能是 medium。
+  const fixed = resolveEffectiveEffort({
+    spec: synthSpec,
+    policy: 'balanced',
+    capabilities: qwenCaps,
+    ceiling: 'high',
+    mode: 'fixed',
+  });
+  assert.equal(fixed.wireEffort, 'medium');
+  assert.equal(fixed.withinCeiling, true);
+  assert.match(fixed.reason, /你选了「high」/);
+  assert.match(fixed.reason, /实际下发「medium」/);
+  assert.doesNotMatch(fixed.reason, /不降不升/, '不能把 high 说成未被调整');
 });
 
 test('v12.1.0 精准破坏性护栏不误杀“股票交易日/报告覆盖”，且只有质量返修才精准升档', () => {

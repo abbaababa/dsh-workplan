@@ -18,6 +18,20 @@ import { executePlanLoop } from '../lib/runtime/scheduler.js';
 import { defaultSettings, WorkplanStoreV12 } from '../lib/runtime/store.js';
 import { apply } from '../lib/host.js';
 
+function auditReplyFromPrompt(prompt) {
+  const ids = [...new Set(String(prompt).match(/\[A\d+\]/g) ?? [])].map((s) => s.slice(1, -1));
+  if (ids.length > 0) {
+    return {
+      approved: true,
+      summary: '全部断言已逐条核对',
+      gaps: [],
+      assertions: ids.map((id) => ({ id, verdict: 'ok', reason: '依据：正文' })),
+      auditState: 'semantic_audited',
+    };
+  }
+  return { approved: true, summary: '终审通过', gaps: [] };
+}
+
 function createEventHub() {
   const listeners = new Map();
   return {
@@ -256,8 +270,9 @@ test('4. 复现 session-13719296：DSH 休眠 agent/disposed 后热唤醒交卷�
             defaultEffort: 'medium',
           },
         }),
-        stream: async function* () {
-          yield { type: 'text-delta', text: JSON.stringify({ approved: true, summary: '终审通过', gaps: [] }) };
+        stream: async function* (req) {
+          const prompt = req?.messages?.[0]?.content?.[0]?.text ?? '';
+          yield { type: 'text-delta', text: JSON.stringify(auditReplyFromPrompt(prompt)) };
           yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 20 } };
         },
       },
@@ -557,8 +572,9 @@ test('6. 仅在用户授权后，:free 通道连续 3 次 429 才切换到备用
       systemPrompt: { section: () => () => {}, context: () => () => {} },
       llm: {
         listModels: catalog.listModels,
-        stream: async function* () {
-          yield { type: 'text-delta', text: JSON.stringify({ approved: true, summary: '通过', gaps: [] }) };
+        stream: async function* (req) {
+          const prompt = req?.messages?.[0]?.content?.[0]?.text ?? '';
+          yield { type: 'text-delta', text: JSON.stringify(auditReplyFromPrompt(prompt)) };
         },
       },
       subagents: {
@@ -587,7 +603,11 @@ test('6. 仅在用户授权后，:free 通道连续 3 次 429 才切换到备用
             });
             return;
           }
-          writeFileSync(join(rootDir, 'workplan/res.txt'), 'ok', 'utf8');
+          writeFileSync(
+            join(rootDir, 'workplan/res.txt'),
+            '备用免费模型接力完成：2026 年测试样本共 100 条，复核通过率 100%，所有数字均有来源。',
+            'utf8',
+          );
           runner.acceptReport(childId, {
             summary: '备用免费模型接力完成',
             files: ['workplan/res.txt'],

@@ -1,4 +1,5 @@
 import type { CheckRule, PlanV12, UnitSpec } from '../core/types.js';
+import { charterPromptBlock } from '../core/charter.js';
 import { renderBlackboardDigest } from './blackboard.js';
 import { requirementsPromptBlock } from './context.js';
 
@@ -36,7 +37,11 @@ function describeCheckRule(check: CheckRule): string {
   }
 }
 
-export function buildUnitExecutionPrompt(plan: PlanV12, unit: UnitSpec): string {
+export function buildUnitExecutionPrompt(
+  plan: PlanV12,
+  unit: UnitSpec,
+  availability?: { readonly webUnavailable?: boolean },
+): string {
   const factorMap = new Map(plan.factors.map((f) => [f.id, f]));
   const assignedFactors = unit.factorIds
     .map((fid) => factorMap.get(fid))
@@ -74,6 +79,7 @@ export function buildUnitExecutionPrompt(plan: PlanV12, unit: UnitSpec): string 
     '',
     `【当前步骤】${unit.id} · ${unit.title}（角色：${unit.role}）`,
     requirementsPromptBlock(plan),
+    charterPromptBlock(plan.charter),
     `【本步目标】${unit.objective}`,
     hasShell && unit.computeToCode
       ? '【计算卸载要求】本步拥有命令行工具，所有统计、指标、情景数值计算与脚本拼装务必写短脚本跑出精确结果并存盘，禁止纯文字心算。'
@@ -82,6 +88,9 @@ export function buildUnitExecutionPrompt(plan: PlanV12, unit: UnitSpec): string 
         : '',
     hasWeb
       ? '【联网容错要求】需要实时事实时优先用联网工具交叉核验并记录来源；若 web_search 返回余额不足（HTTP 402）或不可用报错，切勿反复重试，立即改用 web_fetch 直连权威公开页面/接口抓取，仍无法获取的内容诚实写入 gaps。'
+      : '',
+    hasWeb && availability?.webUnavailable
+      ? '【联网工具状态】当前模型线路不能使用联网工具（web_search / web_fetch 暂不可用）。不要反复尝试调用它们；请基于已有资料完成能做的部分，查不到的最新事实诚实写入 gaps，绝不编造。'
       : '',
     isFinanceWebTask
       ? '【公开市场接口补充提示】直连东方财富/新浪/腾讯公开接口时，除日K与公告外也可尝试公开个股资金流向与两融接口；若确不可得，再如实记入 gaps。'

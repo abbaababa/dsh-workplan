@@ -573,7 +573,7 @@ test('5. 超预算时语义终审不执行并暂停等决定（不自动判通�
     assert.equal(criticLlmCalled, false, '超预算时不应额外调用 LLM 做语义终审');
     assert.equal(runOut.deliveryDigest, undefined, '预算未决、语义未验证时不得交付“全部通过”摘要');
     assert.match(runOut.pausedReason ?? '', /未验证|预算/);
-    assert.match(runOut.budgetSummary ?? '', /\$/);
+    assert.ok(runOut.workStamina && typeof runOut.workStamina.tokensUsed === 'number', '必须返回真实工作体力，而不是美元估算');
     const pausedPlan = serviceRef.store.loadPlan(singlePlan.id);
     assert.equal(pausedPlan?.units[0]?.state, 'done', '已完成的子步骤工作应保留');
     assert.equal(abortedToolCalls, 0);

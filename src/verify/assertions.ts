@@ -5,6 +5,7 @@ import type {
   PlanV12,
   UnitRuntime,
 } from '../core/types.js';
+import { charterPromptBlock } from '../core/charter.js';
 
 /**
  * 断言级语义审计（批次2）：
@@ -57,8 +58,22 @@ export function auditFingerprintsUnchanged(
 }
 
 /**
+ * 哪些缺口必须让交付停在“未通过”：
+ * - 预算/覆盖/通道/结构等系统缺口永远阻断；
+ * - 内容缺口里，只有 defect 阻断；成品已如实披露的 disclosed 与纯建议 advice 只展示，不逼着返工。
+ * 旧版响应没有 disposition 字段时按 defect 处理，保持严格。
+ */
+export function isBlockingCriticGap(gap: CriticGap): boolean {
+  if (gap.kind === 'advice') return false;
+  const isContentLike = gap.kind === undefined || gap.kind === 'content';
+  if (isContentLike && (gap.disposition === 'disclosed' || gap.disposition === 'advice')) return false;
+  return true;
+}
+
+/**
  * ⑧2 双采样合议：两位医生各自独立看片，再会诊裁定。
- * - 只有两位都放行、且缺口清单完全一致时才放行；任何分歧未消都不放行（approved=false）；
+ * - 只有两位都放行、且需要修的缺口清单完全一致时才放行；任何分歧未消都不放行（approved=false）；
+ * - 已如实披露的缺口/纯建议不是“需要修的缺口”，不会制造假分歧；
  * - 缺口取并集：谁发现的缺口都不能丢；
  * - disagreements 逐条说明分歧点，供会诊摘要与质量账单（reviewerDisagreements）使用。
  */
@@ -72,8 +87,8 @@ export function reconcileDualSamples(
       `两位终审对“是否放行”结论不一致（样本一=${first.approved ? '放行' : '不放行'}，样本二=${second.approved ? '放行' : '不放行'}）`,
     );
   }
-  const firstIssues = new Set(first.gaps.map((g) => g.issue));
-  const secondIssues = new Set(second.gaps.map((g) => g.issue));
+  const firstIssues = new Set(first.gaps.filter(isBlockingCriticGap).map((g) => g.issue));
+  const secondIssues = new Set(second.gaps.filter(isBlockingCriticGap).map((g) => g.issue));
   for (const issue of secondIssues) {
     if (!firstIssues.has(issue)) disagreements.push(`样本二额外发现缺口：${issue}`);
   }
@@ -212,8 +227,33 @@ export function buildAssertionAuditPrompt(params: {
   readonly batchNote?: string;
   /** 系统当前日期（YYYY-MM-DD），用于判断“数据/公告是否已发生”，避免裁判用训练截止日期误判未来。 */
   readonly today?: string;
+  /**
+   * 计划/步骤报告里已经如实登记的缺口。裁判若认为某个问题只是重复披露这些缺口，
+   * 必须引用编号和成品原文摘录，程序会核对原文确实存在；否则仍按真实缺陷处理。
+   */
+  readonly knownDisclosedGaps?: readonly { readonly id: string; readonly text: string }[];
 }): string {
-  const { plan, deliverableUnit, files, assertions, evidenceSummary, batchNote, today } = params;
+  const {
+    plan,
+    deliverableUnit,
+    files,
+    assertions,
+    evidenceSummary,
+    batchNote,
+    today,
+    knownDisclosedGaps,
+  } = params;
+  const disclosedLines = (knownDisclosedGaps ?? []).map((g) => `- ${g.id}: ${g.text}`);
+  const disclosedBlock =
+    disclosedLines.length > 0
+      ? [
+          '【已经如实披露的缺口（只是提醒，不是错误）】',
+          ...disclosedLines,
+          '如果某个问题只是重复上面这些已披露缺口，且成品没有把它冒充成已核实事实，请把该 gap 的 disposition 设为 disclosed，并填 disclosedGapId 和成品里的 disclosureQuote（原文摘录）。',
+          '只有真正的内容错误/新发现的无依据数字才设 disposition=defect；可选的改进建议设 advice。只有 defect 会阻断交付。',
+          '',
+        ]
+      : [];
   const factorLines = plan.factors.map((f) => `- ${f.id} (${f.title}) [${f.axis}]`);
   const clauseLines = plan.ledger.mandatoryClauses.map((c) => `- ${c.id}: ${c.text}`);
   const fileBlocks = files.map(
@@ -244,6 +284,8 @@ export function buildAssertionAuditPrompt(params: {
     '【用户融合需求条款】',
     clauseLines.join('\n'),
     '',
+    charterPromptBlock(plan.charter),
+    '',
     '【全方位要素清单】',
     factorLines.join('\n'),
     '',
@@ -252,12 +294,14 @@ export function buildAssertionAuditPrompt(params: {
     '',
     ...(batchNote ? [batchNote] : []),
     ...(evidenceSummary ? ['【主张/证据账本摘要】', evidenceSummary, ''] : []),
+    ...disclosedBlock,
     `【关键断言索引（共 ${assertions.length} 条）】`,
     ...assertionLines,
     '',
     '严格只输出一个 JSON 对象：',
-    '{"approved":true,"summary":"大白话总结核对结果","gaps":[{"factorId":"F1","clauseId":"C1","issue":"缺口说明","patchInstruction":"原地补齐指引"}],"assertions":[{"id":"A1","verdict":"ok|unsupported|wrong|unclear","reason":"一句话理由"}],"auditState":"semantic_audited"}',
+    '{"approved":true,"summary":"大白话总结核对结果","gaps":[{"factorId":"F1","clauseId":"C1","issue":"缺口说明","patchInstruction":"原地补齐指引","disposition":"defect|disclosed|advice","disclosedGapId":"D1","disclosureQuote":"成品中已写明的原句"}],"assertions":[{"id":"A1","verdict":"ok|unsupported|wrong|unclear","reason":"一句话理由"}],"auditState":"semantic_audited"}',
     '规则：assertions 数组必须覆盖上面列出的每一个 [A*] 编号，每项给出 verdict；若某条断言无依据或错误，approved 必须为 false 并在 gaps 写明。',
+    '规则：已如实披露的缺口不是内容错误，不得因为“查不到已写明”就判不通过，也不得把已披露缺口伪装成已证实数据；disclosed 必须给出上面清单里的 disclosedGapId 和成品原文摘录。',
   ].join('\n');
 }
 
@@ -471,12 +515,20 @@ export function parseAssertionAudit(
   rawText: string,
   expectedIds: readonly string[],
   now = Date.now(),
+  options: {
+    /** 允许被认定为“已披露”的缺口编号；必须是计划/步骤报告里真实登记过的。 */
+    readonly knownDisclosedGapIds?: readonly string[];
+    /** 成品正文，用来核对 disclosureQuote 确实写过，避免模型随口说“已披露”。 */
+    readonly deliverableText?: string;
+  } = {},
 ): {
   readonly approved: boolean;
   readonly summary: string;
   readonly gaps: readonly CriticGap[];
   readonly stats: { audited: number; passed: number; anchored: number };
   readonly audit: AssertionAuditSummary;
+  readonly channelFailure: boolean;
+  readonly coverageIncomplete: boolean;
 } {
   // ①宽容终审：三层网解析（直连 → 剥壳抽取 → 修补/补全兜底），替代旧的“一次正则+一次 JSON.parse”。
   let parsed: Record<string, unknown> | undefined;
@@ -486,7 +538,7 @@ export function parseAssertionAudit(
     parsed = undefined;
   }
   const approved = parsed ? Boolean(parsed.approved) : false;
-  const summary =
+  let summary =
     parsed && typeof parsed.summary === 'string' && parsed.summary.trim()
       ? parsed.summary.trim()
       : parsed
@@ -495,12 +547,33 @@ export function parseAssertionAudit(
           : '终审发现断言或其依据存在缺口。'
         : '终审返回无法解析，按未验证处理。';
   const gaps: CriticGap[] = [];
+  const knownDisclosedIds = new Set(options.knownDisclosedGapIds ?? []);
+  const deliverableText = (options.deliverableText ?? '').replace(/\s+/g, '');
   if (parsed && Array.isArray(parsed.gaps)) {
     for (const item of parsed.gaps) {
       if (!item || typeof item !== 'object') continue;
       const r = item as Record<string, unknown>;
       const issue = typeof r.issue === 'string' ? r.issue.trim() : '';
       if (!issue) continue;
+      const rawDisposition = typeof r.disposition === 'string' ? r.disposition.trim() : '';
+      const rawDisclosedGapId = typeof r.disclosedGapId === 'string' ? r.disclosedGapId.trim() : '';
+      const rawDisclosureQuote = typeof r.disclosureQuote === 'string' ? r.disclosureQuote.trim() : '';
+      let disposition: NonNullable<CriticGap['disposition']> = 'defect';
+      let disclosedGapId: string | undefined;
+      let disclosureQuote: string | undefined;
+      if (rawDisposition === 'advice') {
+        disposition = 'advice';
+      } else if (rawDisposition === 'disclosed') {
+        // 两道程序核验：编号必须确实登记过，摘录必须确实出现在成品里。
+        // 只要有一道过不了，就退回 defect，不能让“我说已披露”成为免死金牌。
+        const quoteKey = rawDisclosureQuote.replace(/\s+/g, '');
+        const quoteFound = quoteKey.length > 0 && deliverableText.includes(quoteKey);
+        if (rawDisclosedGapId && knownDisclosedIds.has(rawDisclosedGapId) && quoteFound) {
+          disposition = 'disclosed';
+          disclosedGapId = rawDisclosedGapId;
+          disclosureQuote = rawDisclosureQuote;
+        }
+      }
       gaps.push({
         ...(typeof r.factorId === 'string'
           ? { factorId: r.factorId as NonNullable<CriticGap['factorId']> }
@@ -511,6 +584,9 @@ export function parseAssertionAudit(
           typeof r.patchInstruction === 'string' && r.patchInstruction.trim()
             ? r.patchInstruction.trim()
             : '请在现有成品中补齐该断言的依据或更正表述。',
+        disposition,
+        ...(disclosedGapId ? { disclosedGapId } : {}),
+        ...(disclosureQuote ? { disclosureQuote } : {}),
       });
     }
   }
@@ -552,15 +628,34 @@ export function parseAssertionAudit(
   const hasBadVerdict = verdicts.some((v) => v.verdict === 'unsupported' || v.verdict === 'wrong' || v.verdict === 'unclear');
   if (!approved && gaps.length === 0) {
     gaps.push({
+      kind: parsed ? 'content' : 'channel',
       issue: parsed ? '终审认为成品断言或其依据存在缺口' : '终审返回无法解析',
       patchInstruction: '请根据终审意见补齐依据或更正结论后再提交。',
     });
   }
   if (hasAssertionList && missingIds.length > 0) {
     gaps.push({
+      kind: 'coverage',
       issue: `还有 ${missingIds.length} 条关键断言未被终审核对（${missingIds.slice(0, 8).join('、')}${missingIds.length > 8 ? '…' : ''}）`,
-      patchInstruction: '请确保终审逐条覆盖全部关键断言，不得只看开头。',
+      patchInstruction: '成品保持原样；只重试这些漏审的断言，不得改写成品来掩盖覆盖率不足。',
     });
+  }
+  const channelFailure = !parsed;
+  const coverageIncomplete = hasAssertionList && missingIds.length > 0;
+  const blockingGaps = gaps.filter(isBlockingCriticGap);
+  const finalApproved = Boolean(
+    parsed && !hasBadVerdict && blockingGaps.length === 0 && !coverageIncomplete,
+  );
+  if (finalApproved && parsed && !approved) {
+    summary = `终审只列出了已如实披露的缺口或建议项，没有指出需要修补的内容错误，按通过处理：${summary}`;
+  }
+  if (!finalApproved && parsed && approved) {
+    summary =
+      coverageIncomplete
+        ? `逐条审阅只覆盖了 ${expectedIds.length - missingIds.length}/${expectedIds.length} 条断言，未审完，不得判通过：${summary}`
+        : hasBadVerdict
+          ? `终审同时给出了问题断言与“通过”，按未通过处理：${summary}`
+          : `终审存在未解决的缺口，按未通过处理：${summary}`;
   }
   // ⑧ 质量账单原始计数：只统计落在预期清单内的裁定，交给上层聚合为比率。
   const inScopeVerdicts = verdicts.filter((v) => expectedSet.has(v.id));
@@ -572,7 +667,7 @@ export function parseAssertionAudit(
     ).length,
   };
   return {
-    approved: parsed ? approved && !hasBadVerdict && (!hasAssertionList || missingIds.length === 0) : false,
+    approved: finalApproved,
     summary,
     gaps,
     stats,
@@ -583,6 +678,8 @@ export function parseAssertionAudit(
       verdicts,
       allKeyAudited,
     },
+    channelFailure,
+    coverageIncomplete,
   };
 }
 
@@ -603,6 +700,13 @@ export function toCriticReport(params: {
     auditState: parsed.audit.allKeyAudited && parsed.audit.expectedIds.length > 0 ? 'semantic_audited' : 'unverified',
     assertionCount,
     auditedAssertionIds: parsed.audit.auditedIds,
+    ...(parsed.coverageIncomplete ? { auditIncomplete: true } : {}),
+    ...(parsed.channelFailure ? { auditUnparsable: true } : {}),
+    auditCoverage: {
+      expected: parsed.audit.expectedIds.length,
+      audited: parsed.audit.auditedIds.length,
+      missing: parsed.audit.missingIds.length,
+    },
   };
 }
 

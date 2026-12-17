@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task progress",
-    "description": "Splits big tasks in parallel, saves tokens, resumes limits, verifies outputs."
+    "description": "Task-sized work budgets; progress only while working."
   }
 }

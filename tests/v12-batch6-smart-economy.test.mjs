@@ -375,6 +375,9 @@ function criticCtx() {
 
 async function runLoop({ dir, plan, runner, ctx }) {
   const store = new WorkplanStoreV12(join(dir, 'store'));
+  // 本文件专门验证“同模型双采样合议”的旧逻辑，因此显式选择严格审核；
+  // 默认的智能审核（无独立复核模型时只审一遍）另由新的回归测试覆盖。
+  store.saveSettings({ ...store.loadSettings(), auditReviewMode: 'always' });
   store.savePlan(plan);
   let latest = plan;
   return executePlanLoop({

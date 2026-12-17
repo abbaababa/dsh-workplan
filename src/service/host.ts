@@ -25,7 +25,7 @@ export const inject = ['tools', 'systemPrompt', 'llm'] as const;
 
 /**
  * 版本号单一来源：只从 package.json 读取，绝不硬编码——
- * 否则发版时极易漏改多处方写位置，出现"包是 12.2.1、自报 12.1.0"的漂移（12.2.1 重启实测踩中）。
+ * 否则发版时极易漏改多处方写位置，出现"包是 12.3.0、自报 12.1.0"的漂移（12.3.0 重启实测踩中）。
  */
 function readPluginVersionFromPackage(): string {
   try {
@@ -42,8 +42,9 @@ export const PROMPT_ORDER = 40;
 
 /** 常驻提示段（≤220 字符、稳定前缀利于底层上下文缓存复用、零生僻技术黑话） */
 export const PROMPT_SECTION = [
-  `dsh-workplan ${PLUGIN_VERSION}：复杂任务自动融合全部用户回答＋第一性原理全维度拆解＋程序代算＋实时查证＋断言级终审＋美元硬上限；简单任务不打扰。`,
-  '看到【工作计划】时只调一次 dsh_workplan_run 等待全部完成并直接交付；勿重复执行子步骤。',
+  `dsh-workplan ${PLUGIN_VERSION}：复杂任务自动融合全部用户回答＋第一性原理全维度拆解＋程序代算＋实时查证＋断言级终审＋工作体力管理；简单任务不打扰。`,
+  '普通执行模式且用户已授权时，看到【工作计划】只调用一次 dsh_workplan_run 并等它完成；勿重复执行子步骤。',
+  '一切以 DSH 当前模式为准：/plan 生效时不建、不跑工作计划；/goal 的目标何时完成由目标系统管理，计划完成不等于目标完成。',
 ].join('\n');
 
 export { toolAdmittedFor };
@@ -97,6 +98,18 @@ async function readJsonBody(req: HttpRequest): Promise<Record<string, unknown>> 
   });
 }
 
+function authorityViewOf(
+  service: WorkplanServiceV12,
+  sessionId: string,
+  plan?: { readonly collaboration?: { readonly hold?: { readonly kind: string; readonly message: string; readonly since: number } } },
+) {
+  const decision = service.authorityForSession(sessionId);
+  if (!decision) return null;
+  const effectivePlan = plan ?? service.liveStatusForSession(sessionId)?.plan;
+  const hold = effectivePlan?.collaboration?.hold;
+  return { ...decision, hold: hold ?? null };
+}
+
 function plansHandler(service: WorkplanServiceV12): (req: HttpRequest, res: HttpResponse) => void {
   return (req, res) => {
     if (methodOf(req) !== 'GET') return methodNotAllowed(res, 'GET');
@@ -104,13 +117,25 @@ function plansHandler(service: WorkplanServiceV12): (req: HttpRequest, res: Http
     if (planId) {
       const detail = service.detail(planId);
       if (!detail) return sendJson(res, 404, { ok: false, error: '找不到该工作计划' });
-      return sendJson(res, 200, { ok: true, plan: detail, version: PLUGIN_VERSION });
+      return sendJson(res, 200, {
+        ok: true,
+        plan: {
+          ...detail,
+          status: service.liveStatus(detail),
+          authority: authorityViewOf(service, detail.sessionId, detail),
+        },
+        version: PLUGIN_VERSION,
+      });
     }
     return sendJson(res, 200, {
       ok: true,
       version: PLUGIN_VERSION,
       updatedAt: Date.now(),
-      plans: service.listWithLiveness(),
+      plans: service.listWithLiveness().map((plan) => ({
+        ...plan,
+        status: service.liveStatus(plan),
+        authority: authorityViewOf(service, plan.sessionId, plan),
+      })),
     });
   };
 }
@@ -157,7 +182,7 @@ function controlHandler(
     if (action === 'cleanup_stale') {
       return sendJson(res, 200, service.cleanupStalePlans());
     }
-    if (!planId || !['run', 'resume', 'hold', 'cancel', 'budget', 'replan', 'archive'].includes(action)) {
+    if (!planId || !['run', 'resume', 'hold', 'cancel', 'budget', 'disable_usd_limit', 'accept_gaps', 'replan', 'archive'].includes(action)) {
       return sendJson(res, 400, {
         ok: false,
         error: '缺少有效的 planId 或操作指令',
@@ -174,7 +199,7 @@ function controlHandler(
     const sessionId = plan.sessionId || 'web';
     const agentsRegistry = resolveOptionalService<{ get(id: string): DshAgentLike | undefined }>(ctx, 'agents');
     const live = agentsRegistry?.get(sessionId);
-    if ((action === 'run' || action === 'resume' || action === 'replan') && !live) {
+    if ((action === 'run' || action === 'resume' || action === 'replan' || action === 'accept_gaps') && !live) {
       return sendJson(res, 409, {
         ok: false,
         error: '这个计划所在的对话窗口已关闭；可直接点「归档收走」清理，或回原对话继续。',
@@ -185,7 +210,8 @@ function controlHandler(
       sessionId,
       planId,
       agent: live ?? { id: 'web', session: { id: sessionId, header: {} } },
-      action: action as 'run' | 'hold' | 'resume' | 'cancel' | 'budget' | 'replan' | 'archive',
+      action: action as 'run' | 'hold' | 'resume' | 'cancel' | 'budget' | 'disable_usd_limit' | 'accept_gaps' | 'replan' | 'archive',
+      via: 'web_ui',
       ...(value !== undefined ? { value } : {}),
       ...(autoResume ? { autoResume } : {}),
     });
@@ -193,6 +219,130 @@ function controlHandler(
       return sendJson(res, 400, { ...result, ok: false, error: result.note });
     }
     return sendJson(res, 200, result);
+  };
+}
+
+/** SSE 的一帧：事件名、可选 id、JSON 载荷。标准 EventSource 能直接消费。 */
+function writeSse(
+  res: HttpResponse,
+  event: string,
+  payload: unknown,
+  id?: number,
+): boolean {
+  if (res.writableEnded || typeof res.write !== 'function') return false;
+  try {
+    res.write(`${id !== undefined ? `id: ${id}\n` : ''}event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 会话底部状态条与主面板共用的实时通道。
+ * - 带 sessionId 的连接只推该会话的唯一状态快照（没人订阅就断开）。
+ * - 不带 sessionId 的连接只发“有变化”的通知，供主面板总览刷新；不在这里传所有计划正文。
+ * - 只建立在本插件的带鉴权 GET 路由上，不调用模型、不额外花费。
+ */
+function statusStreamHandler(service: WorkplanServiceV12): (req: HttpRequest, res: HttpResponse) => void {
+  return (req, res) => {
+    if (methodOf(req) !== 'GET') return methodNotAllowed(res, 'GET');
+    if (typeof res.write !== 'function') {
+      return sendJson(res, 501, { ok: false, error: '当前宿主不支持实时状态通道；请刷新页面查看，不能假装实时。' });
+    }
+    const sessionId = urlOf(req).searchParams.get('sessionId')?.trim() || null;
+    res.statusCode = 200;
+    res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+    res.setHeader('cache-control', 'no-cache, no-transform');
+    res.setHeader('connection', 'keep-alive');
+    res.setHeader('x-accel-buffering', 'no');
+    res.flushHeaders?.();
+    try {
+      res.write('retry: 3000\n\n');
+    } catch {
+      return;
+    }
+
+    let closed = false;
+    let lastPayload = '';
+    let scheduled: ReturnType<typeof setTimeout> | undefined;
+
+    const sendSessionSnapshot = (): void => {
+      if (closed) return;
+      if (!sessionId) return;
+      const current = service.liveStatusForSession(sessionId);
+      // 即使没有工作计划，也要把 DSH 当前的计划模式/目标状态推给会话底部条，让用户知道插件在让路。
+      const authority = authorityViewOf(service, sessionId);
+      const payload = current
+        ? {
+            ok: true,
+            sessionId,
+            planId: current.plan.id,
+            revision: current.status.revision,
+            status: current.status,
+            authority,
+            serverTime: Date.now(),
+          }
+        : {
+            ok: true,
+            sessionId,
+            revision: 0,
+            status: null,
+            authority,
+            serverTime: Date.now(),
+          };
+      const serialized = JSON.stringify(payload);
+      if (serialized === lastPayload) return;
+      lastPayload = serialized;
+      if (!writeSse(res, 'snapshot', payload, current?.status.revision ?? 0)) cleanup();
+    };
+
+    const heartbeat = setInterval(() => {
+      // 复用已有心跳：模式切换在 DSH 侧发生、不一定会写插件计划文件，靠它让底部条及时看到让路状态。
+      sendSessionSnapshot();
+      if (!writeSse(res, 'heartbeat', { at: Date.now() })) cleanup();
+    }, 10_000);
+    heartbeat.unref?.();
+
+    const scheduleSessionSnapshot = (): void => {
+      if (closed || scheduled !== undefined) return;
+      scheduled = setTimeout(() => {
+        scheduled = undefined;
+        sendSessionSnapshot();
+      }, 40);
+    };
+
+    const unsubscribe = service.store.onPlanChange((plan) => {
+      if (closed) return;
+      if (sessionId) {
+        if (plan.sessionId !== sessionId) return;
+        scheduleSessionSnapshot();
+        return;
+      }
+      // 主面板总览只收“有变化”，随后自己拉取最新的完整列表，避免在直播间刷大正文。
+      if (!writeSse(res, 'changed', { at: Date.now(), planId: plan.id, sessionId: plan.sessionId })) cleanup();
+    });
+    const unsubscribeWait = service.onLiveWaitChange((changedSessionId) => {
+      if (closed || !sessionId) return;
+      if (changedSessionId !== sessionId) return;
+      scheduleSessionSnapshot();
+    });
+
+    function cleanup(): void {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+      unsubscribeWait();
+      clearInterval(heartbeat);
+      if (scheduled !== undefined) clearTimeout(scheduled);
+    }
+
+    req.on?.('close', () => cleanup());
+    res.on?.('close', () => cleanup());
+    req.on?.('error', () => cleanup());
+
+    if (sessionId) sendSessionSnapshot();
+    else if (!writeSse(res, 'ready', { at: Date.now(), scope: 'all' })) cleanup();
   };
 }
 
@@ -243,6 +393,7 @@ function installRoutes(ctx: DshContext, service: WorkplanServiceV12): void {
     registerRoute(scope, '/dsh-workplan/v12/control', controlHandler(service, ctx));
     registerRoute(scope, '/dsh-workplan/v12/artifact', artifactHandler(service));
     registerRoute(scope, '/dsh-workplan/v12/settings', settingsHandler(service));
+    registerRoute(scope, '/dsh-workplan/v12/status/stream', statusStreamHandler(service));
   });
 }
 
@@ -315,5 +466,6 @@ export const meta = {
     '/dsh-workplan/v12/control',
     '/dsh-workplan/v12/artifact',
     '/dsh-workplan/v12/settings',
+    '/dsh-workplan/v12/status/stream',
   ],
 };

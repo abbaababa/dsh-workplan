@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -231,7 +231,7 @@ test('CE-06/CE-15：预算 token 与美元是两套口径；token 归一口径�
     const ledger = createLedger('反例预算口径');
     const base = makeDeliverablePlan({ cwd: dir, planId: 'wp12-ce06' });
     const foundation = createFoundationState({
-      settings: defaultSettings().foundation,
+      settings: { ...defaultSettings().foundation, shadowUsdLedger: true },
       storeRootDir: join(dir, 'store'),
       planId: base.id,
       userModelPolicy: {
@@ -269,7 +269,7 @@ test('CE-06/CE-15：预算 token 与美元是两套口径；token 归一口径�
 
     // 未知单价不得冒充 0 或已知金额
     const unknownFoundation = createFoundationState({
-      settings: defaultSettings().foundation,
+      settings: { ...defaultSettings().foundation, shadowUsdLedger: true },
       storeRootDir: join(dir, 'store'),
       planId: 'wp12-ce06-unknown',
       userModelPolicy: {
@@ -301,7 +301,8 @@ test('CE-11：同一版本号不等于同一构建，必须记录提交与 DSH �
     delete process.env.DSH_WORKPLAN_DIRTY;
     delete process.env.DSH_VERSION;
     const bare = foundationBuildInfo();
-    assert.equal(bare.pluginVersion, '12.2.1');
+    const pkgVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+    assert.equal(bare.pluginVersion, pkgVersion);
     assert.equal('pluginGitHead' in bare, false, '没有环境信息时不得编造提交号');
     assert.equal('dshVersion' in bare, false, '没有环境信息时不得编造 DSH 版本');
 
