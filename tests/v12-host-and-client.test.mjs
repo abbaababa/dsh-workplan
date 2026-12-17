@@ -240,7 +240,7 @@ test('v12 client.js 在同一窗口多次加载、combo 拼接及未失效重复
   assert.deepEqual(comboRegs, ['dsh-workplan', 'dsh-workplan']);
 });
 
-test('v12 client.js 可被真实 DSH dsh-client-modules 系统加载、失效重同步并完成 apply 与 ErrorBoundary 渲染', async () => {
+test('v12 client.js 可被真实 DSH dsh-client-modules 系统加载、失效重同步并完成 apply 与 ErrorBoundary 渲染', async (t) => {
   const clientCode = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   const explicitModules = process.env.DSH_NODE_MODULES;
   const clientModulesCandidates = [
@@ -250,9 +250,13 @@ test('v12 client.js 可被真实 DSH dsh-client-modules 系统加载、失效重
       : undefined,
     '/Users/open/.nvm/versions/node/v26.13.1/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-client-modules/lib/client.js',
   ].filter((p) => typeof p === 'string' && p.length > 0);
-  const clientModulesBundlePath =
-    clientModulesCandidates.find((p) => existsSync(p)) ?? clientModulesCandidates[clientModulesCandidates.length - 1];
-  assert.ok(existsSync(clientModulesBundlePath), `找不到真实 DSH client-modules 产物：${clientModulesBundlePath}`);
+  const clientModulesBundlePath = clientModulesCandidates.find((p) => existsSync(p));
+  // 这是“本机装有真实 DSH”时的集成验收，不应要求 GitHub CI 或其它开发机也装着全局 DSH。
+  // 找不到就明确跳过；本机可通过 DSH_NODE_MODULES 指向自己的 DSH node_modules 来运行这条深度检查。
+  if (!clientModulesBundlePath) {
+    t.skip('未找到真实 DSH client-modules 产物；跳过本机集成验收（可用 DSH_NODE_MODULES 指定路径）');
+    return;
+  }
   const clientModulesCode = readFileSync(clientModulesBundlePath, 'utf8');
 
   const registeredSlots = [];

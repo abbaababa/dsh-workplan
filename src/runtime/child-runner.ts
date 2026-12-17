@@ -792,7 +792,7 @@ export class ChildRunner {
     const timeoutTimer = setTimeout(() => {
       controller.abort(childTurnTimeoutError(timeoutMs));
     }, Math.max(1, timeoutMs));
-    timeoutTimer.unref?.();
+    // 超时计时器不 unref：否则 Node 22 下若没有别的句柄，等待子任务超时的进程会提前退出。
     const abortHandler = (): void => {
       try {
         subagents.interrupt?.(binding.childId, parent);
@@ -970,7 +970,7 @@ export class ChildRunner {
       timeoutTimer = setTimeout(() => {
         controller.abort(childTurnTimeoutError(timeoutMs));
       }, Math.max(1, timeoutMs));
-      timeoutTimer.unref?.();
+      // 同上：等待子任务返回期间，超时计时器必须让事件循环继续存活。
 
       await subagents.sendMessage(
         parent,

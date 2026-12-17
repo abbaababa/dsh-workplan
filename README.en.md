@@ -1,4 +1,4 @@
-# dsh-workplan 13.0.0
+# dsh-workplan 13.0.1
 
 A universal complex-task plugin for **DeepSeek Harness `0.3.0-rc.1` / `0.3.0-rc.2`**. 198/198 local automated tests pass without paid external model calls. The 12.9.0 DSH mode-coexistence behaviour is covered by fake-host and local scheduler tests; interactive `/plan` and `/goal` verification after a real DSH restart has not been performed for this version by the agent and needs a user-initiated restart.
 
