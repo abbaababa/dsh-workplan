@@ -498,7 +498,7 @@ test('批次6·⑦1＋⑧：通道故障恢复后重审即过，指纹与质量�
     if (!store.loadPlan(plan.id)) store.savePlan(blocked);
     const service = new WorkplanServiceV12(criticCtx(), {}, join(dir, 'store'));
     service.childRunner = makeRunner();
-    const agent = { id: 'root-b6', session: { id: 'root-b6', cwd: dir, header: {} } };
+    const agent = { id: 'root-b6', session: { id: plan.sessionId, cwd: dir, header: {} } };
     const result = await service.control({
       sessionId: agent.session.id,
       planId: plan.id,

@@ -90,7 +90,7 @@ import { ChildRunner, sanitizeUnitReport, type ActiveChildBinding } from '../run
 import { runDeterministicChecks } from '../verify/checks.js';
 import { acceptGapsEligibility } from '../verify/quality.js';
 import { evaluateCrossSourceLayer, mergeEvidenceLedger } from '../verify/evidence.js';
-import { auditStateLabel } from '../verify/assertions.js';
+import { auditStateLabel, isBlockingCriticGap } from '../verify/assertions.js';
 import {
   deriveLivePlanStatus,
   isVerifiedDelivery,
@@ -227,6 +227,26 @@ const NON_HUMAN_SOURCE_KINDS: ReadonlySet<string> = new Set([
   'repeat-tool-reminder',
   'session-reference',
   'system',
+  // 后台子代理通知、代理间消息和宿主提醒也以 user 角色投递，但不是人类的新任务。
+  // 若让它们进入自动规划，会凭空建计划、花钱，并把旧计划改题。
+  'subagent-settled',
+  'tool-jobs',
+  'agent-message',
+  'team-message',
+  'todo-reminder',
+  'schedule',
+  'session-auto-resume',
+  'cua-held-inputs',
+  'cua-inputs-released',
+  'timeline-priority',
+  'user-question-reply',
+  'plugin-question',
+  'plugin-reference',
+  'working-directory',
+  'tool-registry',
+  'action-cards',
+  'compact-checkpoint',
+  'cordis-host-runner',
 ]);
 
 export function isHarnessControlMessage(message: {
@@ -241,6 +261,10 @@ export function isHarnessControlMessage(message: {
   if (/^(The user switched this session to plan mode|The user changed the approval policy)/i.test(text)) {
     return true;
   }
+  // 兼容旧记录/替身没有 sourceKind 的情况：这两句是 DSH 固定生成的后台通知开头。
+  if (/^Background subagent\b/i.test(text)) return true;
+  if (/^background job\b.*\bfinished\b/i.test(text)) return true;
+  if (/^(?:Agent|Subagent)\b[^\n]*\bsent you a message\b/i.test(text)) return true;
   return false;
 }
 
@@ -992,7 +1016,26 @@ export class WorkplanServiceV12 {
   liveStatus(plan: PlanV12): LivePlanStatus {
     const entry = this.liveWaits.get(plan.sessionId);
     const wait = entry?.planId === plan.id ? entry.wait : undefined;
-    return deriveLivePlanStatus(plan, this.contextPressureOf(plan), Date.now(), wait);
+    const status = deriveLivePlanStatus(plan, this.contextPressureOf(plan), Date.now(), wait);
+    // 进程重启后磁盘上可能留着 running，但内存里没有对应执行器。此时若继续报告
+    // “执行中”，界面只给暂停/取消，永远等不到结束。只在已过短保护窗且确无本地
+    // 控制器时把它呈现为可继续的暂停状态（不直接改写磁盘上的历史状态）。
+    if (this.isOrphanedRunning(plan)) {
+      const actions = ['resume', 'replan', 'cancel', 'archive', 'budget'];
+      if (typeof plan.budget.usdLimit === 'number') actions.push('disable_usd_limit');
+      return {
+        ...status,
+        phase: 'paused',
+        statusLabel: '已暂停',
+        latestReason: '上一轮执行被中断或程序已重启，磁盘进度仍在且当前无人执行；点继续即可从断点恢复。',
+        allowedActions: actions,
+      };
+    }
+    return status;
+  }
+
+  private isOrphanedRunning(plan: PlanV12): boolean {
+    return plan.state === 'running' && !this.runningControllers.has(plan.id) && Date.now() - plan.updatedAt > 1000;
   }
 
   liveStatusForSession(sessionId: string): { readonly plan: PlanV12; readonly status: LivePlanStatus } | null {
@@ -2054,6 +2097,15 @@ export class WorkplanServiceV12 {
     let plan = params.planId
       ? this.store.loadPlan(params.planId)
       : this.latestPlanForSession(sessionId);
+    // 计划编号不是访问凭证：模型只能操作当前会话自己的计划，防止拿别的会话 ID
+    // 让本会话的父代理去修改另一个工作目录。
+    if (plan && plan.sessionId !== sessionId) {
+      throw new WorkplanError(
+        'INVALID_STATE',
+        `计划 ${plan.id} 不属于当前会话，已拒绝执行。`,
+        '这份工作计划不属于当前对话，不能在另一个对话里启动。请回到原来的对话继续。',
+      );
+    }
 
     if (
       plan &&
@@ -2376,7 +2428,19 @@ export class WorkplanServiceV12 {
       };
     }
     const currentPlan = this.store.loadPlan(params.planId);
-    if (!currentPlan) return { ok: false, note: '找不到该工作计划' };
+    if (!currentPlan || currentPlan.sessionId !== params.sessionId) {
+      return { ok: false, note: '找不到该工作计划' };
+    }
+    if (
+      this.runningControllers.has(currentPlan.id) &&
+      (params.action === 'run' || params.action === 'resume' || params.action === 'replan')
+    ) {
+      return {
+        ok: false,
+        note: '这份计划上一轮仍在运行收尾中，不能同时再启动一轮；请等当前步骤真正停下后再操作，进度不会丢。',
+        plan: currentPlan,
+      };
+    }
     const executesNow =
       params.action === 'run' ||
       params.action === 'resume' ||
@@ -2535,8 +2599,20 @@ export class WorkplanServiceV12 {
               ...(nextRounds !== undefined ? { limitRounds: nextRounds } : {}),
             },
           };
-          save(withLimits);
+          const effectiveLimits: PlanV12 =
+            params.autoResume !== false
+              ? appendPlanEvent(
+                  { ...withLimits, state: 'running', budget: { ...withLimits.budget, pausedByLimit: false } },
+                  'resumed',
+                  '已调高工作额度，继续从上次断点执行',
+                  { operator: 'user', reason: '用户调高额度并继续', before: plan.state, after: 'running' },
+                )
+              : withLimits;
+          save(effectiveLimits);
           if (params.autoResume !== false) {
+            if (this.runningControllers.has(plan.id)) {
+              return { ok: true, note: '已调高额度；上一轮仍在收尾，会继续使用新额度。', plan: effectiveLimits };
+            }
             const finalPlan = await this.runPlan({ agent: params.agent, planId: plan.id, ...(params.signal ? { signal: params.signal } : {}) });
             return { ok: true, note: '已将本次智能上限设为您亲手指定的数值并继续执行；自动机制不会越过它。', plan: finalPlan };
           }
@@ -2584,8 +2660,20 @@ export class WorkplanServiceV12 {
           state: plan.state === 'paused_budget' && !params.autoResume ? 'paused_user' : plan.state,
           updatedAt: Date.now(),
         };
-        save(updated);
+        const effectiveUpdated: PlanV12 =
+          params.autoResume && !legacyUsdPaused
+            ? appendPlanEvent(
+                { ...updated, state: 'running', budget: { ...updated.budget, pausedByLimit: false } },
+                'resumed',
+                '已调高工作额度，继续从上次断点执行',
+                { operator: 'user', reason: '用户调高额度并继续', before: plan.state, after: 'running' },
+              )
+            : updated;
+        save(effectiveUpdated);
         if (params.autoResume && !legacyUsdPaused) {
+          if (this.runningControllers.has(plan.id)) {
+            return { ok: true, note: '已调高额度；上一轮仍在收尾，会继续使用新额度。', plan: effectiveUpdated };
+          }
           const finalPlan = await this.runPlan({ agent: params.agent, planId: plan.id, ...(params.signal ? { signal: params.signal } : {}) });
           return { ok: true, note: '已调高 token 工作额度并继续执行', plan: finalPlan };
         }
@@ -2723,13 +2811,26 @@ export class WorkplanServiceV12 {
         // ②只重审不重写例外：终审返回无法解析＝审计通道故障而非成品缺口，
         // 此时不给交付步骤下发修补重写指令，让调度器保留成品、直接重跑终审。
         // 只要还有真正的内容缺口才下发修补指令；漏审/通道故障只重审，绝不重写成品。
+        // 已核实披露/纯建议项不是必须修的缺陷；只有真正阻断且属于内容的缺口才重写成品。
         const hasContentGaps = Boolean(
           plan.criticReport?.gaps.some(
-            (g) => g.kind !== 'coverage' && g.kind !== 'channel' && g.kind !== 'budget',
+            (g) =>
+              isBlockingCriticGap(g) &&
+              g.kind !== 'coverage' &&
+              g.kind !== 'channel' &&
+              g.kind !== 'budget',
+          ),
+        );
+        const hasAuditIncompleteGap = Boolean(
+          plan.criticReport?.gaps.some(
+            (g) => g.kind === 'coverage' || g.kind === 'channel' || g.kind === 'budget',
           ),
         );
         const auditChannelFailure = Boolean(
-          (plan.criticReport?.auditUnparsable || plan.criticReport?.auditIncomplete) && !hasContentGaps,
+          !hasContentGaps &&
+            (plan.criticReport?.auditUnparsable ||
+              plan.criticReport?.auditIncomplete ||
+              hasAuditIncompleteGap),
         );
         if (
           plan.state === 'blocked' &&
@@ -2740,7 +2841,11 @@ export class WorkplanServiceV12 {
           const deliverable = plan.units.find((u) => u.spec.deliverable);
           if (deliverable) {
             const repairableGaps = plan.criticReport.gaps.filter(
-              (g) => g.kind !== 'coverage' && g.kind !== 'channel' && g.kind !== 'budget',
+              (g) =>
+                isBlockingCriticGap(g) &&
+                g.kind !== 'coverage' &&
+                g.kind !== 'channel' &&
+                g.kind !== 'budget',
             );
             const gapItems = [
               ...(repairableGaps.length > 0

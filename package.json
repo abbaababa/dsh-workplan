@@ -1,6 +1,6 @@
 {
   "name": "dsh-workplan",
-  "version": "13.1.0",
+  "version": "13.1.1",
   "description": "任务越大，自动备足工作额度；开工才显示进度。 Task-sized work budgets; progress only while working.",
   "type": "module",
   "license": "MIT",

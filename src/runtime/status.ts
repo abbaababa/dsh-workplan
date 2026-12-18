@@ -1,5 +1,6 @@
 import type { PlanV12, PlanState, UnitRuntime } from '../core/types.js';
 import { acceptGapsEligibility } from '../verify/quality.js';
+import { isBlockingCriticGap } from '../verify/assertions.js';
 
 /** 面向人和界面的唯一状态词汇；旧 persisted 状态只做映射，不再各自造词。 */
 export type CanonicalPlanPhase =
@@ -78,7 +79,7 @@ export function isVerifiedDelivery(plan: PlanV12): boolean {
     plan.criticReport.auditIncomplete !== true &&
     plan.criticReport.auditUnparsable !== true &&
     plan.criticReport.pausedByBudget !== true &&
-    plan.criticReport.gaps.length === 0
+    !plan.criticReport.gaps.some(isBlockingCriticGap)
   );
 }
 
@@ -148,17 +149,26 @@ function unitProgress(plan: PlanV12): LivePlanStatus['currentStep'] {
 
 function latestReasonOf(plan: PlanV12, phase: CanonicalPlanPhase): string {
   if (plan.pendingQuestions.length > 0) return `等待您回答：${plan.pendingQuestions[0]!.question}`;
-  if (plan.criticReport) {
+  const blocked = plan.units.find((u) => u.state === 'blocked');
+  if (phase !== 'paused' && blocked) {
+    return `${blocked.spec.title}受阻：${blocked.failureMessage || '等待处理'}`;
+  }
+  if (phase === 'paused' || plan.budget.pausedByLimit) {
+    return plan.budget.pausedReason ?? '已暂停，进度已保留，等您决定下一步。';
+  }
+  const publishFailures = (plan.foundation?.deliveryPublishLog ?? []).filter((r) => !r.ok);
+  if (phase === 'needs_decision' && plan.criticReport?.approved === true && publishFailures.length > 0) {
+    return `交付发布受阻：${publishFailures.map((r) => `${r.relPath}（${r.message}）`).join('；')}。已保留成品，请先处理目标位置冲突。`;
+  }
+  if (
+    plan.criticReport &&
+    (phase === 'verified' || phase === 'partial' || phase === 'needs_decision')
+  ) {
     if (plan.criticReport.auditIncomplete) {
       return `审计尚未覆盖全部必需断言：${plan.criticReport.summary}`;
     }
     if (!plan.archived) return plan.criticReport.summary;
   }
-  if (phase === 'paused' || plan.budget.pausedByLimit) {
-    return plan.budget.pausedReason ?? '已暂停，进度已保留，等您决定下一步。';
-  }
-  const blocked = plan.units.find((u) => u.state === 'blocked');
-  if (blocked) return `${blocked.spec.title}受阻：${blocked.failureMessage ?? '等待处理'}`;
   if (phase === 'running') {
     const current = unitProgress(plan);
     const last = plan.events[plan.events.length - 1];

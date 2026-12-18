@@ -51,6 +51,7 @@ import {
   buildAssertionAuditPrompt,
   extractAssertions,
   isBlockingCriticGap,
+  mergeCriticGaps,
   parseAssertionAudit,
   reconcileDualSamples,
   toCriticReport,
@@ -161,7 +162,7 @@ async function releaseOrRetainBinding(
 
 /** 终审之后的确定性质量校准：数据使用矛盾会阻塞，重复和可读性只做建议。 */
 function withQualityCalibration(plan: PlanV12, report: CriticReport): CriticReport {
-  if (report.pausedByBudget || report.auditUnparsable) return report;
+  if (report.pausedByBudget || report.auditUnparsable || report.auditReused) return report;
   const files = qualityFilesOf(plan);
   if (files.length === 0) return report;
   const card = evaluateQualityCard({
@@ -532,7 +533,13 @@ export async function executePlanLoop(params: {
       break;
     }
 
-    if (signal?.aborted || plan.state === 'cancelled' || plan.state === 'paused_user' || plan.state === 'paused_budget') {
+    if (
+      signal?.aborted ||
+      plan.state === 'cancelled' ||
+      plan.state === 'paused_user' ||
+      plan.state === 'paused_budget' ||
+      plan.state === 'blocked'
+    ) {
       break;
     }
 
@@ -671,12 +678,16 @@ export async function executePlanLoop(params: {
     if (heldDeliverable) await releaseOrRetainBinding(childRunner, heldDeliverable.binding.childId, heldDeliverable.receipt);
     const blockedUnit = plan.units.find((u) => u.state === 'blocked');
     const reason = blockedUnit?.failureMessage ?? '有步骤未能通过验收，已完成部分已保留';
-    const next = pushEvent({ ...plan, state: 'blocked' }, 'blocked', reason, {
-      operator: 'plugin',
-      reason: '有步骤未通过验收',
-      before: plan.state,
-      after: 'blocked',
-    });
+    const lastEvent = plan.events[plan.events.length - 1];
+    const next =
+      lastEvent?.kind === 'blocked' && lastEvent.text === reason
+        ? { ...plan, state: 'blocked' as const }
+        : pushEvent({ ...plan, state: 'blocked' }, 'blocked', reason, {
+            operator: 'plugin',
+            reason: '有步骤未通过验收',
+            before: plan.state,
+            after: 'blocked',
+          });
     commit(next);
     return next;
   }
@@ -804,6 +815,16 @@ export async function executePlanLoop(params: {
       hostToolNames: [...parentToolNamesSet],
       ...(initialEffort.wireEffort !== undefined ? { wireEffort: initialEffort.wireEffort } : {}),
     });
+
+    /** 在异步调用返回后确认自己仍是这个步骤的当前尝试：上游修订可能已把它退回 pending 并重派。 */
+    const attemptStillCurrent = (): boolean => {
+      const current = getPlanLatest().units.find((unit) => unit.spec.id === unitId);
+      return Boolean(
+        current &&
+          current.childId === binding.childId &&
+          (current.state === 'running' || current.state === 'repairing'),
+      );
+    };
 
     let receipt: SubagentActivationReceipt | undefined;
     let warmResumeCount = 0;
@@ -1074,6 +1095,7 @@ export async function executePlanLoop(params: {
       }
       syncIncrementalUsage();
       if (getPlanLatest().state !== 'running') return;
+      if (!attemptStillCurrent()) return;
 
       // 若本轮因 429 限流或网络抖断提前中止（没有交卷），走「保记忆原地热唤醒」而不是错判成作业缺失！
       while (
@@ -1257,6 +1279,7 @@ export async function executePlanLoop(params: {
           };
         }
         syncIncrementalUsage();
+        if (!attemptStillCurrent()) return;
 
         // 若修补回合又撞上 429/网络中断，继续走保记忆热唤醒，直到正常完成或安全暂停
         while (
@@ -1333,7 +1356,7 @@ export async function executePlanLoop(params: {
         const fuseTripped = repairRounds >= MAX_REPAIR_ROUNDS;
         const baseMessage = verify.gaps[0] ?? '未通过结构验收';
         const failureMessage = fuseTripped
-          ? `${baseMessage}（自动修补已用满 ${MAX_REPAIR_ROUNDS} 轮仍未通过，空转熔断启动：已停下等你决定）\n${buildRepairAdvisorMemo(verify.gaps, repairRounds, MAX_REPAIR_ROUNDS)}`
+          ? `${baseMessage}（自动修补累计 ${repairRounds} 轮仍未通过，空转熔断启动：已停下等你决定）\n${buildRepairAdvisorMemo(verify.gaps, repairRounds, Math.max(repairRounds, MAX_REPAIR_ROUNDS))}`
           : baseMessage;
         commit(
           pushEvent(
@@ -1354,6 +1377,7 @@ export async function executePlanLoop(params: {
         return;
       }
 
+      if (!attemptStillCurrent()) return;
       pacer.onUnitSuccess();
       const cleanReport = sanitizeUnitReport(report);
       const planBeforeDone = getPlanLatest();
@@ -1388,6 +1412,8 @@ export async function executePlanLoop(params: {
           reportVersion: (planBeforeDone.units.find((u) => u.spec.id === unitId)?.reportVersion ?? 0) + 1,
           verifyResult: verify,
           repairRounds,
+          failureMessage: '',
+          repairInstruction: '',
           finishedAt: Date.now(),
         },
       );
@@ -1404,6 +1430,7 @@ export async function executePlanLoop(params: {
       if (signal?.aborted || getPlanLatest().state !== 'running') {
         return;
       }
+      if (!attemptStillCurrent()) return;
       const plainErr = toPlainChineseError(error);
       commit(
         updateUnit(getPlanLatest(), unitId, {
@@ -1466,15 +1493,18 @@ export async function executePlanLoop(params: {
         const abs = isAbsolute(filePath) ? filePath : resolve(targetPlan.cwd, filePath);
         if (!existsSync(abs)) continue;
         try {
-          let content = readFileSync(abs, 'utf8');
+          const fullContent = readFileSync(abs, 'utf8');
+          let content = fullContent;
           let truncated = false;
           if (content.length > MAX_AUDIT_CHARS) {
             content = content.slice(0, MAX_AUDIT_CHARS);
             truncated = true;
           }
           files.push({ path: filePath, content, ...(truncated ? { truncated: true } : {}) });
-          previews[filePath] = content.slice(0, 12_000);
-          fullPreviews[filePath] = content;
+          previews[filePath] = fullContent.slice(0, 12_000);
+          // 封条和缺口原文核对必须针对完整文件；只对发给模型的预览做长度限制。
+          // 否则只改文件尾部时旧裁定会被错误复用。
+          fullPreviews[filePath] = fullContent;
         } catch {
           // 读不到就跳过，后续按结构核对/缺口处理
         }
@@ -1508,14 +1538,20 @@ export async function executePlanLoop(params: {
       if (
         prevReport &&
         prevReport.auditState === 'semantic_audited' &&
+        prevReport.auditIncomplete !== true &&
         !prevReport.auditUnparsable &&
         !prevReport.pausedByBudget &&
         (prevReport.auditedAssertionIds?.length ?? 0) > 0 &&
         auditFingerprintsUnchanged(prevReport.auditFingerprints, fingerprints)
       ) {
+        const reusePrefix = '增量终审：成品封条未动，直接复用上次裁定——';
+        const priorSummary = prevReport.summary.replace(
+          /^(?:增量终审：成品封条未动，直接复用上次裁定——)+/,
+          '',
+        );
         return {
           approved: prevReport.approved,
-          summary: `增量终审：成品封条未动，直接复用上次裁定——${prevReport.summary}`,
+          summary: `${reusePrefix}${priorSummary}`,
           deliverableUnitId: deliverableUnit.spec.id,
           gaps: prevReport.gaps,
           checkedAt: Date.now(),
@@ -1524,6 +1560,13 @@ export async function executePlanLoop(params: {
           ...(prevReport.auditedAssertionIds !== undefined
             ? { auditedAssertionIds: prevReport.auditedAssertionIds }
             : {}),
+          ...(prevReport.auditIncomplete !== undefined ? { auditIncomplete: prevReport.auditIncomplete } : {}),
+          ...(prevReport.auditCoverage ? { auditCoverage: prevReport.auditCoverage } : {}),
+          ...(prevReport.reviewKind ? { reviewKind: prevReport.reviewKind } : {}),
+          ...(prevReport.independentReviewer ? { independentReviewer: prevReport.independentReviewer } : {}),
+          ...(prevReport.qualityBill ? { qualityBill: prevReport.qualityBill } : {}),
+          ...(prevReport.qualityCard ? { qualityCard: prevReport.qualityCard } : {}),
+          ...(prevReport.reviewerAdvice ? { reviewerAdvice: prevReport.reviewerAdvice } : {}),
           auditFingerprints: fingerprints,
           auditReused: true,
         };
@@ -1694,6 +1737,7 @@ export async function executePlanLoop(params: {
                   },
                 };
               }
+              if (parsed.channelFailure) auditChannelFailed = true;
               return {
                 approved: parsed.approved,
                 gaps: parsed.gaps,
@@ -1847,8 +1891,18 @@ export async function executePlanLoop(params: {
               }
             }
             const uniqueAudited = [...new Set(auditedIds)];
-            const allCovered =
-              assertions.length > 0 && uniqueAudited.length >= assertions.length;
+            const truncatedFiles = files.filter((file) => file.truncated).map((file) => file.path);
+            let allCovered = assertions.length > 0 && uniqueAudited.length >= assertions.length;
+            if (truncatedFiles.length > 0) {
+              // 被截断的文件只审了开头；即使开头所有断言都通过，也不能说整份成品已核验。
+              allCovered = false;
+              approved = false;
+              gaps.push({
+                kind: 'coverage',
+                issue: `成品超过单次语义终审 ${MAX_AUDIT_CHARS.toLocaleString('en-US')} 字符上限，尾部尚未核对：${truncatedFiles.join('、')}`,
+                patchInstruction: '成品保持原样；请缩小成品或改为可分段核对的文件，确认未核验部分也有结论后才能通过，不能用改写掩盖漏审。',
+              });
+            }
             if (!allCovered && !gaps.some((g) => g.kind === 'coverage' || g.kind === 'channel')) {
               gaps.push({
                 kind: 'coverage',
@@ -1862,12 +1916,15 @@ export async function executePlanLoop(params: {
                     : '成品保持原样；只重新核对这些漏审断言的结论，不得用改写来掩盖覆盖率不足。',
               });
             }
+            // 多批会把同一已知情况重复报多次、甚至一批叫已披露另一批叫缺陷。
+            // 先按“已核验披露编号/文本”合并，再做缺口计数与放行判断，避免重复扣数和自相矛盾。
+            const mergedGaps = mergeCriticGaps(gaps);
             // ②只重审不重写：全部缺口都是“终审返回无法解析”＝审计通道故障，不是成品有病。
             const auditUnparsableOnly =
-              gaps.length > 0 && gaps.every((g) => g.issue === '终审返回无法解析');
+              mergedGaps.length > 0 && mergedGaps.every((g) => g.issue === '终审返回无法解析');
             // ⑧ 质量账单：把通过率/锚定率算成给人看的比率；没有实测样本就不摆空数字。
             const qualityBill: QualityBill | undefined =
-              billTotals.audited > 0
+              billTotals.audited > 0 && allCovered
                 ? {
                     assertionPassRate: billTotals.passed / billTotals.audited,
                     evidenceAnchorRate: billTotals.anchored / billTotals.audited,
@@ -1882,11 +1939,11 @@ export async function executePlanLoop(params: {
             // 旧格式响应（没有 assertions 字段）保留兼容，不因字段缺失硬判内容错误。
             // 只有“所有批次都通过、没有需要修的内容缺口、每一条必需断言都被审到”才可判通过。
             // 已如实披露的缺口/纯建议只展示，不再逼着返工；没审完、通道失败、预算不足仍不能放行。
-            const blockingGaps = gaps.filter(isBlockingCriticGap);
+            const blockingGaps = mergedGaps.filter(isBlockingCriticGap);
             const finalApproved = approved && blockingGaps.length === 0 && allCovered;
             const lastSummary = summaries[summaries.length - 1] ?? '终审未返回结果';
             const coverageText = `${uniqueAudited.length}/${assertions.length}`;
-            const nonBlockingCount = gaps.length - blockingGaps.length;
+            const nonBlockingCount = mergedGaps.length - blockingGaps.length;
             const finalSummary = auditBudgetBlocked
               ? lastSummary
               : finalApproved
@@ -1898,7 +1955,7 @@ export async function executePlanLoop(params: {
               approved: finalApproved,
               summary: finalSummary,
               deliverableUnitId: deliverableUnit.spec.id,
-              gaps,
+              gaps: mergedGaps,
               checkedAt: Date.now(),
               auditState: allCovered ? 'semantic_audited' : 'unverified',
               assertionCount: assertions.length,
@@ -2123,6 +2180,7 @@ export async function executePlanLoop(params: {
             criticReport,
           };
         }
+        nextPlan = pushEvent(nextPlan, 'critic_checked', criticReport.summary);
         if (verifyAfter.passed && criticReport.approved) {
           const auditLabel = auditStateLabel(criticReport.auditState);
           return pushEvent(

@@ -261,7 +261,8 @@ test('批次5·只重审分叉②：resume 后成品不被重写、仅重新终�
 
     const service = new WorkplanServiceV12(criticCtx(), {}, join(dir, 'store'));
     service.childRunner = makeRunner({ plan }); // ②恢复路径：不允许任何单元被重跑/改写
-    const agent = { id: 'root-b5', session: { id: 'root-b5', cwd: dir, header: {} } };
+    // 计划属于 s-wp-b5-resume 会话；跨会话 resume 现在必须被拒绝。
+    const agent = { id: 'root-b5', session: { id: plan.sessionId, cwd: dir, header: {} } };
     const result = await service.control({ sessionId: agent.session.id, planId: plan.id, agent, action: 'resume' });
     assert.equal(result.ok, true);
     assert.equal(result.plan?.state, 'done', '通道故障恢复后仅重新终审应直接通过');

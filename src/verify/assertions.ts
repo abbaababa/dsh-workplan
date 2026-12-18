@@ -71,6 +71,37 @@ export function isBlockingCriticGap(gap: CriticGap): boolean {
 }
 
 /**
+ * 多批终审/复核常会重复列出同一项已知情况。这里按“已核验披露编号 > 系统缺口 > 内容缺口 > 建议”
+ * 合并同项，避免同一缺口重复计数或同时被叫作“已披露”和“必须修”。
+ * 这不会把未通过变成通过：只有带真实编号和原文摘录的 disclosed 才会压过同一项的其它说法。
+ */
+export function mergeCriticGaps(gaps: readonly CriticGap[]): CriticGap[] {
+  const rank = (g: CriticGap): number => {
+    if (g.disposition === 'disclosed' && g.disclosedGapId) return 4;
+    if (g.kind === 'coverage' || g.kind === 'channel' || g.kind === 'budget' || g.kind === 'structure') return 3;
+    if (isBlockingCriticGap(g)) return 2;
+    return 1;
+  };
+  const issueOf = (gap: CriticGap): string => gap.issue.replace(/\s+/g, ' ').trim();
+  // 同一问题若已有一份通过“登记编号 + 原文摘录”核验的 disclosed，别批再把它叫
+  // defect 只是口径不一致，不能让同一句话既“已披露”又“必须修”。
+  const verifiedDisclosedIssues = new Set(
+    gaps
+      .filter((gap) => gap.disposition === 'disclosed' && gap.disclosedGapId)
+      .map(issueOf),
+  );
+  const merged = new Map<string, CriticGap>();
+  for (const gap of gaps) {
+    const issue = issueOf(gap);
+    if (gap.disposition !== 'disclosed' && verifiedDisclosedIssues.has(issue)) continue;
+    const key = gap.disclosedGapId ? `d:${gap.disclosedGapId}` : `i:${issue}`;
+    const existing = merged.get(key);
+    if (!existing || rank(gap) > rank(existing)) merged.set(key, gap);
+  }
+  return [...merged.values()];
+}
+
+/**
  * ⑧2 双采样合议：两位医生各自独立看片，再会诊裁定。
  * - 只有两位都放行、且需要修的缺口清单完全一致时才放行；任何分歧未消都不放行（approved=false）；
  * - 已如实披露的缺口/纯建议不是“需要修的缺口”，不会制造假分歧；
@@ -537,7 +568,10 @@ export function parseAssertionAudit(
   } catch {
     parsed = undefined;
   }
-  const approved = parsed ? Boolean(parsed.approved) : false;
+  // 只要返回了任意对象就当作审计结果会把 {"error":"rate limit"} 误认成“内容不通过”，
+  // 进而让恢复流程重写本来正确的成品。必须至少带布尔 approved；否则属于通道/格式故障。
+  if (parsed && typeof parsed.approved !== 'boolean') parsed = undefined;
+  const approved = parsed ? parsed.approved === true : false;
   let summary =
     parsed && typeof parsed.summary === 'string' && parsed.summary.trim()
       ? parsed.summary.trim()

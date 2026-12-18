@@ -182,7 +182,7 @@ function controlHandler(
     if (action === 'cleanup_stale') {
       return sendJson(res, 200, service.cleanupStalePlans());
     }
-    if (!planId || !['run', 'resume', 'hold', 'cancel', 'budget', 'disable_usd_limit', 'accept_gaps', 'replan', 'archive'].includes(action)) {
+    if (!planId || !['run', 'resume', 'hold', 'cancel', 'budget', 'disable_usd_limit', 'accept_gaps', 'replan', 'archive', 'split_unit'].includes(action)) {
       return sendJson(res, 400, {
         ok: false,
         error: '缺少有效的 planId 或操作指令',

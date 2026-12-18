@@ -1603,7 +1603,9 @@ function resolveStageExpanded(memory: StageFoldMemory, planId: string, stageInde
 /** 折叠时也能一眼看懂：进行中 / 已完成 / 待开始 + 迷你进度。 */
 function buildStageSummary(stage: StageGroup): { text: string; pct: number; current: boolean } {
   const pct = stage.totalCount > 0 ? Math.min(100, Math.round((stage.doneCount / stage.totalCount) * 100)) : 0;
-  const running = stage.units.filter((u) => u.state === 'running' || u.state === 'repairing');
+  const running = stage.units.filter(
+    (u) => u.state === 'running' || u.state === 'repairing' || u.state === 'verifying',
+  );
   let text: string;
   if (running.length > 0) {
     const names = running.slice(0, 2).map((u) => u.spec.title);
@@ -1611,7 +1613,10 @@ function buildStageSummary(stage: StageGroup): { text: string; pct: number; curr
   } else if (stage.totalCount > 0 && stage.doneCount === stage.totalCount) {
     text = `已完成 · 共 ${stage.totalCount} 步`;
   } else if (stage.doneCount === 0) {
-    text = `待开始 · 共 ${stage.totalCount} 步`;
+    const blocked = stage.units.filter((u) => u.state === 'blocked');
+    text = blocked.length > 0
+      ? `受阻 · 共 ${stage.totalCount} 步（${blocked.length} 步等待处理）`
+      : `待开始 · 共 ${stage.totalCount} 步`;
   } else {
     text = `进行到 ${stage.doneCount}/${stage.totalCount} 步 · 暂无步骤在跑`;
   }
@@ -3055,7 +3060,7 @@ function Dashboard(props: { t: TranslateFn; onHome?: () => void }): any {
                             // 单步迷你进度条
                             h('div', { className: 'wp12-mini-bar' }, h('div', { className: 'wp12-mini-fill', style: { width: `${unitPct}%` } })),
 
-                            u.failureMessage
+                            u.failureMessage && u.state !== 'done' && u.state !== 'skipped'
                               ? h('div', { style: { fontSize: 12.5, color: 'var(--wp-bad)', marginTop: 6, fontWeight: 600 } }, `⚠️ 卡点提示：${u.failureMessage}`)
                               : null,
 
