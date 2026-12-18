@@ -27,6 +27,10 @@
     const STATUS_STREAM_ENDPOINT = '/dsh-workplan/v12/status/stream';
     const LOADING_LABEL = '正在读取工作计划…';
     const APPEARANCE_KEY = 'dsh-workplan:appearance:v12';
+    // 阶段折叠记忆：键为 `${planId}:${stageIndex}`，值为 true（用户手动展开）。
+    // 没有记录的阶段一律折叠（默认折叠）。
+    const STAGE_FOLD_KEY = 'dsh-workplan:stage-fold:v12';
+    const STAGE_FOLD_MAX_PLANS = 30;
     const LOCALE = {
         zh: {
             panel: '任务进度',
@@ -824,6 +828,164 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
   border-radius: 18px;
   padding: 12px 14px;
   margin-bottom: 12px;
+  position: relative;
+}
+/* 阶段折叠：可点击的标题行 + 一行摘要 + 平滑展开的内容区 */
+.wp12-stage-block::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--wp-accent);
+  opacity: 0;
+  transition: opacity .2s ease;
+}
+.wp12-stage-block[data-current="true"] {
+  border-color: var(--wp-accent);
+}
+.wp12-stage-block[data-current="true"]::before {
+  opacity: 1;
+  animation: wp12-stage-breathe 2.4s ease-in-out infinite;
+}
+@keyframes wp12-stage-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .92; }
+}
+.wp12-stage-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background .15s ease;
+}
+.wp12-stage-head:hover {
+  background: var(--wp-soft-2);
+}
+.wp12-stage-head:focus-visible {
+  outline: 2px solid var(--wp-accent);
+  outline-offset: 2px;
+}
+.wp12-stage-arrow {
+  display: inline-flex;
+  flex: none;
+  color: var(--wp-muted);
+  transition: transform .18s ease;
+}
+.wp12-stage-head[data-state="expanded"] .wp12-stage-arrow {
+  transform: rotate(90deg);
+}
+.wp12-stage-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.wp12-stage-title[data-current="true"] {
+  color: var(--wp-accent);
+  font-weight: 700;
+}
+.wp12-stage-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin: 2px 0 0;
+  padding: 3px 8px 3px 28px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--wp-muted);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition: color .15s ease, background .15s ease;
+}
+.wp12-stage-summary:hover {
+  color: var(--wp-text);
+  background: var(--wp-soft-2);
+}
+.wp12-stage-summary:focus-visible {
+  outline: 2px solid var(--wp-accent);
+  outline-offset: 1px;
+}
+.wp12-stage-mini {
+  flex: none;
+  width: 64px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--wp-neutral-bg);
+  overflow: hidden;
+}
+.wp12-stage-mini > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--wp-accent);
+  transition: width .25s ease;
+}
+.wp12-stage-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition: grid-template-rows .22s ease, opacity .22s ease, visibility .22s;
+}
+.wp12-stage-body[data-state="expanded"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+.wp12-stage-body-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.wp12-stage-tools {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.wp12-stage-tool {
+  padding: 3px 10px;
+  border: 1px solid var(--wp-border);
+  border-radius: 999px;
+  background: var(--wp-card);
+  color: var(--wp-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color .15s ease, color .15s ease;
+}
+.wp12-stage-tool:hover {
+  border-color: var(--wp-accent);
+  color: var(--wp-accent);
+}
+.wp12-stage-tool:focus-visible {
+  outline: 2px solid var(--wp-accent);
+  outline-offset: 1px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wp12-stage-block[data-current="true"]::before {
+    animation: none;
+  }
+  .wp12-stage-body,
+  .wp12-stage-arrow,
+  .wp12-stage-mini > span,
+  .wp12-stage-head,
+  .wp12-stage-summary {
+    transition-duration: .01ms;
+  }
 }
 .wp12-unit-card {
   background: var(--wp-card);
@@ -1048,6 +1210,88 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
         catch {
             return 'cute';
         }
+    }
+    /** 把损坏的存储内容安全地解析成折叠记忆；解析不了就当作空（全部折叠）。 */
+    function parseStageFoldMemory(raw) {
+        if (!raw)
+            return {};
+        try {
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+                return {};
+            const out = {};
+            for (const [key, value] of Object.entries(parsed)) {
+                if (value === true)
+                    out[key] = true;
+            }
+            return out;
+        }
+        catch {
+            return {};
+        }
+    }
+    /** 最多记住最近 30 个计划，避免存储无限增长。 */
+    function pruneStageFoldMemory(memory) {
+        const planIds = [];
+        for (const key of Object.keys(memory)) {
+            const planId = key.slice(0, key.lastIndexOf(':'));
+            if (!planIds.includes(planId))
+                planIds.push(planId);
+        }
+        const stale = new Set(planIds.slice(0, Math.max(0, planIds.length - STAGE_FOLD_MAX_PLANS)).map((id) => `${id}:`));
+        const out = {};
+        for (const [key, value] of Object.entries(memory)) {
+            if (![...stale].some((prefix) => key.startsWith(prefix)))
+                out[key] = value;
+        }
+        return out;
+    }
+    function readStageFoldMemory() {
+        try {
+            if (typeof window === 'undefined')
+                return {};
+            return parseStageFoldMemory(window.localStorage?.getItem(STAGE_FOLD_KEY));
+        }
+        catch {
+            return {};
+        }
+    }
+    function writeStageFoldMemory(memory) {
+        try {
+            if (typeof window === 'undefined')
+                return;
+            window.localStorage?.setItem(STAGE_FOLD_KEY, JSON.stringify(memory));
+        }
+        catch {
+            // 隐私模式或禁用存储时静默忽略
+        }
+    }
+    /** 有记录且为 true 才展开；其余一律折叠。 */
+    function resolveStageExpanded(memory, planId, stageIndex) {
+        return memory[`${planId}:${stageIndex}`] === true;
+    }
+    /** 折叠时也能一眼看懂：进行中 / 已完成 / 待开始 + 迷你进度。 */
+    function buildStageSummary(stage) {
+        const pct = stage.totalCount > 0 ? Math.min(100, Math.round((stage.doneCount / stage.totalCount) * 100)) : 0;
+        const running = stage.units.filter((u) => u.state === 'running' || u.state === 'repairing');
+        let text;
+        if (running.length > 0) {
+            const names = running.slice(0, 2).map((u) => u.spec.title);
+            text = `进行中 · 正在执行：${names.join('、')}${running.length > 2 ? ` 等 ${running.length} 步` : ''}`;
+        }
+        else if (stage.totalCount > 0 && stage.doneCount === stage.totalCount) {
+            text = `已完成 · 共 ${stage.totalCount} 步`;
+        }
+        else if (stage.doneCount === 0) {
+            text = `待开始 · 共 ${stage.totalCount} 步`;
+        }
+        else {
+            text = `进行到 ${stage.doneCount}/${stage.totalCount} 步 · 暂无步骤在跑`;
+        }
+        return { text, pct, current: running.length > 0 };
+    }
+    function StageArrow() {
+        return h('svg', { className: 'wp12-stage-arrow', width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, h('path', { d: 'M9 6l6 6-6 6' }));
     }
     function SidebarIcon() {
         return h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('rect', { x: 3, y: 4, width: 18, height: 16, rx: 4 }), h('path', { d: 'M7 9h10M7 13h6M7 17h4' }), h('circle', { cx: 17.5, cy: 15.5, r: 1.5, fill: 'currentColor' }));
@@ -1348,6 +1592,8 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
         const [showHelp, setShowHelp] = ReactImpl.useState(false);
         const [showMoreActions, setShowMoreActions] = ReactImpl.useState(false);
         const [expandedUnits, setExpandedUnits] = ReactImpl.useState({});
+        // 阶段折叠记忆：只记录用户手动展开过的阶段，其余默认折叠。
+        const [stageFold, setStageFold] = ReactImpl.useState(readStageFoldMemory);
         const [openSection, setOpenSection] = ReactImpl.useState('none');
         const [artifactModal, setArtifactModal] = ReactImpl.useState(null);
         const [appearance, setAppearance] = ReactImpl.useState(readAppearance());
@@ -1463,6 +1709,29 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
         };
         const toggleUnit = (unitId) => {
             setExpandedUnits((prev) => ({ ...prev, [unitId]: !prev[unitId] }));
+        };
+        /** open=true 表示展开该阶段；false 表示收起。只有用户操作才会调用并写入记忆。 */
+        const setStageExpanded = (stageIndex, open) => {
+            if (!active)
+                return;
+            const next = pruneStageFoldMemory({ ...stageFold, [`${active.id}:${stageIndex}`]: open });
+            setStageFold(next);
+            writeStageFoldMemory(next);
+        };
+        const toggleStage = (stageIndex) => {
+            if (!active)
+                return;
+            setStageExpanded(stageIndex, !resolveStageExpanded(stageFold, active.id, stageIndex));
+        };
+        const setAllStages = (open) => {
+            if (!active)
+                return;
+            const next = { ...stageFold };
+            for (const stage of stages)
+                next[`${active.id}:${stage.stageIndex}`] = open;
+            const pruned = pruneStageFoldMemory(next);
+            setStageFold(pruned);
+            writeStageFoldMemory(pruned);
         };
         const progress = active ? computePlanProgress(active) : null;
         const stages = active ? groupUnitsByStage(active.units) : [];
@@ -1721,16 +1990,36 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
                 active.charter
                     ? h('details', { key: 'charter', className: 'wp12-card' }, h('summary', { style: { cursor: 'pointer', fontWeight: 700, fontSize: 13.5 } }, `📜 固定任务合同（指纹 ${active.charter.fingerprint.slice(0, 12)}…）`), h('div', { style: { marginTop: 8, fontSize: 12.5, color: 'var(--wp-muted)', lineHeight: 1.8 } }, h('div', null, `唯一目标：${active.charter.goal}`), h('div', null, `交付物：${active.charter.deliverable.kind}，${active.charter.deliverable.openWith}`), h('div', null, `必须落实：${active.charter.mustInclude.map((c) => c.text).join('；') || '按原题执行'}`), h('div', null, `绝对不做：${active.charter.mustNot.join('；')}`), h('div', null, `风险提示：${active.charter.risks.join('；')}`), h('div', null, `完成规则：${active.charter.completionRule}`)))
                     : null,
-                // 4. 分阶段（第1/2/3阶段）暖色手账子任务卡片（点开看全细节）
-                h('div', { key: 'stages', className: 'wp12-card' }, h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 } }, h('strong', { style: { fontSize: 15 } }, `📋 分阶段子任务明细（共 ${stages.length} 个阶段 · ${active.units.length} 步）`), h('span', { style: { fontSize: 12, color: 'var(--wp-muted)' } }, '点一下任意步骤卡片，即可展开完整目标、依据与核对详情')), stages.length === 0
+                // 4. 分阶段（第1/2/3阶段）暖色手账子任务卡片：每个阶段默认折叠，点标题展开；再点步骤卡片看全细节
+                h('div', { key: 'stages', className: 'wp12-card' }, h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 } }, h('strong', { style: { fontSize: 15 } }, `📋 分阶段子任务明细（共 ${stages.length} 个阶段 · ${active.units.length} 步）`), h('div', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 } }, h('span', { style: { fontSize: 12, color: 'var(--wp-muted)' } }, '点阶段标题或摘要行展开 / 收起；再点步骤卡片看全细节'), stages.length > 1
+                    ? h('span', { className: 'wp12-stage-tools' }, h('button', { type: 'button', className: 'wp12-stage-tool', onClick: () => setAllStages(true) }, '全部展开'), h('button', { type: 'button', className: 'wp12-stage-tool', onClick: () => setAllStages(false) }, '全部收起'))
+                    : null)), stages.length === 0
                     ? h('div', { style: { padding: 14, borderRadius: 14, background: 'var(--wp-soft)', fontSize: 13, color: 'var(--wp-muted)' } }, active.state === 'awaiting_clarification'
                         ? '正在等你回答对话里的关键问题；一收到你的答复，马上为你深度拆解成多阶段子任务！'
                         : '暂无步骤明细。')
                     : stages.map((stage) => {
                         const stagePct = stage.totalCount > 0 ? Math.round((stage.doneCount / stage.totalCount) * 100) : 0;
-                        return h('div', { key: `stage-${stage.stageIndex}`, className: 'wp12-stage-block' }, h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, h('strong', { style: { fontSize: 13.5 } }, stage.label), h('span', { className: 'wp12-pill', 'data-tone': stage.doneCount === stage.totalCount ? 'ok' : stage.activeCount > 0 ? 'busy' : 'neutral' }, stage.doneCount === stage.totalCount
+                        const stageOpen = resolveStageExpanded(stageFold, active.id, stage.stageIndex);
+                        const summary = buildStageSummary(stage);
+                        const headId = `wp12-stage-head-${active.id}-${stage.stageIndex}`;
+                        const bodyId = `wp12-stage-body-${active.id}-${stage.stageIndex}`;
+                        return h('div', { key: `stage-${stage.stageIndex}`, className: 'wp12-stage-block', 'data-current': summary.current ? 'true' : 'false' }, h('button', {
+                            type: 'button',
+                            id: headId,
+                            className: 'wp12-stage-head',
+                            'data-state': stageOpen ? 'expanded' : 'collapsed',
+                            'aria-expanded': stageOpen ? 'true' : 'false',
+                            'aria-controls': bodyId,
+                            onClick: () => toggleStage(stage.stageIndex),
+                            title: stageOpen ? '收起这个阶段' : '展开这个阶段',
+                        }, h(StageArrow, null), h('strong', { className: 'wp12-stage-title', 'data-current': summary.current ? 'true' : 'false', style: { fontSize: 13.5 } }, stage.label), h('span', { className: 'wp12-pill', 'data-tone': stage.doneCount === stage.totalCount ? 'ok' : stage.activeCount > 0 ? 'busy' : 'neutral' }, stage.doneCount === stage.totalCount
                             ? `本阶段已完成 (${stage.doneCount}/${stage.totalCount})`
-                            : `已完成 ${stage.doneCount}/${stage.totalCount} 步 (${stagePct}%)`)), stage.units.map((u) => {
+                            : `已完成 ${stage.doneCount}/${stage.totalCount} 步 (${stagePct}%)`)), h('button', {
+                            type: 'button',
+                            className: 'wp12-stage-summary',
+                            'aria-label': `${stage.label}：${summary.text}，${stageOpen ? '收起' : '展开'}这个阶段`,
+                            onClick: () => toggleStage(stage.stageIndex),
+                        }, h('span', null, summary.text), h('span', { className: 'wp12-stage-mini', 'aria-hidden': 'true' }, h('span', { style: { width: `${summary.pct}%` } })), h('span', { style: { flex: 'none', fontSize: 11.5 }, 'aria-hidden': 'true' }, `${summary.pct}%`)), h('div', { className: 'wp12-stage-body', 'data-state': stageOpen ? 'expanded' : 'collapsed', id: bodyId, 'aria-hidden': stageOpen ? 'false' : 'true' }, h('div', { className: 'wp12-stage-body-inner' }, stage.units.map((u) => {
                             const isExpanded = Boolean(expandedUnits[u.spec.id]);
                             const targetEffort = u.spec.effort ?? 'medium';
                             const actualEffort = u.resolvedEffort ?? targetEffort;
@@ -1794,7 +2083,7 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
                                     ? h('div', { style: { color: 'var(--wp-bad)' } }, h('strong', null, '🔧 核对发现需补齐项：'), vr.gaps.map((g, idx) => h('div', { key: idx, style: { paddingLeft: 10 } }, `• ${g}`)))
                                     : null)
                                 : null);
-                        }));
+                        }))));
                     })),
                 // 5. 可折叠辅助详情卡（我的全部要求 / 全方位分析维度 / 实时工作小记）
                 h('div', { key: 'drawers', className: 'wp12-card', style: { display: 'flex', flexDirection: 'column', gap: 10 } }, h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } }, h('button', {
@@ -1926,6 +2215,11 @@ body[data-ds-dark-theme] .wp12-root[data-theme="plain"] {
                             primaryActionOf,
                             fmtNum,
                             groupUnitsByStage,
+                            STAGE_FOLD_KEY,
+                            parseStageFoldMemory,
+                            pruneStageFoldMemory,
+                            resolveStageExpanded,
+                            buildStageSummary,
                             effortBadgeOf,
                             computePlanProgress,
                             STYLE_TEXT,
