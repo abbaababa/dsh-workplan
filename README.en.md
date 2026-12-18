@@ -1,6 +1,8 @@
-# dsh-workplan 13.1.0
+# dsh-workplan 13.1.1
 
-A universal complex-task plugin for **DeepSeek Harness `0.3.0-rc.1` / `0.3.0-rc.2`**. 203/203 local automated tests pass without paid external model calls. The 12.9.0 DSH mode-coexistence behaviour is covered by fake-host and local scheduler tests; interactive `/plan` and `/goal` verification after a real DSH restart has not been performed for this version by the agent and needs a user-initiated restart.
+A universal complex-task plugin for **DeepSeek Harness `0.3.0-rc.1` / `0.3.0-rc.2`**. 208/208 local automated tests pass without paid external model calls. The 12.9.0 DSH mode-coexistence behaviour is covered by fake-host and local scheduler tests; interactive `/plan` and `/goal` verification after a real DSH restart has not been performed for this version by the agent and needs a user-initiated restart.
+
+**13.1.1 fixes**: background job and subagent notifications are no longer mistaken for new human tasks; fixed budget reserve re-locking, duplicate child usage accounting, false “continued” after increasing a paused plan's budget, `run` bypassing the state machine, stale worker results overwriting newer revisions, malformed audit JSON being treated as content defects, silent truncation after 400k characters, disclosed gaps being sent back for rework, and cross-session `planId` access. See CHANGELOG for the full list; all 208 automated tests pass.
 
 **13.1.0 highlight**: each stage in the "staged sub-task details" card is now collapsed by default and shows only its title, completion badge and a one-line summary with a mini progress bar. Click the title or the summary row to expand smoothly; stages you expanded yourself are remembered; the running stage is highlighted without auto-expanding. "Expand all / Collapse all" buttons, keyboard access and the system reduced-motion preference are supported.
 
